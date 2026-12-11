@@ -20,7 +20,7 @@ Mali is a calm, mobile-first Progressive Web App for personal finance management
 2. **Configure Firebase**
    - Enable **Google Sign-In** in Firebase Authentication.
    - Create a Firestore database and deploy `/firestore.rules` and `/firebase/firestore.indexes.json`.
-   - Ensure `firebase-applet-config.json` contains your project credentials (`apiKey`, `authDomain`, `projectId`, `firestoreDatabaseId`, etc.).
+   - Set `VITE_FIREBASE_*` environment variables in `.env` (or Cloudflare Pages / CI), or keep a local gitignored `firebase-applet-config.json` (see `.env.example`).
 
 3. **Run frontend dev server**
    ```bash

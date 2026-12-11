@@ -6,7 +6,20 @@ import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const appletConfigPath = path.resolve(import.meta.dirname, 'firebase-applet-config.json');
+  let localFirebaseConfig: Record<string, string> = {};
+  if (fs.existsSync(appletConfigPath)) {
+    try {
+      localFirebaseConfig = JSON.parse(fs.readFileSync(appletConfigPath, 'utf8')) as Record<string, string>;
+    } catch {
+      localFirebaseConfig = {};
+    }
+  }
+
   return {
+    define: {
+      __MALI_FIREBASE_CONFIG__: JSON.stringify(localFirebaseConfig),
+    },
     plugins: [
       react(),
       tailwindcss(),
