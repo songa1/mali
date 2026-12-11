@@ -15,6 +15,8 @@ import { HomePage } from './pages/HomePage';
 import { MePage } from './pages/MePage';
 import { PersonDetailPage } from './pages/PersonDetailPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { ResetConfirmPage } from './pages/ResetConfirmPage';
+import { RestorePage } from './pages/RestorePage';
 import { TasksPage } from './pages/TasksPage';
 import { applyThemeToDocument, useUiStore } from './store/uiStore';
 
@@ -68,27 +70,42 @@ const MaliAppContent: React.FC = () => {
   }
 
   if (data.profile && !data.profile.onboardingDone) {
-    return <SetupWizard uid={data.user.uid} profile={data.profile} />;
+    return (
+      <Routes>
+        <Route path="/restore" element={<RestorePage data={data} />} />
+        <Route path="/reset-confirm" element={<ResetConfirmPage data={data} />} />
+        <Route path="*" element={<SetupWizard uid={data.user.uid} profile={data.profile} />} />
+      </Routes>
+    );
   }
 
   const unreadCount = data.notifications.filter((n) => !n.read).length;
 
   return (
     <>
-      <AppShell unreadCount={unreadCount} onOpenNotifications={() => setNotifOpen(true)}>
-        <Routes>
-          <Route path="/r/:code" element={<ReferralCapture />} />
-          <Route path="/" element={<HomePage data={data} />} />
-          <Route path="/budget" element={<BudgetPage data={data} />} />
-          <Route path="/tasks" element={<TasksPage data={data} />} />
-          <Route path="/me" element={<MePage data={data} />} />
-          <Route path="/reports" element={<ReportsPage data={data} />} />
-          <Route path="/business/:id" element={<BusinessDetailPage data={data} />} />
-          <Route path="/person/:id" element={<PersonDetailPage data={data} />} />
-          <Route path="/account/:id" element={<AccountDetailPage data={data} />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </AppShell>
+      <Routes>
+        <Route path="/reset-confirm" element={<ResetConfirmPage data={data} />} />
+        <Route path="/restore" element={<RestorePage data={data} />} />
+        <Route
+          path="*"
+          element={
+            <AppShell unreadCount={unreadCount} onOpenNotifications={() => setNotifOpen(true)}>
+              <Routes>
+                <Route path="/r/:code" element={<ReferralCapture />} />
+                <Route path="/" element={<HomePage data={data} />} />
+                <Route path="/budget" element={<BudgetPage data={data} />} />
+                <Route path="/tasks" element={<TasksPage data={data} />} />
+                <Route path="/me" element={<MePage data={data} />} />
+                <Route path="/reports" element={<ReportsPage data={data} />} />
+                <Route path="/business/:id" element={<BusinessDetailPage data={data} />} />
+                <Route path="/person/:id" element={<PersonDetailPage data={data} />} />
+                <Route path="/account/:id" element={<AccountDetailPage data={data} />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </AppShell>
+          }
+        />
+      </Routes>
 
       <AddTransactionSheet data={data} />
       <NotificationsSheet

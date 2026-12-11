@@ -417,4 +417,20 @@ describe('Mali Financial Engine (integer math & rules)', () => {
     expect(summary.netAfterDebts).toBe(40000);
     expect(summary.netPosition).toBe(55000);
   });
+
+  it('excludes archived accounts and separates multi-currency wallet totals', () => {
+    const accounts: Array<Pick<Account, 'currentBalance' | 'currency' | 'archived'>> = [
+      { currentBalance: 100000, currency: 'RWF' },
+      { currentBalance: 5000, currency: 'USD' },
+      { currentBalance: 999999, currency: 'RWF', archived: true },
+    ];
+    const summary = computeNetSummary(accounts, [], 'RWF');
+    expect(summary.accountsTotal).toBe(100000);
+    expect(summary.hasMultipleCurrencies).toBe(true);
+    expect(summary.currencyTotals).toEqual([
+      { currency: 'RWF', total: 100000, positive: 100000, negative: 0 },
+      { currency: 'USD', total: 5000, positive: 5000, negative: 0 },
+    ]);
+  });
 });
+

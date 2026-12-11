@@ -447,11 +447,13 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                   className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
                 >
                   <option value="">Select business</option>
-                  {businesses.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
-                  ))}
+                  {businesses
+                    .filter((b) => !b.archived)
+                    .map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
                 </select>
               ) : newAssocType === 'person' ? (
                 <select
@@ -460,11 +462,13 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                   className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
                 >
                   <option value="">Select person</option>
-                  {people.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
+                  {people
+                    .filter((p) => !p.archived)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
                 </select>
               ) : (
                 <input
@@ -478,11 +482,13 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
             </div>
           </div>
 
-          {people.length > 0 && (
+          {people.some((p) => !p.archived) && (
             <div>
               <div className="text-xs text-slate-500 mb-1.5">With (collaborators)</div>
               <div className="flex flex-wrap gap-1.5">
-                {people.map((p) => {
+                {people
+                  .filter((p) => !p.archived)
+                  .map((p) => {
                   const active = newCollabs.includes(p.id);
                   return (
                     <button
@@ -668,11 +674,13 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                       className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
                     >
                       <option value="">Select business</option>
-                      {businesses.map((b) => (
-                        <option key={b.id} value={b.id}>
-                          {b.name}
-                        </option>
-                      ))}
+                      {businesses
+                        .filter((b) => !b.archived || b.id === editAssocId)
+                        .map((b) => (
+                          <option key={b.id} value={b.id}>
+                            {b.name}
+                          </option>
+                        ))}
                     </select>
                   ) : editAssocType === 'person' ? (
                     <select
@@ -681,11 +689,13 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                       className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
                     >
                       <option value="">Select person</option>
-                      {people.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
+                      {people
+                        .filter((p) => !p.archived || p.id === editAssocId)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}
+                          </option>
+                        ))}
                     </select>
                   ) : (
                     <input

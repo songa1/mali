@@ -12,25 +12,35 @@ export interface ReportEmailPayload {
   appUrl: string;
 }
 
+export function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export function buildReportEmailHtml(p: ReportEmailPayload): string {
+  const safeAppUrl = escapeHtml(p.appUrl);
   const overRows = p.overBudgetItems
     .map(
       (i) =>
-        `<tr><td style="padding:6px 0;color:#1E293B;">${i.title}</td><td style="padding:6px 0;text-align:right;color:#DC2626;font-weight:600;">+${i.overBy}</td></tr>`,
+        `<tr><td style="padding:6px 0;color:#1E293B;">${escapeHtml(i.title)}</td><td style="padding:6px 0;text-align:right;color:#DC2626;font-weight:600;">+${escapeHtml(i.overBy)}</td></tr>`,
     )
     .join('');
 
   const missedRows = p.missedIncome
     .map(
       (m) =>
-        `<tr><td style="padding:6px 0;color:#1E293B;">${m.streamName}</td><td style="padding:6px 0;text-align:right;color:#D97706;">${m.expected}</td></tr>`,
+        `<tr><td style="padding:6px 0;color:#1E293B;">${escapeHtml(m.streamName)}</td><td style="padding:6px 0;text-align:right;color:#D97706;">${escapeHtml(m.expected)}</td></tr>`,
     )
     .join('');
 
   const debtRows = p.outstandingDebts
     .map(
       (d) =>
-        `<tr><td style="padding:6px 0;color:#1E293B;">${d.personName}</td><td style="padding:6px 0;text-align:right;font-weight:600;">${d.remaining}</td></tr>`,
+        `<tr><td style="padding:6px 0;color:#1E293B;">${escapeHtml(d.personName)}</td><td style="padding:6px 0;text-align:right;font-weight:600;">${escapeHtml(d.remaining)}</td></tr>`,
     )
     .join('');
 
@@ -41,16 +51,16 @@ export function buildReportEmailHtml(p: ReportEmailPayload): string {
     <tr>
       <td>
         <div style="font-size:18px;font-weight:700;color:#0D7A5F;">Mali</div>
-        <div style="font-size:13px;color:#64748B;margin-top:4px;">${p.periodLabel} summary for ${p.name}</div>
+        <div style="font-size:13px;color:#64748B;margin-top:4px;">${escapeHtml(p.periodLabel)} summary for ${escapeHtml(p.name)}</div>
       </td>
     </tr>
     <tr>
       <td style="padding-top:20px;">
         <table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #F1F5F9;border-bottom:1px solid #F1F5F9;padding:16px 0;">
           <tr>
-            <td width="33%"><div style="font-size:11px;color:#64748B;">Earned</div><div style="font-size:16px;font-weight:700;color:#16A34A;margin-top:4px;">${p.earned}</div></td>
-            <td width="33%"><div style="font-size:11px;color:#64748B;">Spent</div><div style="font-size:16px;font-weight:700;color:#0F172A;margin-top:4px;">${p.spent}</div></td>
-            <td width="33%"><div style="font-size:11px;color:#64748B;">Net</div><div style="font-size:16px;font-weight:700;color:#0D7A5F;margin-top:4px;">${p.net}</div></td>
+            <td width="33%"><div style="font-size:11px;color:#64748B;">Earned</div><div style="font-size:16px;font-weight:700;color:#16A34A;margin-top:4px;">${escapeHtml(p.earned)}</div></td>
+            <td width="33%"><div style="font-size:11px;color:#64748B;">Spent</div><div style="font-size:16px;font-weight:700;color:#0F172A;margin-top:4px;">${escapeHtml(p.spent)}</div></td>
+            <td width="33%"><div style="font-size:11px;color:#64748B;">Net</div><div style="font-size:16px;font-weight:700;color:#0D7A5F;margin-top:4px;">${escapeHtml(p.net)}</div></td>
           </tr>
         </table>
       </td>
@@ -72,9 +82,9 @@ export function buildReportEmailHtml(p: ReportEmailPayload): string {
     }
     <tr>
       <td style="padding-top:24px;">
-        <a href="${p.appUrl}" style="display:inline-block;background:#0D7A5F;color:#FFFFFF;text-decoration:none;font-size:13px;font-weight:600;padding:12px 20px;border-radius:10px;">Open Mali</a>
+        <a href="${safeAppUrl}" style="display:inline-block;background:#0D7A5F;color:#FFFFFF;text-decoration:none;font-size:13px;font-weight:600;padding:12px 20px;border-radius:10px;">Open Mali</a>
         <div style="margin-top:14px;font-size:11px;color:#94A3B8;">
-          Manage report frequency in <a href="${p.appUrl}/me" style="color:#64748B;">Me → Reports</a>.
+          Manage report frequency in <a href="${safeAppUrl}/me" style="color:#64748B;">Me &rarr; Reports</a>.
         </div>
       </td>
     </tr>

@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Pencil, Repeat, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, Pencil, Repeat, Trash2 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
   computeAccountSummary,
@@ -9,10 +9,10 @@ import {
   getAccountDeltas,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { AccountType } from '@shared/schemas';
+import { CURRENCY_META, type AccountType, type CurrencyCode } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
-import { createOrUpdateAccount, deleteAccount } from '../lib/maliData';
+import { archiveAccount, createOrUpdateAccount, deleteAccount } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
 const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
@@ -36,6 +36,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
   const [editOpen, setEditOpen] = useState(false);
   const [editName, setEditName] = useState('');
   const [editType, setEditType] = useState<AccountType>('mobile_money');
+  const [editCurrency, setEditCurrency] = useState<CurrencyCode>(currency);
   const [editOpening, setEditOpening] = useState('');
   const [editCurrent, setEditCurrent] = useState('');
   const [saving, setSaving] = useState(false);
@@ -85,9 +86,13 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
     );
   }
 
+  const walletCurrency = account.currency || currency;
+  const refCount = accountTxs.length + linkedRecurring.length;
+
   const openEdit = () => {
     setEditName(account.name);
     setEditType(account.type);
+    setEditCurrency(walletCurrency);
     setEditOpening(String(account.openingBalance));
     setEditCurrent(String(account.currentBalance));
     setEditOpen(true);
@@ -102,11 +107,25 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
         id: account.id,
         name: editName.trim(),
         type: editType,
+        currency: editCurrency === currency ? undefined : editCurrency,
         openingBalance: parseInt(editOpening || '0', 10) || 0,
         currentBalance: parseInt(editCurrent || '0', 10) || 0,
       });
       setEditOpen(false);
       pushToast({ message: 'Wallet updated', tone: 'success' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleArchive = async () => {
+    if (!user) return;
+    setSaving(true);
+    try {
+      const next = !account.archived;
+      await archiveAccount(user.uid, account.id, next);
+      setEditOpen(false);
+      pushToast({ message: next ? 'Wallet archived' : 'Wallet restored', tone: next ? 'neutral' : 'success' });
     } finally {
       setSaving(false);
     }
@@ -137,10 +156,19 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
             <ArrowLeft className="w-5 h-5" />
           </Link>
           <div className="min-w-0">
-            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 truncate">
-              {account.name}
-            </h1>
-            <p className="text-xs text-slate-500">{ACCOUNT_TYPE_LABELS[account.type]}</p>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 truncate">
+                {account.name}
+              </h1>
+              {account.archived && (
+                <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  Archived
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-500">
+              {ACCOUNT_TYPE_LABELS[account.type]} · {walletCurrency}
+            </p>
           </div>
         </div>
 
@@ -188,7 +216,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
               summary.netChange >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
             }`}
           >
-            {formatMoney(summary.netChange, currency, { compact: true, signed: true })} vs opening
+            {formatMoney(summary.netChange, walletCurrency, { compact: true, signed: true })} vs opening
           </span>
         </div>
 
@@ -202,7 +230,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
                   : 'text-slate-900 dark:text-slate-100'
               }`}
             >
-              {formatMoney(summary.currentBalance, currency, {
+              {formatMoney(summary.currentBalance, walletCurrency, {
                 compact: true,
                 signed: summary.currentBalance < 0,
               })}
@@ -211,7 +239,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
           <div>
             <div className="text-xs text-slate-500">Opening</div>
             <div className="font-money text-lg font-bold text-slate-700 dark:text-slate-300">
-              {formatMoney(summary.openingBalance, currency, {
+              {formatMoney(summary.openingBalance, walletCurrency, {
                 compact: true,
                 signed: summary.openingBalance < 0,
               })}
@@ -220,15 +248,15 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
           <div>
             <div className="text-xs text-slate-500">Total in</div>
             <div className="font-money text-lg font-bold text-emerald-600 dark:text-emerald-400">
-              {formatMoney(summary.totalIn, currency, { compact: true, signed: summary.totalIn > 0 })}
+              {formatMoney(summary.totalIn, walletCurrency, { compact: true, signed: summary.totalIn > 0 })}
             </div>
           </div>
           <div>
             <div className="text-xs text-slate-500">Total out</div>
             <div className="font-money text-lg font-bold text-red-600 dark:text-red-400">
               {summary.totalOut > 0
-                ? formatMoney(-summary.totalOut, currency, { compact: true, signed: true })
-                : formatMoney(0, currency, { compact: true })}
+                ? formatMoney(-summary.totalOut, walletCurrency, { compact: true, signed: true })
+                : formatMoney(0, walletCurrency, { compact: true })}
             </div>
           </div>
         </div>
@@ -242,7 +270,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={timeline}>
                 <XAxis dataKey="month" tick={{ fontSize: 11 }} />
-                <Tooltip formatter={(v) => formatMoney(Number(v ?? 0), currency)} />
+                <Tooltip formatter={(v) => formatMoney(Number(v ?? 0), walletCurrency)} />
                 <Bar dataKey="inflow" name="Inflow" fill="#0D7A5F" radius={[4, 4, 0, 0]} />
                 <Bar dataKey="outflow" name="Outflow" fill="#DC2626" radius={[4, 4, 0, 0]} />
               </BarChart>
@@ -265,7 +293,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
                     <Repeat className="w-3.5 h-3.5 text-[#0D7A5F] shrink-0" />
                     {r.title} · {r.frequency}
                   </span>
-                  <span className="font-money font-semibold shrink-0">{formatMoney(r.amount, currency)}</span>
+                  <span className="font-money font-semibold shrink-0">{formatMoney(r.amount, walletCurrency)}</span>
                 </div>
               ))}
             </div>
@@ -300,7 +328,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
                             : 'text-red-600 dark:text-red-400'
                       }`}
                     >
-                      {formatMoney(delta, currency, { signed: true })}
+                      {formatMoney(delta, walletCurrency, { signed: true })}
                     </span>
                   </button>
                 );
@@ -317,14 +345,25 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
         title="Edit wallet"
         footer={
           <div className="flex items-center gap-2">
+            {refCount === 0 && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleDeleteAccount()}
+                aria-label="Delete wallet"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               disabled={saving}
-              onClick={() => void handleDeleteAccount()}
-              aria-label="Delete wallet"
-              className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+              onClick={() => void handleToggleArchive()}
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
             >
-              <Trash2 className="w-4 h-4" />
+              {account.archived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
+              {account.archived ? 'Restore' : 'Archive'}
             </button>
             <button
               type="submit"
@@ -332,14 +371,14 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
               disabled={saving || !editName.trim()}
               className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
             >
-              {saving ? 'Saving...' : 'Save changes'}
+              {saving ? 'Saving...' : 'Save'}
             </button>
           </div>
         }
       >
         <form id="edit-account-form" onSubmit={handleSaveAccount} className="space-y-4">
-          <div className="grid grid-cols-2 gap-2">
-            <div>
+          <div className="grid grid-cols-12 gap-2">
+            <div className="col-span-6">
               <label className="block text-xs font-medium text-slate-500 mb-1">Name</label>
               <input
                 type="text"
@@ -349,23 +388,35 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
                 className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
               />
             </div>
-            <div>
+            <div className="col-span-3">
               <label className="block text-xs font-medium text-slate-500 mb-1">Type</label>
               <select
                 value={editType}
                 onChange={(e) => setEditType(e.target.value as AccountType)}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-sm"
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
               >
-                <option value="mobile_money">Mobile Money</option>
+                <option value="mobile_money">MoMo</option>
                 <option value="bank">Bank</option>
                 <option value="cash">Cash</option>
                 <option value="other">Other</option>
               </select>
             </div>
+            <div className="col-span-3">
+              <label className="block text-xs font-medium text-slate-500 mb-1">Currency</label>
+              <select
+                value={editCurrency}
+                onChange={(e) => setEditCurrency(e.target.value as CurrencyCode)}
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs font-semibold"
+              >
+                {(Object.keys(CURRENCY_META) as CurrencyCode[]).map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            </div>
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">Opening balance ({currency})</label>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Opening balance ({editCurrency})</label>
               <input
                 type="number"
                 inputMode="numeric"
@@ -375,7 +426,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">Current balance ({currency})</label>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Current balance ({editCurrency})</label>
               <input
                 type="number"
                 inputMode="numeric"
@@ -385,6 +436,11 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
               />
             </div>
           </div>
+          {refCount > 0 && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Linked to {refCount} historical {refCount === 1 ? 'record' : 'records'}. Archive hides it from new entries while preserving history.
+            </p>
+          )}
         </form>
       </BottomSheet>
     </div>

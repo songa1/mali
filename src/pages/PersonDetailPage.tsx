@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, Pencil, Phone, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Pencil, Phone, Trash2 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
-import { computePersonPosition, formatMoney, formatMonthLabel } from '@shared/finance';
+import { computePersonPosition, formatMoney, formatMonthLabel, getDateKey } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
-import { deletePerson, savePerson } from '../lib/maliData';
+import { archivePerson, deletePerson, savePerson, updateDebtMeta } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
 export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
@@ -69,6 +69,14 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
     );
   }
 
+  const today = getDateKey();
+  const in3Days = (() => {
+    const dt = new Date();
+    dt.setDate(dt.getDate() + 3);
+    return getDateKey(dt);
+  })();
+  const refCount = personTxs.length + personDebts.length + personTasks.length;
+
   const openEdit = () => {
     setEditName(person.name);
     setEditPhone(person.phone || '');
@@ -89,6 +97,19 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
       });
       setEditOpen(false);
       pushToast({ message: 'Person updated', tone: 'success' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleArchive = async () => {
+    if (!user) return;
+    setSaving(true);
+    try {
+      const next = !person.archived;
+      await archivePerson(user.uid, person.id, next);
+      setEditOpen(false);
+      pushToast({ message: next ? 'Person archived' : 'Person restored', tone: next ? 'neutral' : 'success' });
     } finally {
       setSaving(false);
     }
@@ -122,9 +143,16 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
             <ArrowLeft className="w-5 h-5" />
           </Link>
           <div className="min-w-0">
-            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 truncate">
-              {person.name}
-            </h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 truncate">
+                {person.name}
+              </h1>
+              {person.archived && (
+                <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  Archived
+                </span>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
               {person.phone && (
                 <span className="inline-flex items-center gap-1">
@@ -256,12 +284,29 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
           <div className="space-y-2.5">
             {personDebts.map((d) => {
               const pct = d.principalTotal > 0 ? Math.min(100, Math.round((d.paidTotal / d.principalTotal) * 100)) : 100;
+              const isOverdue = d.status === 'open' && Boolean(d.dueDate && d.dueDate < today);
+              const isDueSoon = d.status === 'open' && !isOverdue && Boolean(d.dueDate && d.dueDate <= in3Days);
               return (
-                <div key={d.id} className="rounded-xl border border-slate-100 dark:border-slate-800 p-3">
+                <div key={d.id} className="rounded-xl border border-slate-100 dark:border-slate-800 p-3 space-y-2">
                   <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="font-semibold text-slate-800 dark:text-slate-200">
-                      {d.direction === 'iOwe' ? 'I owe' : 'Owed to me'} · {d.status}
-                    </span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        {d.direction === 'iOwe' ? 'I owe' : 'Owed to me'} · {d.status}
+                      </span>
+                      {d.dueDate && d.status === 'open' && (
+                        <span
+                          className={`text-[11px] font-medium ${
+                            isOverdue
+                              ? 'text-red-600 dark:text-red-400'
+                              : isDueSoon
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-slate-500'
+                          }`}
+                        >
+                          {isOverdue ? `Overdue (${d.dueDate})` : `Due ${d.dueDate}`}
+                        </span>
+                      )}
+                    </div>
                     <span
                       className={`font-money font-bold ${
                         d.remainingBalance === 0
@@ -280,13 +325,45 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
                           )}
                     </span>
                   </div>
-                  <div className="mt-1 text-[11px] font-money text-slate-500">
+                  <div className="text-[11px] font-money text-slate-500">
                     Total {formatMoney(d.principalTotal, currency, { compact: true })} · Paid{' '}
                     {formatMoney(d.paidTotal, currency, { compact: true })}
                   </div>
-                  <div className="mt-2 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                     <div className="h-full bg-[#0D7A5F]" style={{ width: `${pct}%` }} />
                   </div>
+                  {d.status === 'open' && user && (
+                    <div className="pt-1 flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                        <span>Due</span>
+                        <input
+                          type="date"
+                          value={d.dueDate || ''}
+                          onChange={async (e) => {
+                            await updateDebtMeta(user.uid, d, { dueDate: e.target.value || null });
+                            pushToast({ message: e.target.value ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                          }}
+                          className="min-h-[32px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await updateDebtMeta(user.uid, d, {
+                            settleNow: true,
+                            actionLabel: d.direction === 'iOwe' ? 'Settled' : 'Written off',
+                          });
+                          pushToast({
+                            message: d.direction === 'iOwe' ? 'Marked settled' : 'Marked written off',
+                            tone: 'success',
+                          });
+                        }}
+                        className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        {d.direction === 'iOwe' ? 'Settle' : 'Write off'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -368,14 +445,25 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
         title="Edit person"
         footer={
           <div className="flex items-center gap-2">
+            {refCount === 0 && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleDeletePerson()}
+                aria-label="Delete person"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               disabled={saving}
-              onClick={() => void handleDeletePerson()}
-              aria-label="Delete person"
-              className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+              onClick={() => void handleToggleArchive()}
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
             >
-              <Trash2 className="w-4 h-4" />
+              {person.archived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
+              {person.archived ? 'Restore' : 'Archive'}
             </button>
             <button
               type="submit"
@@ -383,7 +471,7 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
               disabled={saving || !editName.trim()}
               className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
             >
-              {saving ? 'Saving...' : 'Save changes'}
+              {saving ? 'Saving...' : 'Save'}
             </button>
           </div>
         }
@@ -419,6 +507,11 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
               className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent p-3 text-sm"
             />
           </div>
+          {refCount > 0 && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Linked to {refCount} {refCount === 1 ? 'record' : 'records'}. Archive hides them from active pickers while keeping history.
+            </p>
+          )}
         </form>
       </BottomSheet>
     </div>

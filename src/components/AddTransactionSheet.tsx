@@ -97,6 +97,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const [sourceId, setSourceId] = useState('');
   const [taskId, setTaskId] = useState('');
   const [date, setDate] = useState(getDateKey());
+  const [debtDueDate, setDebtDueDate] = useState('');
   const [note, setNote] = useState('');
   const [search, setSearch] = useState('');
   const [newPersonName, setNewPersonName] = useState('');
@@ -108,14 +109,31 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const [repeatTitle, setRepeatTitle] = useState('');
   const [repeatAutoPost, setRepeatAutoPost] = useState(true);
 
+  const selectableAccounts = useMemo(
+    () => accounts.filter((a) => !a.archived || a.id === accountId || a.id === toAccountId),
+    [accounts, accountId, toAccountId],
+  );
+  const selectablePeople = useMemo(
+    () => people.filter((p) => !p.archived || p.id === personId),
+    [people, personId],
+  );
+  const selectableBusinesses = useMemo(
+    () => businesses.filter((b) => !b.archived || b.id === businessId),
+    [businesses, businessId],
+  );
+
   useEffect(() => {
     if (!open) return;
+    const defaultAccs = accounts.filter((a) => !a.archived);
+    const firstAcc = defaultAccs[0] || accounts[0];
+    const secondAcc = defaultAccs.find((a) => a.id !== firstAcc?.id && (a.currency || currency) === (firstAcc?.currency || currency)) || defaultAccs[1] || firstAcc;
+
     if (editingTransaction) {
       setAmountStr(String(editingTransaction.amount));
       setStep(3);
       setType(editingTransaction.type);
-      setAccountId(editingTransaction.accountId || accounts[0]?.id || '');
-      setToAccountId(editingTransaction.toAccountId || accounts[1]?.id || accounts[0]?.id || '');
+      setAccountId(editingTransaction.accountId || firstAcc?.id || '');
+      setToAccountId(editingTransaction.toAccountId || secondAcc?.id || firstAcc?.id || '');
       setBudgetItemId(editingTransaction.budgetItemId || '');
       setPersonId(editingTransaction.personId || '');
       setBusinessId(editingTransaction.businessId || '');
@@ -125,6 +143,8 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       setTaskId(editingTransaction.taskId || '');
       setNote(editingTransaction.note || '');
       setDate(editingTransaction.date || getDateKey());
+      const linkedDebt = editingTransaction.debtId ? debts.find((d) => d.id === editingTransaction.debtId) : undefined;
+      setDebtDueDate(linkedDebt?.dueDate || '');
       setSearch('');
       setRepeatEnabled(false);
       setRepeatFrequency('monthly');
@@ -136,8 +156,8 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setAmountStr('');
     setStep(1);
     setType(preset?.type || 'expense');
-    setAccountId(accounts[0]?.id || '');
-    setToAccountId(accounts[1]?.id || accounts[0]?.id || '');
+    setAccountId(firstAcc?.id || '');
+    setToAccountId(secondAcc?.id || firstAcc?.id || '');
     setBudgetItemId(preset?.budgetItemId || '');
     setPersonId(preset?.personId || '');
     setBusinessId(preset?.businessId || '');
@@ -145,6 +165,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setTaskId(preset?.taskId || '');
     setNote(preset?.note || '');
     setDate(getDateKey());
+    setDebtDueDate('');
     setSearch('');
     setStreamId(incomeStreams[0]?.id || '');
     setSourceId('');
@@ -152,7 +173,14 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setRepeatFrequency('monthly');
     setRepeatTitle('');
     setRepeatAutoPost(true);
-  }, [open, preset, editingTransaction, accounts, incomeStreams]);
+  }, [open, preset, editingTransaction, accounts, incomeStreams, debts, currency]);
+
+  const activeAccount = accounts.find((a) => a.id === accountId);
+  const walletCurrency = activeAccount?.currency || currency;
+  const toAccount = accounts.find((a) => a.id === toAccountId);
+  const toWalletCurrency = toAccount?.currency || currency;
+  const crossCurrencyTransfer =
+    type === 'transfer' && Boolean(accountId && toAccountId) && walletCurrency !== toWalletCurrency;
 
   const amount = parseInt(amountStr || '0', 10) || 0;
   const today = getDateKey();
@@ -242,13 +270,14 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   };
 
   const handleSave = async () => {
-    if (!user || amount <= 0 || !accountId) return;
+    if (!user || amount <= 0 || !accountId || crossCurrencyTransfer) return;
     setSaving(true);
     try {
       const selectedPerson = people.find((p) => p.id === personId);
       const selectedBusiness = businesses.find((b) => b.id === businessId);
       const selectedSource = incomeSources.find((s) => s.id === sourceId);
       const resolvedBusinessId = businessId || selectedSource?.businessId || undefined;
+      const includeDebtDue = type === 'debt_borrowed' || type === 'lent';
 
       if (editingTransaction) {
         const res = await updateTransaction(
@@ -269,8 +298,9 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             taskId: taskId || undefined,
             incomeStreamId: type === 'income' ? streamId || undefined : undefined,
             incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+            debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
             note: note.trim() || undefined,
-            currency,
+            currency: walletCurrency,
             notificationPrefs: profile?.notificationPrefs,
           },
           debts,
@@ -340,8 +370,9 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           taskId: taskId || undefined,
           incomeStreamId: type === 'income' ? streamId || undefined : undefined,
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+          debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
           note: note.trim() || (repeatEnabled ? scheduleLabel : undefined),
-          currency,
+          currency: walletCurrency,
           notificationPrefs: profile?.notificationPrefs,
         },
         debts,
@@ -378,7 +409,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           ? res.budgetRemaining >= 0
             ? `${res.budgetTitle}: ${formatMoney(res.budgetRemaining, currency)} left`
             : `${res.budgetTitle}: ${formatMoney(Math.abs(res.budgetRemaining), currency)} over`
-          : `Saved ${formatMoney(amount, currency, { withSymbol: true })}`;
+          : `Saved ${formatMoney(amount, walletCurrency, { withSymbol: true })}`;
 
       pushToast({
         message: repeatEnabled ? `${baseMsg} · Repeats ${repeatFrequency}` : baseMsg,
@@ -397,10 +428,10 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const saveLabel = isEditing
     ? 'Save changes'
     : isFutureSchedule
-      ? `Schedule ${formatMoney(amount, currency, { withSymbol: true })}`
+      ? `Schedule ${formatMoney(amount, walletCurrency, { withSymbol: true })}`
       : repeatEnabled
-        ? `Save & repeat ${formatMoney(amount, currency, { withSymbol: true })}`
-        : `${strings.add.save} ${formatMoney(amount, currency, { withSymbol: true })}`;
+        ? `Save & repeat ${formatMoney(amount, walletCurrency, { withSymbol: true })}`
+        : `${strings.add.save} ${formatMoney(amount, walletCurrency, { withSymbol: true })}`;
 
   return (
     <BottomSheet
@@ -441,7 +472,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           ) : (
             <button
               type="button"
-              disabled={saving || amount <= 0 || !accountId}
+              disabled={saving || amount <= 0 || !accountId || crossCurrencyTransfer}
               onClick={handleSave}
               className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold transition-colors"
             >
@@ -454,14 +485,14 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       {/* Amount Display */}
       <div className="text-center pb-4 border-b border-slate-100 dark:border-slate-800">
         <div className="text-xs text-slate-500 dark:text-slate-400">
-          {currency} · Step {step} of 3
+          {walletCurrency} · Step {step} of 3
         </div>
         <button
           type="button"
           onClick={() => setStep(1)}
           className="mt-1 font-money text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100 hover:text-[#0D7A5F] transition-colors"
         >
-          {formatMoney(amount, currency)}
+          {formatMoney(amount, walletCurrency)}
         </button>
         {isEditing && (
           <div className="mt-1.5 flex items-center justify-center gap-2">
@@ -507,7 +538,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 onClick={() => setAmountStr(String(amount + q))}
                 className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-money text-slate-600 dark:text-slate-300"
               >
-                +{formatMoney(q, currency, { compact: true })}
+                +{formatMoney(q, walletCurrency, { compact: true })}
               </button>
             ))}
           </div>
@@ -690,7 +721,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             <div className="space-y-2.5">
               <div className="text-xs font-medium text-slate-500">Person</div>
               <div className="flex flex-wrap gap-2">
-                {people.map((p) => (
+                {selectablePeople.map((p) => (
                   <button
                     key={p.id}
                     type="button"
@@ -721,6 +752,17 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                   <Plus className="w-3.5 h-3.5" /> Add
                 </button>
               </div>
+              {(type === 'debt_borrowed' || type === 'lent') && (
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-1">Due date (optional)</label>
+                  <input
+                    type="date"
+                    value={debtDueDate}
+                    onChange={(e) => setDebtDueDate(e.target.value)}
+                    className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                  />
+                </div>
+              )}
               {type === 'debt_payment' &&
                 debts
                   .filter((d) => d.direction === 'iOwe' && d.status === 'open' && d.businessId)
@@ -749,7 +791,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             <div className="space-y-3">
               <div className="text-xs font-medium text-slate-500">Business</div>
               <div className="flex flex-wrap gap-2">
-                {businesses.map((b) => (
+                {selectableBusinesses.map((b) => (
                   <button
                     key={b.id}
                     type="button"
@@ -804,9 +846,9 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 onChange={(e) => setAccountId(e.target.value)}
                 className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
               >
-                {accounts.map((a) => (
+                {selectableAccounts.map((a) => (
                   <option key={a.id} value={a.id}>
-                    {a.name} ({formatMoney(a.currentBalance, currency, { compact: true })})
+                    {a.name} ({formatMoney(a.currentBalance, a.currency || currency, { compact: true })})
                   </option>
                 ))}
               </select>
@@ -819,9 +861,9 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                   onChange={(e) => setToAccountId(e.target.value)}
                   className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
                 >
-                  {accounts.map((a) => (
+                  {selectableAccounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name}
+                      {a.name} ({a.currency || currency})
                     </option>
                   ))}
                 </select>
@@ -840,6 +882,15 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               </div>
             )}
           </div>
+
+          {crossCurrencyTransfer && (
+            <div className="flex items-center gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>
+                Transfers require matching wallet currencies ({walletCurrency} → {toWalletCurrency} cannot transfer 1:1). Record separate entries instead.
+              </span>
+            </div>
+          )}
 
           {type === 'transfer' && (repeatEnabled || isEditing) && (
             <div>

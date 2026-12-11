@@ -11,7 +11,9 @@ import {
   Layers,
   PieChart,
   Repeat,
+  Search,
   TrendingUp,
+  X,
 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
@@ -25,7 +27,7 @@ import {
   isSpendTransactionType,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { ExpectedIncomeEvent, RecurringTransaction, Transaction } from '@shared/schemas';
+import type { ExpectedIncomeEvent, RecurringTransaction, Transaction, TransactionType } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
 import {
   createTransactionGroup,
@@ -41,6 +43,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     user,
     profile,
     accounts,
+    people,
     businesses,
     budgetItems,
     debts,
@@ -61,12 +64,19 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [groupName, setGroupName] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [txSearch, setTxSearch] = useState('');
+  const [txTypeFilter, setTxTypeFilter] = useState<'all' | TransactionType>('all');
+  const [txAccountFilter, setTxAccountFilter] = useState<string>('all');
+  const [txDateFrom, setTxDateFrom] = useState('');
+  const [txDateTo, setTxDateTo] = useState('');
   const [incomeModalEvent, setIncomeModalEvent] = useState<ExpectedIncomeEvent | null>(null);
   const [incomeAmountStr, setIncomeAmountStr] = useState('');
   const [incomeAccountId, setIncomeAccountId] = useState('');
   const [incomeSourceId, setIncomeSourceId] = useState('');
 
-  const netSummary = useMemo(() => computeNetSummary(accounts, debts), [accounts, debts]);
+  const activeAccounts = useMemo(() => accounts.filter((a) => !a.archived), [accounts]);
+  const netSummary = useMemo(() => computeNetSummary(accounts, debts, currency), [accounts, debts, currency]);
   const openIOwe = useMemo(
     () => debts.filter((d) => d.direction === 'iOwe' && d.status === 'open' && d.remainingBalance > 0),
     [debts],
@@ -94,7 +104,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     return { earned, spent, plannedIncome, plannedBudget, leftToSpend, budgetPct };
   }, [transactions, currentMonth, incomeStreams, budgetItems]);
 
-  // Actionable alerts (income due, scheduled recurring due, overspend, carried debts)
+  // Actionable alerts (income due, scheduled recurring due, debt due dates, overspend, carried debts)
   const alerts = useMemo(() => {
     const list: Array<{
       id: string;
@@ -105,6 +115,10 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
       recurring?: RecurringTransaction;
     }> = [];
     const today = getDateKey();
+    const d3 = new Date();
+    d3.setDate(d3.getDate() + 3);
+    const in3Days = getDateKey(d3);
+
     for (const ev of expectedIncomeEvents.filter((e) => e.status === 'pending')) {
       list.push({
         id: ev.id,
@@ -123,6 +137,21 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         recurring: rec,
       });
     }
+
+    const seenDebtIds = new Set<string>();
+    for (const d of debts.filter(
+      (x) => x.status === 'open' && x.remainingBalance > 0 && Boolean(x.dueDate && x.dueDate <= in3Days),
+    )) {
+      seenDebtIds.add(d.id);
+      const isOverdue = Boolean(d.dueDate && d.dueDate < today);
+      list.push({
+        id: `due_${d.id}`,
+        title: `${isOverdue ? 'Overdue' : 'Due soon'}: ${d.direction === 'iOwe' ? 'Pay' : 'Collect'} ${d.personName}`,
+        detail: `${formatMoney(d.remainingBalance, currency)} · due ${d.dueDate}`,
+        kind: isOverdue ? 'over' : 'debt',
+      });
+    }
+
     for (const b of budgetItems) {
       const prog = computeBudgetProgress(b.plannedAmount, b.spentAmount);
       if (prog.overBy > 0) {
@@ -134,7 +163,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         });
       }
     }
-    for (const d of debts.filter((x) => x.status === 'open' && x.carriedFromMonth)) {
+    for (const d of debts.filter((x) => x.status === 'open' && x.carriedFromMonth && !seenDebtIds.has(x.id))) {
       list.push({
         id: `debt_${d.id}`,
         title: `${d.direction === 'iOwe' ? 'Pay' : 'Collect'} ${d.personName}`,
@@ -142,7 +171,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         kind: 'debt',
       });
     }
-    return list.slice(0, 5);
+    return list.slice(0, 6);
   }, [expectedIncomeEvents, recurringTransactions, budgetItems, debts, currency]);
 
   // 7-day spending chart data
@@ -162,7 +191,57 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     return days;
   }, [transactions]);
 
-  const recentTxs = useMemo(() => transactions.slice(0, 12), [transactions]);
+  const hasActiveFilters = Boolean(
+    txSearch.trim() || txTypeFilter !== 'all' || txAccountFilter !== 'all' || txDateFrom || txDateTo,
+  );
+
+  const visibleTxs = useMemo(() => {
+    if (!hasActiveFilters) {
+      return transactions.slice(0, 12);
+    }
+    const q = txSearch.trim().toLowerCase();
+    return transactions.filter((tx) => {
+      if (txTypeFilter !== 'all' && tx.type !== txTypeFilter) return false;
+      if (txAccountFilter !== 'all' && tx.accountId !== txAccountFilter && tx.toAccountId !== txAccountFilter) {
+        return false;
+      }
+      if (txDateFrom && tx.date < txDateFrom) return false;
+      if (txDateTo && tx.date > txDateTo) return false;
+      if (q) {
+        const budgetTitle = budgetItems.find((b) => b.id === tx.budgetItemId)?.title || '';
+        const personName = people.find((p) => p.id === tx.personId)?.name || '';
+        const bizName = businesses.find((b) => b.id === tx.businessId)?.name || '';
+        const accName = accounts.find((a) => a.id === tx.accountId)?.name || '';
+        const toAccName = tx.toAccountId ? accounts.find((a) => a.id === tx.toAccountId)?.name || '' : '';
+        const haystack = [
+          tx.note || '',
+          budgetTitle,
+          personName,
+          bizName,
+          accName,
+          toAccName,
+          strings.add.types[tx.type],
+          String(tx.amount),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    hasActiveFilters,
+    transactions,
+    txSearch,
+    txTypeFilter,
+    txAccountFilter,
+    txDateFrom,
+    txDateTo,
+    budgetItems,
+    people,
+    businesses,
+    accounts,
+  ]);
 
   const handleGroupSelected = async () => {
     if (!user || selectedIds.length < 2 || !groupName.trim()) return;
@@ -177,7 +256,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   const openIncomePrompt = (ev: ExpectedIncomeEvent) => {
     setIncomeModalEvent(ev);
     setIncomeAmountStr(String(ev.expectedAmount));
-    setIncomeAccountId(accounts[0]?.id || '');
+    setIncomeAccountId(activeAccounts[0]?.id || accounts[0]?.id || '');
     const firstSource = incomeSources.find((s) => s.streamId === ev.streamId);
     setIncomeSourceId(firstSource?.id || '');
   };
@@ -189,7 +268,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     await resolveExpectedIncomeEvent(user.uid, incomeModalEvent, stream, {
       outcome,
       actualAmount: outcome === 'missed' ? 0 : parseInt(incomeAmountStr || '0', 10) || 0,
-      accountId: incomeAccountId || accounts[0]?.id,
+      accountId: incomeAccountId || activeAccounts[0]?.id || accounts[0]?.id,
       sourceId: incomeSourceId || undefined,
       businessId: src?.businessId,
     });
@@ -201,65 +280,66 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   };
 
   const getEntryDisplay = (tx: Transaction) => {
+    const txCurrency = accounts.find((a) => a.id === tx.accountId)?.currency || currency;
     switch (tx.type) {
       case 'income':
         return {
-          text: formatMoney(tx.amount, currency, { signed: true }),
+          text: formatMoney(tx.amount, txCurrency, { signed: true }),
           cls: 'text-emerald-600 dark:text-emerald-400',
           tag: 'Earned',
         };
       case 'business_draw':
         if (tx.businessDrawKind === 'loan') {
           return {
-            text: formatMoney(tx.amount, currency, { signed: true }),
+            text: formatMoney(tx.amount, txCurrency, { signed: true }),
             cls: 'text-amber-700 dark:text-amber-400',
             tag: 'Biz loan · I owe',
           };
         }
         return {
-          text: formatMoney(tx.amount, currency, { signed: true }),
+          text: formatMoney(tx.amount, txCurrency, { signed: true }),
           cls: 'text-emerald-600 dark:text-emerald-400',
           tag: 'Biz profit',
         };
       case 'debt_borrowed':
         return {
-          text: formatMoney(tx.amount, currency, { signed: true }),
+          text: formatMoney(tx.amount, txCurrency, { signed: true }),
           cls: 'text-amber-700 dark:text-amber-400',
           tag: 'Borrowed · I owe',
         };
       case 'debt_payment':
         return {
-          text: formatMoney(-tx.amount, currency, { signed: true }),
+          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
           cls: 'text-red-600 dark:text-red-400',
           tag: 'Paid debt',
         };
       case 'lent':
         return {
-          text: formatMoney(-tx.amount, currency, { signed: true }),
+          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
           cls: 'text-sky-700 dark:text-sky-400',
           tag: 'Lent · owed to me',
         };
       case 'lent_repayment':
         return {
-          text: formatMoney(tx.amount, currency, { signed: true }),
+          text: formatMoney(tx.amount, txCurrency, { signed: true }),
           cls: 'text-emerald-600 dark:text-emerald-400',
           tag: 'Repaid to me',
         };
       case 'transfer':
         return {
-          text: formatMoney(tx.amount, currency),
+          text: formatMoney(tx.amount, txCurrency),
           cls: 'text-slate-600 dark:text-slate-300',
           tag: 'Transfer',
         };
       case 'business_investment':
         return {
-          text: formatMoney(-tx.amount, currency, { signed: true }),
+          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
           cls: 'text-slate-900 dark:text-slate-100',
           tag: 'Biz in',
         };
       default:
         return {
-          text: formatMoney(-tx.amount, currency, { signed: true }),
+          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
           cls: 'text-slate-900 dark:text-slate-100',
           tag: null,
         };
@@ -311,7 +391,9 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
             {/* Clean 3-column summary: Wallets vs What I owe vs Owed to me */}
             <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-2">
               <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">Wallets</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {netSummary.hasMultipleCurrencies ? `Wallets (${currency})` : 'Wallets'}
+                </div>
                 <div
                   className={`mt-0.5 font-money text-sm font-bold ${
                     netSummary.accountsTotal < 0
@@ -354,32 +436,52 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                 </div>
               </div>
             </div>
+
+            {netSummary.hasMultipleCurrencies && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 font-money">
+                <span>By currency:</span>
+                {netSummary.currencyTotals.map((ct) => (
+                  <span key={ct.currency} className="font-semibold text-slate-700 dark:text-slate-200">
+                    {ct.currency}{' '}
+                    {formatMoney(ct.total, ct.currency, {
+                      compact: true,
+                      withSymbol: true,
+                      signed: ct.total < 0,
+                    })}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-x-4 gap-y-2">
-            {accounts.map((acc) => (
-              <Link
-                key={acc.id}
-                to={`/account/${acc.id}`}
-                className="text-xs hover:underline inline-flex items-center gap-1.5"
-              >
-                <span className="text-slate-500 dark:text-slate-400">{acc.name}</span>
-                <span
-                  className={`font-money font-semibold ${
-                    acc.currentBalance < 0
-                      ? 'text-red-600 dark:text-red-400'
-                      : acc.currentBalance > 0
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-slate-400'
-                  }`}
+            {activeAccounts.map((acc) => {
+              const accCur = acc.currency || currency;
+              return (
+                <Link
+                  key={acc.id}
+                  to={`/account/${acc.id}`}
+                  className="text-xs hover:underline inline-flex items-center gap-1.5"
                 >
-                  {formatMoney(acc.currentBalance, currency, {
-                    compact: true,
-                    signed: acc.currentBalance < 0,
-                  })}
-                </span>
-              </Link>
-            ))}
+                  <span className="text-slate-500 dark:text-slate-400">{acc.name}</span>
+                  <span
+                    className={`font-money font-semibold ${
+                      acc.currentBalance < 0
+                        ? 'text-red-600 dark:text-red-400'
+                        : acc.currentBalance > 0
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-400'
+                    }`}
+                  >
+                    {formatMoney(acc.currentBalance, accCur, {
+                      compact: true,
+                      withSymbol: accCur !== currency,
+                      signed: acc.currentBalance < 0,
+                    })}
+                  </span>
+                </Link>
+              );
+            })}
           </div>
         </section>
 
@@ -706,24 +808,123 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         </section>
       </div>
 
-      {/* Recent Activity with Multi-Select Grouping & Tap-to-Edit */}
+      {/* Recent Activity with Search/Filters, Multi-Select Grouping & Tap-to-Edit */}
       <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
         <div className="flex items-center justify-between gap-3 mb-3">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Recent entries</h2>
-          {recentTxs.length >= 2 && (
-            <button
-              type="button"
-              onClick={() => {
-                setSelecting(!selecting);
-                setSelectedIds([]);
-              }}
-              className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300"
-            >
-              <Layers className="w-3.5 h-3.5" />
-              {selecting ? 'Cancel' : 'Group'}
-            </button>
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {hasActiveFilters ? 'Filtered entries' : 'Recent entries'}
+            </h2>
+            {hasActiveFilters && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Showing {visibleTxs.length} matching {visibleTxs.length === 1 ? 'entry' : 'entries'}
+              </p>
+            )}
+          </div>
+          {transactions.length > 0 && (
+            <div className={`grid gap-2 shrink-0 ${transactions.length >= 2 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              <button
+                type="button"
+                onClick={() => setSearchOpen((v) => !v)}
+                className={`min-h-[36px] px-3 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1.5 ${
+                  searchOpen || hasActiveFilters
+                    ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <Search className="w-3.5 h-3.5" />
+                Search
+              </button>
+              {transactions.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelecting(!selecting);
+                    setSelectedIds([]);
+                  }}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 text-slate-700 dark:text-slate-300"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  {selecting ? 'Cancel' : 'Group'}
+                </button>
+              )}
+            </div>
           )}
         </div>
+
+        {(searchOpen || hasActiveFilters) && (
+          <div className="mb-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/80 p-3 space-y-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={txSearch}
+                onChange={(e) => setTxSearch(e.target.value)}
+                placeholder="Search note, person, business, wallet, or amount..."
+                className="w-full min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] pl-8 pr-3 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              <select
+                aria-label="Filter by type"
+                value={txTypeFilter}
+                onChange={(e) => setTxTypeFilter(e.target.value as 'all' | TransactionType)}
+                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="all">All types</option>
+                {(Object.keys(strings.add.types) as TransactionType[]).map((tKey) => (
+                  <option key={tKey} value={tKey}>
+                    {strings.add.types[tKey]}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by wallet"
+                value={txAccountFilter}
+                onChange={(e) => setTxAccountFilter(e.target.value)}
+                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="all">All wallets</option>
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="date"
+                aria-label="From date"
+                value={txDateFrom}
+                onChange={(e) => setTxDateFrom(e.target.value)}
+                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
+              />
+              <input
+                type="date"
+                aria-label="To date"
+                value={txDateTo}
+                onChange={(e) => setTxDateTo(e.target.value)}
+                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
+              />
+            </div>
+            {hasActiveFilters && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTxSearch('');
+                    setTxTypeFilter('all');
+                    setTxAccountFilter('all');
+                    setTxDateFrom('');
+                    setTxDateTo('');
+                  }}
+                  className="text-xs font-medium text-[#0D7A5F] dark:text-emerald-400 inline-flex items-center gap-1 hover:underline"
+                >
+                  <X className="w-3.5 h-3.5" /> Clear filters
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {selecting && selectedIds.length >= 2 && (
           <div className="mb-4 flex items-center gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
@@ -744,20 +945,24 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
           </div>
         )}
 
-        {recentTxs.length === 0 ? (
+        {visibleTxs.length === 0 ? (
           <div className="py-8 text-center">
-            <p className="text-sm text-slate-500 dark:text-slate-400">{strings.home.emptyTransactions}</p>
-            <button
-              type="button"
-              onClick={() => openAddSheet()}
-              className="mt-3 min-h-[44px] px-5 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium"
-            >
-              {strings.home.addFirst}
-            </button>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              {hasActiveFilters ? 'No entries match these filters.' : strings.home.emptyTransactions}
+            </p>
+            {!hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => openAddSheet()}
+                className="mt-3 min-h-[44px] px-5 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium"
+              >
+                {strings.home.addFirst}
+              </button>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
-            {recentTxs.map((tx) => {
+            {visibleTxs.map((tx) => {
               const display = getEntryDisplay(tx);
               const checked = selectedIds.includes(tx.id);
               const budgetTitle = budgetItems.find((b) => b.id === tx.budgetItemId)?.title;
@@ -866,7 +1071,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                   onChange={(e) => setIncomeAccountId(e.target.value)}
                   className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
                 >
-                  {accounts.map((a) => (
+                  {(activeAccounts.length > 0 ? activeAccounts : accounts).map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.name}
                     </option>

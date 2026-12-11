@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { signOut } from 'firebase/auth';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
+  Archive,
+  ArchiveRestore,
   Bell,
   Briefcase,
   ChevronRight,
@@ -20,6 +22,7 @@ import {
   SkipForward,
   Sparkles,
   Trash2,
+  Upload,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -31,12 +34,16 @@ import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { auth, db } from '../lib/firebase';
 import {
+  archiveAccount,
+  archiveBusiness,
+  archivePerson,
   createOrUpdateAccount,
   deleteAccount,
   deleteBusiness,
   deletePerson,
   deleteRecurringTransaction,
   executeRecurringTransaction,
+  exportUserSnapshot,
   loadDemoData,
   makeId,
   saveBusiness,
@@ -47,6 +54,11 @@ import {
   updateUserProfile,
   wipeUserDataForReset,
 } from '../lib/maliData';
+import {
+  registerPushSubscriptionWithWorker,
+  syncReportScheduleWithWorker,
+  urlBase64ToUint8Array,
+} from '../lib/workerSync';
 import { useUiStore } from '../store/uiStore';
 
 type ManageSheet = 'accounts' | 'people' | 'businesses' | 'streams' | 'scheduled' | 'logs' | 'reset' | null;
@@ -81,6 +93,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     businesses,
     incomeStreams,
     incomeSources,
+    budgetItems,
     recurringTransactions,
     debts,
     tasks,
@@ -95,11 +108,19 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const [sheet, setSheet] = useState<ManageSheet>(null);
   const [resetInput, setResetInput] = useState('');
   const [busy, setBusy] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [pendingRefAction, setPendingRefAction] = useState<{
+    kind: 'account' | 'person' | 'business';
+    id: string;
+    name: string;
+    refs: number;
+  } | null>(null);
 
   // Quick add / edit states
   const [editingAccId, setEditingAccId] = useState<string | null>(null);
   const [accName, setAccName] = useState('');
   const [accType, setAccType] = useState<AccountType>('mobile_money');
+  const [accCurrency, setAccCurrency] = useState<CurrencyCode>(currency);
   const [accOpening, setAccOpening] = useState('');
   const [accBal, setAccBal] = useState('');
 
@@ -120,6 +141,13 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const [sourceBizId, setSourceBizId] = useState('');
 
   if (!user || !profile) return null;
+
+  const activeAccounts = accounts.filter((a) => !a.archived);
+  const archivedAccounts = accounts.filter((a) => a.archived);
+  const activePeople = people.filter((p) => !p.archived);
+  const archivedPeople = people.filter((p) => p.archived);
+  const activeBusinesses = businesses.filter((b) => !b.archived);
+  const archivedBusinesses = businesses.filter((b) => b.archived);
 
   const referralUrl = `${window.location.origin}/r/${profile.referralCode}`;
 
@@ -147,13 +175,17 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       return;
     }
     const vapidKey = import.meta.env.VITE_VAPID_PUBLIC_KEY;
+    let workerSynced = false;
     if (vapidKey) {
       try {
         const reg = await navigator.serviceWorker.ready;
-        const sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: vapidKey,
-        });
+        const existing = await reg.pushManager.getSubscription();
+        const sub =
+          existing ||
+          (await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(vapidKey),
+          }));
         const json = sub.toJSON();
         const subId = makeId('sub');
         await setDoc(doc(db, 'users', user.uid, 'pushSubscriptions', subId), {
@@ -164,14 +196,39 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           auth: json.keys?.auth || '',
           createdAt: serverTimestamp(),
         });
+        workerSynced = await registerPushSubscriptionWithWorker(json);
       } catch {
-        // fallback toggle still saves
+        // fallback toggle still saves locally
       }
     }
     await updateUserProfile(user.uid, {
       notificationPrefs: { ...profile.notificationPrefs, pushEnabled: true },
     });
-    pushToast({ message: 'Push alerts enabled', tone: 'success' });
+    pushToast({
+      message: workerSynced ? 'Push alerts enabled and synced' : 'Push alerts enabled',
+      tone: 'success',
+    });
+  };
+
+  const handleReportFrequencyChange = async (frequency: 'off' | 'weekly' | 'monthly') => {
+    await updateUserProfile(user.uid, { reportFrequency: frequency });
+    const synced = await syncReportScheduleWithWorker({
+      frequency,
+      profile,
+      transactions,
+      budgetItems,
+      incomeStreams,
+      debts,
+    });
+    pushToast({
+      message:
+        frequency === 'off'
+          ? 'Scheduled email digests paused'
+          : synced
+            ? `${frequency === 'weekly' ? 'Weekly' : 'Monthly'} digest scheduled`
+            : `Digest preference saved (${frequency})`,
+      tone: 'success',
+    });
   };
 
   const exportCsv = () => {
@@ -188,6 +245,25 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     a.download = `mali-transactions-${getDateKey()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const exportJsonBackup = async () => {
+    setBusy(true);
+    try {
+      const snapshot = await exportUserSnapshot(user.uid);
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `mali-backup-${getDateKey()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      pushToast({ message: 'Full JSON backup downloaded', tone: 'success' });
+    } catch {
+      pushToast({ message: 'Could not export backup', tone: 'error' });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleResetAccount = async () => {
@@ -251,9 +327,9 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       {/* Manage Lists */}
       <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
         {[
-          { key: 'accounts' as const, label: strings.me.accounts, count: accounts.length, icon: Wallet },
-          { key: 'people' as const, label: strings.me.people, count: people.length, icon: Users },
-          { key: 'businesses' as const, label: strings.me.businesses, count: businesses.length, icon: Briefcase },
+          { key: 'accounts' as const, label: strings.me.accounts, count: activeAccounts.length, icon: Wallet },
+          { key: 'people' as const, label: strings.me.people, count: activePeople.length, icon: Users },
+          { key: 'businesses' as const, label: strings.me.businesses, count: activeBusinesses.length, icon: Briefcase },
           { key: 'streams' as const, label: strings.me.incomeStreams, count: incomeStreams.length, icon: Plus },
           { key: 'scheduled' as const, label: strings.me.scheduled, count: recurringTransactions.length, icon: Repeat },
           { key: 'logs' as const, label: strings.me.logs, count: activityLogs.length, icon: History },
@@ -263,7 +339,11 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             <button
               key={row.key}
               type="button"
-              onClick={() => setSheet(row.key)}
+              onClick={() => {
+                setPendingRefAction(null);
+                setShowArchived(false);
+                setSheet(row.key);
+              }}
               className="w-full min-h-[54px] px-5 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/40"
             >
               <span className="flex items-center gap-3 text-sm font-medium">
@@ -294,9 +374,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             <select
               value={profile.reportFrequency}
               onChange={(e) =>
-                void updateUserProfile(user.uid, {
-                  reportFrequency: e.target.value as 'off' | 'weekly' | 'monthly',
-                })
+                void handleReportFrequencyChange(e.target.value as 'off' | 'weekly' | 'monthly')
               }
               className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-xs"
             >
@@ -311,6 +389,22 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             >
               <Download className="w-3.5 h-3.5" /> {strings.me.exportCsv}
             </button>
+          </div>
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void exportJsonBackup()}
+              className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" /> Backup JSON
+            </button>
+            <Link
+              to="/restore"
+              className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5"
+            >
+              <Upload className="w-3.5 h-3.5" /> Restore backup
+            </Link>
           </div>
         </section>
 
@@ -437,56 +531,163 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
         onClose={() => {
           setSheet(null);
           setEditingAccId(null);
+          setPendingRefAction(null);
         }}
         title="Accounts"
       >
         <div className="space-y-4">
-          <div className="space-y-2">
-            {accounts.map((a) => (
-              <div key={a.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
-                <Link to={`/account/${a.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{a.name}</div>
-                  <div
-                    className={`text-xs font-money ${
-                      a.currentBalance < 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-500'
-                    }`}
-                  >
-                    {formatMoney(a.currentBalance, currency, {
-                      withSymbol: true,
-                      signed: a.currentBalance < 0,
-                    })}
-                  </div>
-                </Link>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    aria-label={`Edit ${a.name}`}
-                    onClick={() => {
-                      setEditingAccId(a.id);
-                      setAccName(a.name);
-                      setAccType(a.type);
-                      setAccOpening(String(a.openingBalance));
-                      setAccBal(String(a.currentBalance));
-                    }}
-                    className="p-2 text-slate-400 hover:text-[#0D7A5F]"
-                  >
-                    <Pencil className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete ${a.name}`}
-                    onClick={async () => {
-                      await deleteAccount(user.uid, a.id);
-                      pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
-                    }}
-                    className="p-2 text-slate-400 hover:text-red-500"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+          {pendingRefAction?.kind === 'account' && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                <span className="font-semibold">{pendingRefAction.name}</span> is used in {pendingRefAction.refs} record
+                {pendingRefAction.refs === 1 ? '' : 's'}. Archive it to keep history intact, or delete permanently.
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingRefAction(null)}
+                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await archiveAccount(user.uid, pendingRefAction.id, true);
+                    setPendingRefAction(null);
+                    pushToast({ message: 'Wallet archived', tone: 'neutral' });
+                  }}
+                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold"
+                >
+                  Archive
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await deleteAccount(user.uid, pendingRefAction.id);
+                    setPendingRefAction(null);
+                    pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
+                  }}
+                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold"
+                >
+                  Delete
+                </button>
               </div>
-            ))}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {activeAccounts.map((a) => {
+              const accCur = a.currency || currency;
+              const refs =
+                transactions.filter((t) => t.accountId === a.id || t.toAccountId === a.id).length +
+                recurringTransactions.filter((r) => r.accountId === a.id || r.toAccountId === a.id).length;
+              return (
+                <div key={a.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                  <Link to={`/account/${a.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{a.name}</span>
+                      {accCur !== currency && (
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                          {accCur}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className={`text-xs font-money ${
+                        a.currentBalance < 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-500'
+                      }`}
+                    >
+                      {formatMoney(a.currentBalance, accCur, {
+                        withSymbol: true,
+                        signed: a.currentBalance < 0,
+                      })}
+                    </div>
+                  </Link>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Edit ${a.name}`}
+                      onClick={() => {
+                        setEditingAccId(a.id);
+                        setAccName(a.name);
+                        setAccType(a.type);
+                        setAccCurrency(a.currency || currency);
+                        setAccOpening(String(a.openingBalance));
+                        setAccBal(String(a.currentBalance));
+                      }}
+                      className="p-2 text-slate-400 hover:text-[#0D7A5F]"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Archive ${a.name}`}
+                      onClick={async () => {
+                        await archiveAccount(user.uid, a.id, true);
+                        pushToast({ message: 'Wallet archived', tone: 'neutral' });
+                      }}
+                      className="p-2 text-slate-400 hover:text-amber-600"
+                    >
+                      <Archive className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete ${a.name}`}
+                      onClick={async () => {
+                        if (refs > 0) {
+                          setPendingRefAction({ kind: 'account', id: a.id, name: a.name, refs });
+                        } else {
+                          await deleteAccount(user.uid, a.id);
+                          pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
+                        }
+                      }}
+                      className="p-2 text-slate-400 hover:text-red-500"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
+
+          {archivedAccounts.length > 0 && (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+              >
+                {showArchived ? 'Hide archived' : `Archived wallets (${archivedAccounts.length})`}
+              </button>
+              {showArchived && (
+                <div className="mt-2 space-y-2">
+                  {archivedAccounts.map((a) => (
+                    <div key={a.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/70 dark:border-slate-800/70 px-3.5 py-2 opacity-75">
+                      <Link to={`/account/${a.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                        <div className="text-xs font-medium truncate">{a.name}</div>
+                        <div className="text-[11px] font-money text-slate-500">
+                          {formatMoney(a.currentBalance, a.currency || currency, { withSymbol: true })}
+                        </div>
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await archiveAccount(user.uid, a.id, false);
+                          pushToast({ message: 'Wallet restored', tone: 'success' });
+                        }}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                      >
+                        <ArchiveRestore className="w-3.5 h-3.5" /> Restore
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
             <div className="text-xs font-semibold text-slate-500">
               {editingAccId ? 'Edit wallet' : 'New wallet'}
@@ -497,7 +698,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                 value={accName}
                 onChange={(e) => setAccName(e.target.value)}
                 placeholder="Name"
-                className="col-span-5 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+                className="col-span-6 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
               />
               <select
                 value={accType}
@@ -509,13 +710,23 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                 <option value="cash">Cash</option>
                 <option value="other">Other</option>
               </select>
+              <select
+                aria-label="Wallet currency"
+                value={accCurrency}
+                onChange={(e) => setAccCurrency(e.target.value as CurrencyCode)}
+                className="col-span-3 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs font-semibold"
+              >
+                {(Object.keys(CURRENCY_META) as CurrencyCode[]).map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
               <input
                 type="number"
                 inputMode="numeric"
                 value={accBal}
                 onChange={(e) => setAccBal(e.target.value)}
-                placeholder={editingAccId ? 'Current bal' : 'Balance'}
-                className="col-span-4 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
+                placeholder={editingAccId ? 'Current balance' : 'Balance'}
+                className={`${editingAccId ? 'col-span-6' : 'col-span-12'} min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money`}
               />
               {editingAccId && (
                 <input
@@ -524,7 +735,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                   value={accOpening}
                   onChange={(e) => setAccOpening(e.target.value)}
                   placeholder="Opening balance"
-                  className="col-span-12 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
+                  className="col-span-6 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
                 />
               )}
             </div>
@@ -535,6 +746,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                   onClick={() => {
                     setEditingAccId(null);
                     setAccName('');
+                    setAccCurrency(currency);
                     setAccOpening('');
                     setAccBal('');
                   }}
@@ -553,12 +765,14 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                     id: editingAccId || undefined,
                     name: accName.trim(),
                     type: accType,
+                    currency: accCurrency === currency ? undefined : accCurrency,
                     openingBalance: openBal,
                     currentBalance: bal,
                   });
                   pushToast({ message: editingAccId ? 'Wallet updated' : 'Wallet added', tone: 'success' });
                   setEditingAccId(null);
                   setAccName('');
+                  setAccCurrency(currency);
                   setAccOpening('');
                   setAccBal('');
                 }}
@@ -577,50 +791,147 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
         onClose={() => {
           setSheet(null);
           setEditingPersonId(null);
+          setPendingRefAction(null);
         }}
         title="People"
       >
         <div className="space-y-4">
-          <div className="space-y-2">
-            {people.map((p) => (
-              <div key={p.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
-                <Link to={`/person/${p.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{p.name}</div>
-                  {(p.phone || p.note) && (
-                    <div className="text-xs text-slate-500 truncate">
-                      {[p.phone, p.note].filter(Boolean).join(' · ')}
-                    </div>
-                  )}
-                </Link>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    aria-label={`Edit ${p.name}`}
-                    onClick={() => {
-                      setEditingPersonId(p.id);
-                      setPersonName(p.name);
-                      setPersonPhone(p.phone || '');
-                      setPersonNote(p.note || '');
-                    }}
-                    className="p-2 text-slate-400 hover:text-[#0D7A5F]"
-                  >
-                    <Pencil className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete ${p.name}`}
-                    onClick={async () => {
-                      await deletePerson(user.uid, p.id);
-                      pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
-                    }}
-                    className="p-2 text-slate-400 hover:text-red-500"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+          {pendingRefAction?.kind === 'person' && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                <span className="font-semibold">{pendingRefAction.name}</span> is linked to {pendingRefAction.refs} record
+                {pendingRefAction.refs === 1 ? '' : 's'}. Archive to hide from new pickers while keeping history, or delete permanently.
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingRefAction(null)}
+                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await archivePerson(user.uid, pendingRefAction.id, true);
+                    setPendingRefAction(null);
+                    pushToast({ message: 'Person archived', tone: 'neutral' });
+                  }}
+                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold"
+                >
+                  Archive
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await deletePerson(user.uid, pendingRefAction.id);
+                    setPendingRefAction(null);
+                    pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
+                  }}
+                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold"
+                >
+                  Delete
+                </button>
               </div>
-            ))}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {activePeople.map((p) => {
+              const refs =
+                transactions.filter((t) => t.personId === p.id).length +
+                debts.filter((d) => d.personId === p.id).length +
+                tasks.filter((t) => (t.associationType === 'person' && t.associationId === p.id) || t.collaborators?.includes(p.id)).length;
+              return (
+                <div key={p.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                  <Link to={`/person/${p.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{p.name}</div>
+                    {(p.phone || p.note) && (
+                      <div className="text-xs text-slate-500 truncate">
+                        {[p.phone, p.note].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                  </Link>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Edit ${p.name}`}
+                      onClick={() => {
+                        setEditingPersonId(p.id);
+                        setPersonName(p.name);
+                        setPersonPhone(p.phone || '');
+                        setPersonNote(p.note || '');
+                      }}
+                      className="p-2 text-slate-400 hover:text-[#0D7A5F]"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Archive ${p.name}`}
+                      onClick={async () => {
+                        await archivePerson(user.uid, p.id, true);
+                        pushToast({ message: 'Person archived', tone: 'neutral' });
+                      }}
+                      className="p-2 text-slate-400 hover:text-amber-600"
+                    >
+                      <Archive className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete ${p.name}`}
+                      onClick={async () => {
+                        if (refs > 0) {
+                          setPendingRefAction({ kind: 'person', id: p.id, name: p.name, refs });
+                        } else {
+                          await deletePerson(user.uid, p.id);
+                          pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
+                        }
+                      }}
+                      className="p-2 text-slate-400 hover:text-red-500"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
+
+          {archivedPeople.length > 0 && (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+              >
+                {showArchived ? 'Hide archived' : `Archived people (${archivedPeople.length})`}
+              </button>
+              {showArchived && (
+                <div className="mt-2 space-y-2">
+                  {archivedPeople.map((p) => (
+                    <div key={p.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/70 dark:border-slate-800/70 px-3.5 py-2 opacity-75">
+                      <Link to={`/person/${p.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                        <div className="text-xs font-medium truncate">{p.name}</div>
+                        {p.phone && <div className="text-[11px] text-slate-500 truncate">{p.phone}</div>}
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await archivePerson(user.uid, p.id, false);
+                          pushToast({ message: 'Person restored', tone: 'success' });
+                        }}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                      >
+                        <ArchiveRestore className="w-3.5 h-3.5" /> Restore
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
             <div className="text-xs font-semibold text-slate-500">
               {editingPersonId ? 'Edit person' : 'New person'}
@@ -694,45 +1005,144 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
         onClose={() => {
           setSheet(null);
           setEditingBizId(null);
+          setPendingRefAction(null);
         }}
         title="Businesses"
       >
         <div className="space-y-4">
-          <div className="space-y-2">
-            {businesses.map((b) => (
-              <div key={b.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
-                <Link to={`/business/${b.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{b.name}</div>
-                  {b.note && <div className="text-xs text-slate-500 truncate">{b.note}</div>}
-                </Link>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    aria-label={`Edit ${b.name}`}
-                    onClick={() => {
-                      setEditingBizId(b.id);
-                      setBizName(b.name);
-                      setBizNote(b.note || '');
-                    }}
-                    className="p-2 text-slate-400 hover:text-[#0D7A5F]"
-                  >
-                    <Pencil className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Delete ${b.name}`}
-                    onClick={async () => {
-                      await deleteBusiness(user.uid, b.id);
-                      pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
-                    }}
-                    className="p-2 text-slate-400 hover:text-red-500"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
+          {pendingRefAction?.kind === 'business' && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                <span className="font-semibold">{pendingRefAction.name}</span> is linked to {pendingRefAction.refs} record
+                {pendingRefAction.refs === 1 ? '' : 's'}. Archive to preserve reports, or delete permanently.
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingRefAction(null)}
+                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await archiveBusiness(user.uid, pendingRefAction.id, true);
+                    setPendingRefAction(null);
+                    pushToast({ message: 'Business archived', tone: 'neutral' });
+                  }}
+                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold"
+                >
+                  Archive
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await deleteBusiness(user.uid, pendingRefAction.id);
+                    setPendingRefAction(null);
+                    pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+                  }}
+                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold"
+                >
+                  Delete
+                </button>
               </div>
-            ))}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {activeBusinesses.map((b) => {
+              const refs =
+                transactions.filter((t) => t.businessId === b.id).length +
+                debts.filter((d) => d.businessId === b.id).length +
+                tasks.filter((t) => t.associationType === 'business' && t.associationId === b.id).length +
+                incomeSources.filter((s) => s.businessId === b.id).length +
+                recurringTransactions.filter((r) => r.businessId === b.id).length;
+              return (
+                <div key={b.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                  <Link to={`/business/${b.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{b.name}</div>
+                    {b.note && <div className="text-xs text-slate-500 truncate">{b.note}</div>}
+                  </Link>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Edit ${b.name}`}
+                      onClick={() => {
+                        setEditingBizId(b.id);
+                        setBizName(b.name);
+                        setBizNote(b.note || '');
+                      }}
+                      className="p-2 text-slate-400 hover:text-[#0D7A5F]"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Archive ${b.name}`}
+                      onClick={async () => {
+                        await archiveBusiness(user.uid, b.id, true);
+                        pushToast({ message: 'Business archived', tone: 'neutral' });
+                      }}
+                      className="p-2 text-slate-400 hover:text-amber-600"
+                    >
+                      <Archive className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete ${b.name}`}
+                      onClick={async () => {
+                        if (refs > 0) {
+                          setPendingRefAction({ kind: 'business', id: b.id, name: b.name, refs });
+                        } else {
+                          await deleteBusiness(user.uid, b.id);
+                          pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+                        }
+                      }}
+                      className="p-2 text-slate-400 hover:text-red-500"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
+
+          {archivedBusinesses.length > 0 && (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+              >
+                {showArchived ? 'Hide archived' : `Archived businesses (${archivedBusinesses.length})`}
+              </button>
+              {showArchived && (
+                <div className="mt-2 space-y-2">
+                  {archivedBusinesses.map((b) => (
+                    <div key={b.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/70 dark:border-slate-800/70 px-3.5 py-2 opacity-75">
+                      <Link to={`/business/${b.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                        <div className="text-xs font-medium truncate">{b.name}</div>
+                        {b.note && <div className="text-[11px] text-slate-500 truncate">{b.note}</div>}
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await archiveBusiness(user.uid, b.id, false);
+                          pushToast({ message: 'Business restored', tone: 'success' });
+                        }}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                      >
+                        <ArchiveRestore className="w-3.5 h-3.5" /> Restore
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
             <div className="text-xs font-semibold text-slate-500">
               {editingBizId ? 'Edit business' : 'New business'}
@@ -880,7 +1290,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                   className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
                 >
                   <option value="">No biz</option>
-                  {businesses.map((b) => (
+                  {activeBusinesses.map((b) => (
                     <option key={b.id} value={b.id}>{b.name}</option>
                   ))}
                 </select>

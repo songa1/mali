@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, Pencil, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Pencil, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import { computeBusinessPosition, formatMoney, formatMonthLabel } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
-import { deleteBusiness, saveBusiness } from '../lib/maliData';
+import { archiveBusiness, deleteBusiness, saveBusiness } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
 export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
@@ -59,6 +59,8 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
     );
   }
 
+  const refCount = bizTxs.length + bizTasks.length;
+
   const openEdit = () => {
     setEditName(biz.name);
     setEditNote(biz.note || '');
@@ -77,6 +79,19 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
       });
       setEditOpen(false);
       pushToast({ message: 'Business updated', tone: 'success' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleArchive = async () => {
+    if (!user) return;
+    setSaving(true);
+    try {
+      const next = !biz.archived;
+      await archiveBusiness(user.uid, biz.id, next);
+      setEditOpen(false);
+      pushToast({ message: next ? 'Business archived' : 'Business restored', tone: next ? 'neutral' : 'success' });
     } finally {
       setSaving(false);
     }
@@ -103,7 +118,14 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
             <ArrowLeft className="w-5 h-5" />
           </Link>
           <div className="min-w-0">
-            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 truncate">{biz.name}</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 truncate">{biz.name}</h1>
+              {biz.archived && (
+                <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  Archived
+                </span>
+              )}
+            </div>
             {biz.note && <p className="text-xs text-slate-500 truncate">{biz.note}</p>}
           </div>
         </div>
@@ -257,14 +279,25 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
         title="Edit business"
         footer={
           <div className="flex items-center gap-2">
+            {refCount === 0 && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleDeleteBusiness()}
+                aria-label="Delete business"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
             <button
               type="button"
               disabled={saving}
-              onClick={() => void handleDeleteBusiness()}
-              aria-label="Delete business"
-              className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+              onClick={() => void handleToggleArchive()}
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
             >
-              <Trash2 className="w-4 h-4" />
+              {biz.archived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
+              {biz.archived ? 'Restore' : 'Archive'}
             </button>
             <button
               type="submit"
@@ -272,7 +305,7 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
               disabled={saving || !editName.trim()}
               className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
             >
-              {saving ? 'Saving...' : 'Save changes'}
+              {saving ? 'Saving...' : 'Save'}
             </button>
           </div>
         }
@@ -297,6 +330,11 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
               className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent p-3 text-sm"
             />
           </div>
+          {refCount > 0 && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Linked to {refCount} {refCount === 1 ? 'record' : 'records'}. Archive hides it from active pickers while preserving history.
+            </p>
+          )}
         </form>
       </BottomSheet>
     </div>

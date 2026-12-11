@@ -23,6 +23,7 @@ import {
 } from '@shared/finance';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { auth } from '../lib/firebase';
+import { syncReportScheduleWithWorker } from '../lib/workerSync';
 import { useUiStore } from '../store/uiStore';
 
 const PIE_COLORS = ['#0D7A5F', '#0284C7', '#D97706', '#7C3AED', '#DC2626', '#64748B'];
@@ -30,6 +31,7 @@ const PIE_COLORS = ['#0D7A5F', '#0284C7', '#D97706', '#7C3AED', '#DC2626', '#647
 export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
   const {
     profile,
+    accounts,
     transactions,
     budgetItems,
     incomeStreams,
@@ -42,6 +44,10 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
   const activeMonth = useUiStore((s) => s.activeMonth);
   const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
+  const hasMultipleCurrencies = useMemo(
+    () => new Set(accounts.map((a) => a.currency || currency)).size > 1,
+    [accounts, currency],
+  );
 
   const [scope, setScope] = useState<'month' | 'year'>('month');
   const [sendingReport, setSendingReport] = useState(false);
@@ -189,6 +195,16 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
         }),
       });
       if (!res.ok) throw new Error('Failed to queue email report');
+      if (profile && profile.reportFrequency !== 'off') {
+        void syncReportScheduleWithWorker({
+          frequency: profile.reportFrequency,
+          profile,
+          transactions,
+          budgetItems,
+          incomeStreams,
+          debts,
+        });
+      }
       pushToast({ message: 'Report email queued', tone: 'success' });
     } catch {
       pushToast({ message: 'Could not reach report worker', tone: 'error' });
@@ -204,6 +220,7 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
           <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Reports</h1>
           <p className="text-xs text-slate-500">
             {scope === 'month' ? formatMonthLabel(activeMonth) : selectedYear}
+            {hasMultipleCurrencies ? ` · Charts grouped in ${currency}` : ''}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">

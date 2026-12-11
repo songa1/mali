@@ -558,9 +558,27 @@ export function computeAccountSummary(
   };
 }
 
+export function computeAccountCurrencyTotals(
+  accounts: Array<Pick<Account, 'currentBalance' | 'currency' | 'archived'>>,
+  defaultCurrency: CurrencyCode = 'RWF',
+): Array<{ currency: CurrencyCode; total: number; positive: number; negative: number }> {
+  const map = new Map<CurrencyCode, { total: number; positive: number; negative: number }>();
+  for (const a of accounts) {
+    if (a.archived) continue;
+    const cur = a.currency || defaultCurrency;
+    const prev = map.get(cur) || { total: 0, positive: 0, negative: 0 };
+    prev.total += a.currentBalance;
+    if (a.currentBalance >= 0) prev.positive += a.currentBalance;
+    else prev.negative += a.currentBalance;
+    map.set(cur, prev);
+  }
+  return Array.from(map.entries()).map(([currency, stats]) => ({ currency, ...stats }));
+}
+
 export function computeNetSummary(
-  accounts: Array<Pick<Account, 'currentBalance'>>,
+  accounts: Array<Pick<Account, 'currentBalance' | 'currency' | 'archived'>>,
   debts: Array<Pick<Debt, 'direction' | 'status' | 'remainingBalance'>>,
+  defaultCurrency?: CurrencyCode,
 ): {
   accountsTotal: number;
   positiveAccountsTotal: number;
@@ -570,12 +588,19 @@ export function computeNetSummary(
   debtNet: number;
   netAfterDebts: number;
   netPosition: number;
+  currencyTotals: Array<{ currency: CurrencyCode; total: number; positive: number; negative: number }>;
+  hasMultipleCurrencies: boolean;
 } {
+  const currencyTotals = computeAccountCurrencyTotals(accounts, defaultCurrency || 'RWF');
+  const hasMultipleCurrencies = currencyTotals.length > 1;
+
   let accountsTotal = 0;
   let positiveAccountsTotal = 0;
   let negativeAccountsTotal = 0;
 
   for (const a of accounts) {
+    if (a.archived) continue;
+    if (defaultCurrency && (a.currency || defaultCurrency) !== defaultCurrency) continue;
     accountsTotal += a.currentBalance;
     if (a.currentBalance >= 0) positiveAccountsTotal += a.currentBalance;
     else negativeAccountsTotal += a.currentBalance;
@@ -602,5 +627,8 @@ export function computeNetSummary(
     debtNet,
     netAfterDebts,
     netPosition,
+    currencyTotals,
+    hasMultipleCurrencies,
   };
 }
+

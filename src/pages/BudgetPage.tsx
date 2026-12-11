@@ -21,6 +21,7 @@ import {
   computeCategoryLimitProgress,
   formatMoney,
   formatMonthLabel,
+  getDateKey,
   shiftMonth,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
@@ -33,6 +34,7 @@ import {
   deleteBudgetItem,
   saveBudgetItem,
   updateCategoryLimit,
+  updateDebtMeta,
 } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
@@ -480,6 +482,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
   const renderDebtSection = (direction: 'iOwe' | 'theyOwe') => {
     const list = debts.filter((d) => d.direction === direction);
+    const today = getDateKey();
+    const in3Days = (() => {
+      const dt = new Date();
+      dt.setDate(dt.getDate() + 3);
+      return getDateKey(dt);
+    })();
     if (list.length === 0) {
       return (
         <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
@@ -503,6 +511,8 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           const expanded = expandedDebtId === d.id;
           const history = transactions.filter((t) => t.debtId === d.id);
           const pct = d.principalTotal > 0 ? Math.min(100, Math.round((d.paidTotal / d.principalTotal) * 100)) : 100;
+          const isOverdue = d.status === 'open' && Boolean(d.dueDate && d.dueDate < today);
+          const isDueSoon = d.status === 'open' && !isOverdue && Boolean(d.dueDate && d.dueDate <= in3Days);
 
           return (
             <div
@@ -540,6 +550,19 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                     {d.carriedFromMonth && (
                       <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
                         · {strings.budget.carried} ({d.carriedFromMonth})
+                      </span>
+                    )}
+                    {d.dueDate && d.status === 'open' && (
+                      <span
+                        className={`text-[11px] font-medium ${
+                          isOverdue
+                            ? 'text-red-600 dark:text-red-400'
+                            : isDueSoon
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        · {isOverdue ? `Overdue (${d.dueDate})` : `Due ${d.dueDate}`}
                       </span>
                     )}
                     {expanded ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
@@ -604,25 +627,60 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </div>
 
               {expanded && (
-                <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                  {d.status === 'open' && user && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800/70">
+                      <label className="flex items-center gap-1.5 text-xs text-slate-500">
+                        <span>Due date</span>
+                        <input
+                          type="date"
+                          value={d.dueDate || ''}
+                          onChange={async (e) => {
+                            await updateDebtMeta(user.uid, d, { dueDate: e.target.value || null });
+                            pushToast({ message: e.target.value ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                          }}
+                          className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await updateDebtMeta(user.uid, d, {
+                            settleNow: true,
+                            actionLabel: direction === 'iOwe' ? 'Settled' : 'Written off',
+                          });
+                          pushToast({
+                            message: direction === 'iOwe' ? 'Debt marked settled' : 'Receivable written off',
+                            tone: 'success',
+                          });
+                        }}
+                        className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        {direction === 'iOwe' ? 'Mark settled' : 'Write off'}
+                      </button>
+                    </div>
+                  )}
+
                   {history.length === 0 ? (
                     <div className="text-xs text-slate-400">No recorded transactions yet.</div>
                   ) : (
-                    history.map((h) => (
-                      <button
-                        key={h.id}
-                        type="button"
-                        onClick={() => openEditTransaction(h)}
-                        className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                      >
-                        <span className="text-slate-500">
-                          {h.date} · {h.note || strings.add.types[h.type]}
-                        </span>
-                        <span className="font-money font-medium text-slate-800 dark:text-slate-200">
-                          {formatMoney(h.amount, currency)}
-                        </span>
-                      </button>
-                    ))
+                    <div className="space-y-1">
+                      {history.map((h) => (
+                        <button
+                          key={h.id}
+                          type="button"
+                          onClick={() => openEditTransaction(h)}
+                          className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                        >
+                          <span className="text-slate-500">
+                            {h.date} · {h.note || strings.add.types[h.type]}
+                          </span>
+                          <span className="font-money font-medium text-slate-800 dark:text-slate-200">
+                            {formatMoney(h.amount, currency)}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </div>
               )}
@@ -1045,11 +1103,13 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                     className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-sm"
                   >
                     <option value="">No business</option>
-                    {businesses.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.name}
-                      </option>
-                    ))}
+                    {businesses
+                      .filter((b) => !b.archived || b.id === editItemBizId)
+                      .map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
                   </select>
                 </div>
               )}
@@ -1124,11 +1184,13 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-sm"
               >
                 <option value="">Select business</option>
-                {businesses.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
+                {businesses
+                  .filter((b) => !b.archived)
+                  .map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
               </select>
             </div>
           )}

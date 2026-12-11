@@ -32,8 +32,10 @@
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 60 },
         "type": { "type": "string", "enum": ["cash", "mobile_money", "bank", "other"] },
+        "currency": { "type": "string", "enum": ["RWF", "USD", "EUR", "KES", "UGX", "GBP"] },
         "openingBalance": { "type": "integer" },
         "currentBalance": { "type": "integer" },
+        "archived": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -49,6 +51,7 @@
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "phone": { "type": "string", "maxLength": 40 },
         "note": { "type": "string", "maxLength": 200 },
+        "archived": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -63,6 +66,7 @@
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "note": { "type": "string", "maxLength": 200 },
+        "archived": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -367,9 +371,9 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "entityType": { "type": "string", "enum": ["transaction", "budget_item", "person", "account", "business", "task"] },
+        "entityType": { "type": "string", "enum": ["transaction", "budget_item", "person", "account", "business", "task", "debt"] },
         "entityId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "action": { "type": "string", "enum": ["edited", "deleted"] },
+        "action": { "type": "string", "enum": ["edited", "deleted", "archived"] },
         "title": { "type": "string", "minLength": 1, "maxLength": 160 },
         "summary": { "type": "string", "minLength": 1, "maxLength": 320 },
         "before": { "type": "string", "maxLength": 1500 },

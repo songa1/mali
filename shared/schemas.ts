@@ -102,8 +102,10 @@ export const AccountSchema = z.object({
   ownerId: z.string().regex(ID_REGEX),
   name: z.string().min(1).max(60),
   type: AccountTypeSchema,
+  currency: CurrencyCodeSchema.optional(),
   openingBalance: z.number().int(),
   currentBalance: z.number().int(),
+  archived: z.boolean().optional(),
 });
 export type Account = z.infer<typeof AccountSchema> & {
   createdAt?: unknown;
@@ -116,6 +118,7 @@ export const PersonSchema = z.object({
   name: z.string().min(1).max(80),
   phone: z.string().max(40).optional(),
   note: z.string().max(200).optional(),
+  archived: z.boolean().optional(),
 });
 export type Person = z.infer<typeof PersonSchema> & {
   createdAt?: unknown;
@@ -127,6 +130,7 @@ export const BusinessSchema = z.object({
   ownerId: z.string().regex(ID_REGEX),
   name: z.string().min(1).max(80),
   note: z.string().max(200).optional(),
+  archived: z.boolean().optional(),
 });
 export type Business = z.infer<typeof BusinessSchema> & {
   createdAt?: unknown;
@@ -372,10 +376,11 @@ export const ActivityLogEntitySchema = z.enum([
   'account',
   'business',
   'task',
+  'debt',
 ]);
 export type ActivityLogEntity = z.infer<typeof ActivityLogEntitySchema>;
 
-export const ActivityLogActionSchema = z.enum(['edited', 'deleted']);
+export const ActivityLogActionSchema = z.enum(['edited', 'deleted', 'archived']);
 export type ActivityLogAction = z.infer<typeof ActivityLogActionSchema>;
 
 export const ActivityLogSchema = z.object({

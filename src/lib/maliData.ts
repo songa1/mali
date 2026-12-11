@@ -35,8 +35,11 @@ import {
   BudgetItemSchema,
   BusinessSchema,
   CategoryLimitsSchema,
+  DebtSchema,
+  ExpectedIncomeEventSchema,
   IncomeSourceSchema,
   IncomeStreamSchema,
+  MonthContainerSchema,
   PersonSchema,
   RecurringTransactionSchema,
   TaskSchema,
@@ -260,17 +263,29 @@ export async function updateUserProfile(
 
 export async function createOrUpdateAccount(
   uid: string,
-  input: { id?: string; name: string; type: Account['type']; openingBalance: number; currentBalance?: number },
+  input: {
+    id?: string;
+    name: string;
+    type: Account['type'];
+    currency?: CurrencyCode;
+    openingBalance: number;
+    currentBalance?: number;
+    archived?: boolean;
+  },
 ): Promise<Account> {
   const id = input.id || makeId('acc');
-  const parsed = AccountSchema.parse({
-    id,
-    ownerId: uid,
-    name: input.name.trim().slice(0, 60),
-    type: input.type,
-    openingBalance: Math.round(input.openingBalance),
-    currentBalance: Math.round(input.currentBalance ?? input.openingBalance),
-  });
+  const parsed = AccountSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      name: input.name.trim().slice(0, 60),
+      type: input.type,
+      currency: input.currency || undefined,
+      openingBalance: Math.round(input.openingBalance),
+      currentBalance: Math.round(input.currentBalance ?? input.openingBalance),
+      archived: input.archived,
+    }),
+  );
   const ref = doc(db, 'users', uid, 'accounts', id);
   try {
     if (input.id) {
@@ -279,8 +294,10 @@ export async function createOrUpdateAccount(
       await updateDoc(ref, {
         name: parsed.name,
         type: parsed.type,
+        currency: parsed.currency !== undefined ? parsed.currency : deleteField(),
         openingBalance: parsed.openingBalance,
         currentBalance: parsed.currentBalance,
+        ...(parsed.archived !== undefined ? { archived: parsed.archived } : {}),
         updatedAt: serverTimestamp(),
       });
       await logActivity(uid, {
@@ -288,9 +305,9 @@ export async function createOrUpdateAccount(
         entityId: id,
         action: 'edited',
         title: parsed.name,
-        summary: `Edited wallet ${parsed.name}`,
-        before: prev ? `${prev.name} (${prev.type}) · bal ${prev.currentBalance}` : undefined,
-        after: `${parsed.name} (${parsed.type}) · bal ${parsed.currentBalance}`,
+        summary: `Edited wallet ${parsed.name}${parsed.currency ? ` (${parsed.currency})` : ''}`,
+        before: prev ? `${prev.name} (${prev.type}${prev.currency ? ` · ${prev.currency}` : ''}) · bal ${prev.currentBalance}` : undefined,
+        after: `${parsed.name} (${parsed.type}${parsed.currency ? ` · ${parsed.currency}` : ''}) · bal ${parsed.currentBalance}`,
       });
     } else {
       await setDoc(ref, {
@@ -302,6 +319,24 @@ export async function createOrUpdateAccount(
     return parsed;
   } catch (err) {
     handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/accounts/${id}`);
+  }
+}
+
+export async function archiveAccount(uid: string, id: string, archived: boolean): Promise<void> {
+  const ref = doc(db, 'users', uid, 'accounts', id);
+  try {
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Account) : null;
+    await updateDoc(ref, { archived, updatedAt: serverTimestamp() });
+    await logActivity(uid, {
+      entityType: 'account',
+      entityId: id,
+      action: archived ? 'archived' : 'edited',
+      title: prev?.name || 'Wallet',
+      summary: `${archived ? 'Archived' : 'Restored'} wallet ${prev?.name || id}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/accounts/${id}`);
   }
 }
 
@@ -326,7 +361,7 @@ export async function deleteAccount(uid: string, id: string): Promise<void> {
 
 export async function savePerson(
   uid: string,
-  input: { id?: string; name: string; phone?: string; note?: string },
+  input: { id?: string; name: string; phone?: string; note?: string; archived?: boolean },
 ): Promise<Person> {
   const id = input.id || makeId('per');
   const parsed = PersonSchema.parse(
@@ -336,6 +371,7 @@ export async function savePerson(
       name: input.name.trim().slice(0, 80),
       phone: input.phone?.trim() ? input.phone.trim().slice(0, 40) : undefined,
       note: input.note?.trim() ? input.note.trim().slice(0, 200) : undefined,
+      archived: input.archived,
     }),
   );
   const ref = doc(db, 'users', uid, 'people', id);
@@ -347,6 +383,7 @@ export async function savePerson(
         name: parsed.name,
         phone: parsed.phone !== undefined ? parsed.phone : deleteField(),
         note: parsed.note !== undefined ? parsed.note : deleteField(),
+        ...(parsed.archived !== undefined ? { archived: parsed.archived } : {}),
         updatedAt: serverTimestamp(),
       });
       await logActivity(uid, {
@@ -364,6 +401,24 @@ export async function savePerson(
     return parsed;
   } catch (err) {
     handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/people/${id}`);
+  }
+}
+
+export async function archivePerson(uid: string, id: string, archived: boolean): Promise<void> {
+  const ref = doc(db, 'users', uid, 'people', id);
+  try {
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Person) : null;
+    await updateDoc(ref, { archived, updatedAt: serverTimestamp() });
+    await logActivity(uid, {
+      entityType: 'person',
+      entityId: id,
+      action: archived ? 'archived' : 'edited',
+      title: prev?.name || 'Person',
+      summary: `${archived ? 'Archived' : 'Restored'} person ${prev?.name || id}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/people/${id}`);
   }
 }
 
@@ -388,7 +443,7 @@ export async function deletePerson(uid: string, id: string): Promise<void> {
 
 export async function saveBusiness(
   uid: string,
-  input: { id?: string; name: string; note?: string },
+  input: { id?: string; name: string; note?: string; archived?: boolean },
 ): Promise<Business> {
   const id = input.id || makeId('biz');
   const parsed = BusinessSchema.parse(
@@ -397,6 +452,7 @@ export async function saveBusiness(
       ownerId: uid,
       name: input.name.trim().slice(0, 80),
       note: input.note?.trim() ? input.note.trim().slice(0, 200) : undefined,
+      archived: input.archived,
     }),
   );
   const ref = doc(db, 'users', uid, 'businesses', id);
@@ -407,6 +463,7 @@ export async function saveBusiness(
       await updateDoc(ref, {
         name: parsed.name,
         note: parsed.note !== undefined ? parsed.note : deleteField(),
+        ...(parsed.archived !== undefined ? { archived: parsed.archived } : {}),
         updatedAt: serverTimestamp(),
       });
       await logActivity(uid, {
@@ -427,6 +484,24 @@ export async function saveBusiness(
   }
 }
 
+export async function archiveBusiness(uid: string, id: string, archived: boolean): Promise<void> {
+  const ref = doc(db, 'users', uid, 'businesses', id);
+  try {
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Business) : null;
+    await updateDoc(ref, { archived, updatedAt: serverTimestamp() });
+    await logActivity(uid, {
+      entityType: 'business',
+      entityId: id,
+      action: archived ? 'archived' : 'edited',
+      title: prev?.name || 'Business',
+      summary: `${archived ? 'Archived' : 'Restored'} business ${prev?.name || id}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/businesses/${id}`);
+  }
+}
+
 export async function deleteBusiness(uid: string, id: string): Promise<void> {
   const ref = doc(db, 'users', uid, 'businesses', id);
   try {
@@ -443,6 +518,43 @@ export async function deleteBusiness(uid: string, id: string): Promise<void> {
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/businesses/${id}`);
+  }
+}
+
+export async function updateDebtMeta(
+  uid: string,
+  debt: Debt,
+  options: { dueDate?: string | null; settleNow?: boolean; actionLabel?: string },
+): Promise<void> {
+  const ref = doc(db, 'users', uid, 'debts', debt.id);
+  const patch: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (options.dueDate !== undefined) {
+    patch.dueDate = options.dueDate ? options.dueDate : deleteField();
+  }
+  if (options.settleNow) {
+    patch.status = 'settled';
+    patch.remainingBalance = 0;
+  }
+  try {
+    await updateDoc(ref, patch);
+    const actionText = options.settleNow
+      ? `${options.actionLabel || 'Settled'} ${debt.personName} (${debt.remainingBalance} remaining cleared)`
+      : `Updated due date for ${debt.personName} to ${options.dueDate || 'none'}`;
+    await logActivity(uid, {
+      entityType: 'debt',
+      entityId: debt.id,
+      action: 'edited',
+      title: debt.personName,
+      summary: actionText,
+      before: `${debt.status} · bal ${debt.remainingBalance}${debt.dueDate ? ` · due ${debt.dueDate}` : ''}`,
+      after: `${options.settleNow ? 'settled · bal 0' : `${debt.status} · bal ${debt.remainingBalance}`}${
+        options.dueDate !== undefined ? (options.dueDate ? ` · due ${options.dueDate}` : '') : debt.dueDate ? ` · due ${debt.dueDate}` : ''
+      }`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/debts/${debt.id}`);
   }
 }
 
@@ -763,6 +875,7 @@ export interface RecordTransactionInput {
   incomeStreamId?: string;
   incomeSourceId?: string;
   expectedIncomeEventId?: string;
+  debtDueDate?: string;
   currency?: CurrencyCode;
   notificationPrefs?: NotificationPrefs;
 }
@@ -952,19 +1065,27 @@ export async function recordTransaction(
           amount,
           month,
         });
+        const resolvedDueDate = input.debtDueDate || currentDebt?.dueDate;
 
         if (debtSnap?.exists()) {
-          trx.update(debtRef, {
-            principalTotal: nextDebt.principalTotal,
-            paidTotal: nextDebt.paidTotal,
-            remainingBalance: nextDebt.remainingBalance,
-            status: nextDebt.status,
-            lastActivityMonth: month,
-            updatedAt: serverTimestamp(),
-          });
+          trx.update(
+            debtRef,
+            stripUndefined({
+              principalTotal: nextDebt.principalTotal,
+              paidTotal: nextDebt.paidTotal,
+              remainingBalance: nextDebt.remainingBalance,
+              status: nextDebt.status,
+              lastActivityMonth: month,
+              dueDate: input.debtDueDate || undefined,
+              updatedAt: serverTimestamp(),
+            }),
+          );
         } else {
           trx.set(debtRef, {
-            ...stripUndefined(nextDebt as unknown as Record<string, unknown>),
+            ...stripUndefined({
+              ...(nextDebt as unknown as Record<string, unknown>),
+              dueDate: resolvedDueDate,
+            }),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -1288,12 +1409,16 @@ export async function updateTransaction(
               remainingBalance: finalDebt.remainingBalance,
               status: finalDebt.status,
               lastActivityMonth: finalDebt.lastActivityMonth,
+              dueDate: dId === targetDebtId && input.debtDueDate ? input.debtDueDate : undefined,
               updatedAt: serverTimestamp(),
             }),
           );
         } else {
           trx.set(dRef, {
-            ...stripUndefined(finalDebt as unknown as Record<string, unknown>),
+            ...stripUndefined({
+              ...(finalDebt as unknown as Record<string, unknown>),
+              dueDate: dId === targetDebtId ? input.debtDueDate || finalDebt.dueDate : finalDebt.dueDate,
+            }),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -2494,3 +2619,198 @@ export async function wipeUserDataForReset(uid: string): Promise<void> {
     updatedAt: serverTimestamp(),
   });
 }
+
+export interface MaliUserSnapshot {
+  version: 1;
+  exportedAt: string;
+  profile?: Partial<
+    Pick<
+      UserProfile,
+      | 'name'
+      | 'currency'
+      | 'timezone'
+      | 'reportFrequency'
+      | 'reportDay'
+      | 'notificationPrefs'
+      | 'recurringTemplate'
+      | 'onboardingDone'
+    >
+  >;
+  accounts: Account[];
+  people: Person[];
+  businesses: Business[];
+  incomeStreams: IncomeStream[];
+  incomeSources: IncomeSource[];
+  debts: Debt[];
+  transactions: Transaction[];
+  transactionGroups: TransactionGroup[];
+  recurringTransactions: RecurringTransaction[];
+  tasks: Task[];
+  expectedIncomeEvents: ExpectedIncomeEvent[];
+  months: Array<{
+    month: MonthContainer;
+    budgetItems: BudgetItem[];
+  }>;
+}
+
+function stripTimestamps<T extends Record<string, unknown>>(raw: T): T {
+  const { createdAt: _c, updatedAt: _u, ...rest } = raw;
+  return rest as T;
+}
+
+export async function exportUserSnapshot(uid: string): Promise<MaliUserSnapshot> {
+  const userSnap = await getDoc(doc(db, 'users', uid));
+  const userProfile = userSnap.exists() ? (userSnap.data() as UserProfile) : null;
+
+  const fetchCol = async <T extends Record<string, unknown>>(colName: string): Promise<T[]> => {
+    const snap = await getDocs(query(collection(db, 'users', uid, colName), where('ownerId', '==', uid), limit(500)));
+    return snap.docs.map((d) => stripTimestamps(d.data() as T));
+  };
+
+  const monthsSnap = await getDocs(query(collection(db, 'users', uid, 'months'), where('ownerId', '==', uid), limit(100)));
+  const months: MaliUserSnapshot['months'] = [];
+  for (const mDoc of monthsSnap.docs) {
+    const itemsSnap = await getDocs(
+      query(collection(db, 'users', uid, 'months', mDoc.id, 'budgetItems'), where('ownerId', '==', uid), limit(300)),
+    );
+    months.push({
+      month: stripTimestamps(mDoc.data() as MonthContainer),
+      budgetItems: itemsSnap.docs.map((d) => stripTimestamps(d.data() as BudgetItem)),
+    });
+  }
+
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    profile: userProfile
+      ? {
+          name: userProfile.name,
+          currency: userProfile.currency,
+          timezone: userProfile.timezone,
+          reportFrequency: userProfile.reportFrequency,
+          reportDay: userProfile.reportDay,
+          notificationPrefs: userProfile.notificationPrefs,
+          recurringTemplate: userProfile.recurringTemplate,
+          onboardingDone: userProfile.onboardingDone,
+        }
+      : undefined,
+    accounts: await fetchCol<Account>('accounts'),
+    people: await fetchCol<Person>('people'),
+    businesses: await fetchCol<Business>('businesses'),
+    incomeStreams: await fetchCol<IncomeStream>('incomeStreams'),
+    incomeSources: await fetchCol<IncomeSource>('incomeSources'),
+    debts: await fetchCol<Debt>('debts'),
+    transactions: await fetchCol<Transaction>('transactions'),
+    transactionGroups: await fetchCol<TransactionGroup>('transactionGroups'),
+    recurringTransactions: await fetchCol<RecurringTransaction>('recurringTransactions'),
+    tasks: await fetchCol<Task>('tasks'),
+    expectedIncomeEvents: await fetchCol<ExpectedIncomeEvent>('expectedIncomeEvents'),
+    months,
+  };
+}
+
+export async function restoreUserDataFromSnapshot(
+  uid: string,
+  rawSnapshot: Record<string, unknown>,
+): Promise<{ restoredCount: number }> {
+  const snapshot = rawSnapshot as Partial<MaliUserSnapshot>;
+  const pendingWrites: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+
+  if (snapshot.profile) {
+    await updateUserProfile(uid, {
+      name: snapshot.profile.name,
+      currency: snapshot.profile.currency,
+      timezone: snapshot.profile.timezone,
+      reportFrequency: snapshot.profile.reportFrequency,
+      reportDay: snapshot.profile.reportDay,
+      notificationPrefs: snapshot.profile.notificationPrefs,
+      recurringTemplate: snapshot.profile.recurringTemplate,
+      onboardingDone: true,
+    });
+  } else {
+    await updateUserProfile(uid, { onboardingDone: true });
+  }
+
+  // Months must exist before budgetItems (parent existence check in firestore.rules)
+  if (Array.isArray(snapshot.months)) {
+    const monthWrites: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+    for (const entry of snapshot.months) {
+      if (!entry?.month?.id) continue;
+      const parsedMonth = MonthContainerSchema.parse(
+        stripUndefined({
+          ...stripTimestamps(entry.month as unknown as Record<string, unknown>),
+          ownerId: uid,
+        }),
+      );
+      monthWrites.push({
+        ref: doc(db, 'users', uid, 'months', parsedMonth.id),
+        data: { ...parsedMonth, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+    for (let i = 0; i < monthWrites.length; i += 350) {
+      const b = writeBatch(db);
+      for (const w of monthWrites.slice(i, i + 350)) b.set(w.ref, w.data);
+      await b.commit();
+    }
+    for (const entry of snapshot.months) {
+      if (!entry?.month?.id || !Array.isArray(entry.budgetItems)) continue;
+      for (const bi of entry.budgetItems) {
+        const parsedBi = BudgetItemSchema.parse(
+          stripUndefined({
+            ...stripTimestamps(bi as unknown as Record<string, unknown>),
+            ownerId: uid,
+            month: entry.month.id,
+          }),
+        );
+        pendingWrites.push({
+          ref: doc(db, 'users', uid, 'months', entry.month.id, 'budgetItems', parsedBi.id),
+          data: { ...parsedBi, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+        });
+      }
+    }
+  }
+
+  const queueParsed = <T extends { id: string }>(
+    colName: string,
+    items: unknown,
+    parser: { parse: (v: unknown) => T },
+  ) => {
+    if (!Array.isArray(items)) return;
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const parsed = parser.parse(
+        stripUndefined({
+          ...stripTimestamps(raw as Record<string, unknown>),
+          ownerId: uid,
+        }),
+      );
+      pendingWrites.push({
+        ref: doc(db, 'users', uid, colName, parsed.id),
+        data: { ...parsed, createdAt: serverTimestamp(), updatedAt: serverTimestamp() },
+      });
+    }
+  };
+
+  queueParsed('accounts', snapshot.accounts, AccountSchema);
+  queueParsed('people', snapshot.people, PersonSchema);
+  queueParsed('businesses', snapshot.businesses, BusinessSchema);
+  queueParsed('incomeStreams', snapshot.incomeStreams, IncomeStreamSchema);
+  queueParsed('incomeSources', snapshot.incomeSources, IncomeSourceSchema);
+  queueParsed('debts', snapshot.debts, DebtSchema);
+  queueParsed('transactions', snapshot.transactions, TransactionSchema);
+  queueParsed('transactionGroups', snapshot.transactionGroups, TransactionGroupSchema);
+  queueParsed('recurringTransactions', snapshot.recurringTransactions, RecurringTransactionSchema);
+  queueParsed('tasks', snapshot.tasks, TaskSchema);
+  queueParsed('expectedIncomeEvents', snapshot.expectedIncomeEvents, ExpectedIncomeEventSchema);
+
+  for (let i = 0; i < pendingWrites.length; i += 350) {
+    const batch = writeBatch(db);
+    for (const item of pendingWrites.slice(i, i + 350)) {
+      batch.set(item.ref, item.data);
+    }
+    await batch.commit();
+  }
+
+  return { restoredCount: pendingWrites.length };
+}
+

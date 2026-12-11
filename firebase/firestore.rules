@@ -101,36 +101,40 @@ service cloud.firestore {
 
     function isValidAccount(data, userId, accountId) {
       return data.keys().hasAll(['id', 'ownerId', 'name', 'type', 'openingBalance', 'currentBalance', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'name', 'type', 'openingBalance', 'currentBalance', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'type', 'currency', 'openingBalance', 'currentBalance', 'archived', 'createdAt', 'updatedAt'])
         && data.id == accountId
         && data.ownerId == userId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
         && data.type in ['cash', 'mobile_money', 'bank', 'other']
+        && (!('currency' in data) || data.currency in ['RWF', 'USD', 'EUR', 'KES', 'UGX', 'GBP'])
         && data.openingBalance is int
         && data.currentBalance is int
+        && (!('archived' in data) || data.archived is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidPerson(data, userId, personId) {
       return data.keys().hasAll(['id', 'ownerId', 'name', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'name', 'phone', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'phone', 'note', 'archived', 'createdAt', 'updatedAt'])
         && data.id == personId
         && data.ownerId == userId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
         && (!('note' in data) || (data.note is string && data.note.size() <= 200))
+        && (!('archived' in data) || data.archived is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidBusiness(data, userId, businessId) {
       return data.keys().hasAll(['id', 'ownerId', 'name', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'name', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'note', 'archived', 'createdAt', 'updatedAt'])
         && data.id == businessId
         && data.ownerId == userId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && (!('note' in data) || (data.note is string && data.note.size() <= 200))
+        && (!('archived' in data) || data.archived is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -395,9 +399,9 @@ service cloud.firestore {
         && data.keys().hasOnly(['id', 'ownerId', 'entityType', 'entityId', 'action', 'title', 'summary', 'before', 'after', 'createdAt'])
         && data.id == logId
         && data.ownerId == userId
-        && data.entityType in ['transaction', 'budget_item', 'person', 'account', 'business', 'task']
+        && data.entityType in ['transaction', 'budget_item', 'person', 'account', 'business', 'task', 'debt']
         && isValidId(data.entityId)
-        && data.action in ['edited', 'deleted']
+        && data.action in ['edited', 'deleted', 'archived']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 320
         && (!('before' in data) || (data.before is string && data.before.size() <= 1500))
@@ -443,7 +447,8 @@ service cloud.firestore {
           && immutableBasics(userId)
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['currentBalance', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'openingBalance', 'currentBalance', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'currency', 'openingBalance', 'currentBalance', 'archived', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['archived', 'updatedAt'])
           );
         allow delete: if isValidId(userId) && isValidId(accountId) && isOwner(userId);
       }
@@ -461,7 +466,10 @@ service cloud.firestore {
           && isOwner(userId)
           && isValidPerson(incoming(), userId, personId)
           && immutableBasics(userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'note', 'updatedAt']);
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'note', 'archived', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['archived', 'updatedAt'])
+          );
         allow delete: if isValidId(userId) && isValidId(personId) && isOwner(userId);
       }
 
@@ -478,7 +486,10 @@ service cloud.firestore {
           && isOwner(userId)
           && isValidBusiness(incoming(), userId, businessId)
           && immutableBasics(userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'note', 'updatedAt']);
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'note', 'archived', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['archived', 'updatedAt'])
+          );
         allow delete: if isValidId(userId) && isValidId(businessId) && isOwner(userId);
       }
 
@@ -573,9 +584,9 @@ service cloud.firestore {
           && isValidDebt(incoming(), userId, debtId)
           && immutableBasics(userId)
           && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['personId', 'personName', 'businessId', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['personName', 'dueDate', 'status', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'dueDate', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['personId', 'personName', 'businessId', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'dueDate', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['personName', 'dueDate', 'status', 'remainingBalance', 'updatedAt'])
           );
         allow delete: if isValidId(userId) && isValidId(debtId) && isOwner(userId);
       }
