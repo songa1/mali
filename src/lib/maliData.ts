@@ -22,6 +22,7 @@ import {
   formatMoney,
   getAccountDeltas,
   getDateKey,
+  getDueRecurringTransactions,
   getMonthKey,
   shiftMonth,
 } from '@shared/finance';
@@ -33,6 +34,7 @@ import {
   IncomeSourceSchema,
   IncomeStreamSchema,
   PersonSchema,
+  RecurringTransactionSchema,
   TaskSchema,
   TransactionGroupSchema,
   TransactionSchema,
@@ -50,6 +52,8 @@ import {
   type NotificationItem,
   type NotificationPrefs,
   type Person,
+  type RecurringFrequency,
+  type RecurringTransaction,
   type Task,
   type Transaction,
   type TransactionGroup,
@@ -1208,6 +1212,376 @@ export async function resolveExpectedIncomeEvent(
   }
 }
 
+export async function saveRecurringTransaction(
+  uid: string,
+  input: {
+    id?: string;
+    title: string;
+    type: TransactionType;
+    amount: number;
+    accountId: string;
+    toAccountId?: string;
+    budgetItemId?: string;
+    personId?: string;
+    businessId?: string;
+    businessDrawKind?: 'income' | 'loan';
+    incomeStreamId?: string;
+    incomeSourceId?: string;
+    taskId?: string;
+    note?: string;
+    frequency: RecurringFrequency;
+    nextDueDate: string;
+    lastProcessedDate?: string;
+    autoPost?: boolean;
+    active?: boolean;
+  },
+): Promise<RecurringTransaction> {
+  const id = input.id || makeId('rec');
+  const parsed = RecurringTransactionSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      title: input.title.trim().slice(0, 100),
+      type: input.type,
+      amount: Math.max(1, Math.round(input.amount)),
+      accountId: input.accountId,
+      toAccountId: input.toAccountId || undefined,
+      budgetItemId: input.budgetItemId || undefined,
+      personId: input.personId || undefined,
+      businessId: input.businessId || undefined,
+      businessDrawKind: input.businessDrawKind || undefined,
+      incomeStreamId: input.incomeStreamId || undefined,
+      incomeSourceId: input.incomeSourceId || undefined,
+      taskId: input.taskId || undefined,
+      note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
+      frequency: input.frequency,
+      nextDueDate: input.nextDueDate,
+      lastProcessedDate: input.lastProcessedDate || undefined,
+      autoPost: input.autoPost ?? true,
+      active: input.active ?? true,
+    }),
+  );
+
+  const ref = doc(db, 'users', uid, 'recurringTransactions', id);
+  try {
+    if (input.id) {
+      await updateDoc(
+        ref,
+        stripUndefined({
+          title: parsed.title,
+          amount: parsed.amount,
+          accountId: parsed.accountId,
+          toAccountId: parsed.toAccountId,
+          budgetItemId: parsed.budgetItemId,
+          note: parsed.note,
+          frequency: parsed.frequency,
+          nextDueDate: parsed.nextDueDate,
+          lastProcessedDate: parsed.lastProcessedDate,
+          autoPost: parsed.autoPost,
+          active: parsed.active,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+    } else {
+      await setDoc(ref, {
+        ...parsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      input.id ? OperationType.UPDATE : OperationType.CREATE,
+      `users/${uid}/recurringTransactions/${id}`,
+    );
+  }
+}
+
+export async function updateRecurringTransaction(
+  uid: string,
+  id: string,
+  patch: Partial<
+    Pick<
+      RecurringTransaction,
+      | 'title'
+      | 'amount'
+      | 'accountId'
+      | 'toAccountId'
+      | 'budgetItemId'
+      | 'note'
+      | 'frequency'
+      | 'nextDueDate'
+      | 'lastProcessedDate'
+      | 'autoPost'
+      | 'active'
+    >
+  >,
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'recurringTransactions', id), {
+      ...stripUndefined(patch as Record<string, unknown>),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/recurringTransactions/${id}`);
+  }
+}
+
+export async function deleteRecurringTransaction(uid: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'recurringTransactions', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/recurringTransactions/${id}`);
+  }
+}
+
+const activeRecurringSyncLocks = new Set<string>();
+
+export async function executeRecurringTransaction(
+  uid: string,
+  rec: RecurringTransaction,
+  existingDebts: Debt[] = [],
+  tasksList: Task[] = [],
+  options?: { currency?: CurrencyCode; notify?: boolean },
+): Promise<boolean> {
+  const dueDate = rec.nextDueDate;
+  const month = getMonthKey(dueDate);
+  const nextDate = advanceDueDate(dueDate, rec.frequency) || dueDate;
+  const txId = `rtx_${rec.id}_${dueDate}`.slice(0, 128);
+
+  let debtKind: 'increase' | 'repayment' | null = null;
+  let debtDirection: 'iOwe' | 'theyOwe' | null = null;
+  if (rec.type === 'debt_borrowed') {
+    debtKind = 'increase';
+    debtDirection = 'iOwe';
+  } else if (rec.type === 'debt_payment') {
+    debtKind = 'repayment';
+    debtDirection = 'iOwe';
+  } else if (rec.type === 'lent') {
+    debtKind = 'increase';
+    debtDirection = 'theyOwe';
+  } else if (rec.type === 'lent_repayment') {
+    debtKind = 'repayment';
+    debtDirection = 'theyOwe';
+  } else if (rec.type === 'business_draw' && rec.businessDrawKind === 'loan' && rec.businessId) {
+    debtKind = 'increase';
+    debtDirection = 'iOwe';
+  }
+
+  let matchedDebt: Debt | undefined;
+  if (debtKind && debtDirection) {
+    matchedDebt = existingDebts.find((d) => {
+      if (d.direction !== debtDirection || d.status !== 'open') return false;
+      if (rec.businessId && d.businessId === rec.businessId) return true;
+      if (rec.personId && d.personId === rec.personId) return true;
+      return false;
+    });
+  }
+  const targetDebtId = matchedDebt?.id ?? (debtKind ? makeId('debt') : undefined);
+
+  const txParsed = TransactionSchema.parse(
+    stripUndefined({
+      id: txId,
+      ownerId: uid,
+      month,
+      date: dueDate,
+      type: rec.type,
+      amount: rec.amount,
+      accountId: rec.accountId,
+      toAccountId: rec.toAccountId || undefined,
+      budgetItemId: rec.budgetItemId || undefined,
+      note: (rec.note || rec.title).slice(0, 240),
+      personId: rec.personId || undefined,
+      debtId: targetDebtId || undefined,
+      businessId: rec.businessId || undefined,
+      businessDrawKind: rec.businessDrawKind || undefined,
+      taskId: rec.taskId || undefined,
+      incomeStreamId: rec.incomeStreamId || undefined,
+      incomeSourceId: rec.incomeSourceId || undefined,
+    }),
+  );
+
+  await ensureMonthContainer(uid, month);
+
+  let posted = false;
+  try {
+    await runTransaction(db, async (trx) => {
+      const recRef = doc(db, 'users', uid, 'recurringTransactions', rec.id);
+      const recSnap = await trx.get(recRef);
+      if (!recSnap.exists()) return;
+      const liveRec = recSnap.data() as RecurringTransaction;
+      if (!liveRec.active || liveRec.nextDueDate !== dueDate) return;
+
+      const txRef = doc(db, 'users', uid, 'transactions', txId);
+      const txSnap = await trx.get(txRef);
+      if (txSnap.exists()) {
+        trx.update(recRef, {
+          nextDueDate: nextDate,
+          lastProcessedDate: dueDate,
+          updatedAt: serverTimestamp(),
+        });
+        return;
+      }
+
+      const accRef = doc(db, 'users', uid, 'accounts', txParsed.accountId);
+      const accSnap = await trx.get(accRef);
+      if (!accSnap.exists()) return;
+
+      const toAccRef = txParsed.toAccountId ? doc(db, 'users', uid, 'accounts', txParsed.toAccountId) : null;
+      const toAccSnap = toAccRef ? await trx.get(toAccRef) : null;
+
+      const budgetRef = txParsed.budgetItemId
+        ? doc(db, 'users', uid, 'months', month, 'budgetItems', txParsed.budgetItemId)
+        : null;
+      const budgetSnap = budgetRef ? await trx.get(budgetRef) : null;
+
+      const debtRef = targetDebtId ? doc(db, 'users', uid, 'debts', targetDebtId) : null;
+      const debtSnap = debtRef ? await trx.get(debtRef) : null;
+
+      const linkedTask = txParsed.taskId ? tasksList.find((t) => t.id === txParsed.taskId) : undefined;
+      const taskRef = linkedTask ? doc(db, 'users', uid, 'tasks', linkedTask.id) : null;
+      const taskSnap = taskRef ? await trx.get(taskRef) : null;
+
+      const deltas = getAccountDeltas(txParsed);
+      const accData = accSnap.data() as Account;
+      trx.update(accRef, {
+        currentBalance: accData.currentBalance + (deltas[txParsed.accountId] ?? 0),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (toAccRef && toAccSnap?.exists()) {
+        const toData = toAccSnap.data() as Account;
+        trx.update(toAccRef, {
+          currentBalance: toData.currentBalance + (deltas[txParsed.toAccountId!] ?? 0),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (budgetRef && budgetSnap?.exists()) {
+        const bi = budgetSnap.data() as BudgetItem;
+        const newSpent = bi.spentAmount + txParsed.amount;
+        const prog = computeBudgetProgress(bi.plannedAmount, newSpent, bi.status === 'carried');
+        trx.update(budgetRef, {
+          spentAmount: newSpent,
+          status: prog.status,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (debtRef && debtKind && debtDirection) {
+        const currentDebt = debtSnap?.exists() ? (debtSnap.data() as Debt) : null;
+        const nextDebt = applyDebtMutation({
+          existingDebt: currentDebt,
+          ownerId: uid,
+          idIfNew: targetDebtId!,
+          personId: rec.personId,
+          personName: currentDebt?.personName || rec.title,
+          businessId: rec.businessId,
+          direction: debtDirection,
+          kind: debtKind,
+          amount: txParsed.amount,
+          month,
+        });
+        if (debtSnap?.exists()) {
+          trx.update(debtRef, {
+            principalTotal: nextDebt.principalTotal,
+            paidTotal: nextDebt.paidTotal,
+            remainingBalance: nextDebt.remainingBalance,
+            status: nextDebt.status,
+            lastActivityMonth: month,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          trx.set(debtRef, {
+            ...stripUndefined(nextDebt as unknown as Record<string, unknown>),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      if (taskRef && taskSnap?.exists()) {
+        const t = taskSnap.data() as Task;
+        const nextLinked = t.linkedTransactionIds.includes(txId)
+          ? t.linkedTransactionIds
+          : [...t.linkedTransactionIds, txId].slice(0, 100);
+        trx.update(taskRef, {
+          linkedTransactionIds: nextLinked,
+          totalSpent: t.totalSpent + txParsed.amount,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      trx.set(txRef, {
+        ...txParsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      trx.update(recRef, {
+        nextDueDate: nextDate,
+        lastProcessedDate: dueDate,
+        updatedAt: serverTimestamp(),
+      });
+      posted = true;
+    });
+
+    if (posted && options?.notify) {
+      const currency = options.currency || 'RWF';
+      await createNotification(uid, {
+        id: `notif_${txId}`.slice(0, 128),
+        type: 'system',
+        title: `Scheduled: ${rec.title}`,
+        body: `Posted ${formatMoney(rec.amount, currency, { withSymbol: true })} for ${dueDate}.`,
+        actionRoute: '/',
+        dedupeKey: `notif_${txId}`.slice(0, 160),
+      });
+    }
+    return posted;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/recurringTransactions/${rec.id}`);
+  }
+}
+
+export async function syncDueAutoRecurringTransactions(
+  uid: string,
+  items: RecurringTransaction[],
+  debts: Debt[],
+  tasks: Task[],
+  currency: CurrencyCode = 'RWF',
+): Promise<number> {
+  const today = getDateKey();
+  const due = getDueRecurringTransactions(items, today, { autoPostOnly: true });
+  let count = 0;
+
+  for (const item of due) {
+    const lockKey = `${uid}_${item.id}`;
+    if (activeRecurringSyncLocks.has(lockKey)) continue;
+    activeRecurringSyncLocks.add(lockKey);
+    try {
+      let current = item;
+      for (let i = 0; i < 3; i++) {
+        if (current.nextDueDate > today) break;
+        const didPost = await executeRecurringTransaction(uid, current, debts, tasks, {
+          currency,
+          notify: true,
+        });
+        if (!didPost) break;
+        count++;
+        const nextDue = advanceDueDate(current.nextDueDate, current.frequency);
+        if (!nextDue) break;
+        current = { ...current, nextDueDate: nextDue };
+      }
+    } catch {
+      // Non-blocking auto sync
+    } finally {
+      activeRecurringSyncLocks.delete(lockKey);
+    }
+  }
+  return count;
+}
+
 export async function loadDemoData(uid: string): Promise<void> {
   const nowMonth = getMonthKey();
   const prevMonth1 = shiftMonth(nowMonth, -1);
@@ -1538,6 +1912,7 @@ export async function wipeUserDataForReset(uid: string): Promise<void> {
     'debts',
     'transactions',
     'transactionGroups',
+    'recurringTransactions',
     'tasks',
     'expectedIncomeEvents',
     'notifications',

@@ -6,6 +6,7 @@ import {
   type Debt,
   type IncomeFrequency,
   type IncomeStream,
+  type RecurringTransaction,
   type Subtask,
   type Transaction,
   type TransactionType,
@@ -363,6 +364,23 @@ export function generateDueIncomeEvents(
     }
   }
   return results;
+}
+
+/**
+ * Returns active recurring scheduled transactions whose nextDueDate is on or before targetDate.
+ */
+export function getDueRecurringTransactions(
+  items: RecurringTransaction[],
+  targetDate: string,
+  options?: { autoPostOnly?: boolean; manualOnly?: boolean },
+): RecurringTransaction[] {
+  return items.filter((item) => {
+    if (!item.active) return false;
+    if (item.nextDueDate > targetDate) return false;
+    if (options?.autoPostOnly && !item.autoPost) return false;
+    if (options?.manualOnly && item.autoPost) return false;
+    return true;
+  });
 }
 
 /**

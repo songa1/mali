@@ -10,14 +10,18 @@ import {
   Download,
   LogOut,
   Mail,
+  Pause,
+  Play,
   Plus,
+  Repeat,
   Share2,
+  SkipForward,
   Sparkles,
   Trash2,
   Users,
   Wallet,
 } from 'lucide-react';
-import { formatMoney, getDateKey } from '@shared/finance';
+import { advanceDueDate, formatMoney, getDateKey } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import { CURRENCY_META, type CurrencyCode, type IncomeFrequency } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
@@ -29,22 +33,39 @@ import {
   deleteAccount,
   deleteBusiness,
   deletePerson,
+  deleteRecurringTransaction,
+  executeRecurringTransaction,
   loadDemoData,
   makeId,
   saveBusiness,
   saveIncomeSource,
   saveIncomeStream,
   savePerson,
+  updateRecurringTransaction,
   updateUserProfile,
   wipeUserDataForReset,
 } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
-type ManageSheet = 'accounts' | 'people' | 'businesses' | 'streams' | 'reset' | null;
+type ManageSheet = 'accounts' | 'people' | 'businesses' | 'streams' | 'scheduled' | 'reset' | null;
 
 export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
-  const { user, profile, accounts, people, businesses, incomeStreams, incomeSources, transactions, referralCount } = data;
+  const {
+    user,
+    profile,
+    accounts,
+    people,
+    businesses,
+    incomeStreams,
+    incomeSources,
+    recurringTransactions,
+    debts,
+    tasks,
+    transactions,
+    referralCount,
+  } = data;
   const pushToast = useUiStore((s) => s.pushToast);
+  const openAddSheet = useUiStore((s) => s.openAddSheet);
   const currency = profile?.currency || 'RWF';
 
   const [sheet, setSheet] = useState<ManageSheet>(null);
@@ -205,6 +226,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           { key: 'people' as const, label: strings.me.people, count: people.length, icon: Users },
           { key: 'businesses' as const, label: strings.me.businesses, count: businesses.length, icon: Briefcase },
           { key: 'streams' as const, label: strings.me.incomeStreams, count: incomeStreams.length, icon: Plus },
+          { key: 'scheduled' as const, label: strings.me.scheduled, count: recurringTransactions.length, icon: Repeat },
         ].map((row) => {
           const Icon = row.icon;
           return (
@@ -649,6 +671,110 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             </div>
           )}
         </div>
+      </BottomSheet>
+
+      {/* Manage Scheduled Recurring Transactions */}
+      <BottomSheet
+        open={sheet === 'scheduled'}
+        onClose={() => setSheet(null)}
+        title={strings.me.scheduled}
+        footer={
+          <button
+            type="button"
+            onClick={() => {
+              setSheet(null);
+              openAddSheet({ repeat: true });
+            }}
+            className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+          >
+            <Plus className="w-4 h-4" /> Schedule recurring entry
+          </button>
+        }
+      >
+        {recurringTransactions.length === 0 ? (
+          <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+            No scheduled transactions yet. Toggle Repeat when adding rent or subscriptions.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {recurringTransactions.map((rec) => {
+              const accName = accounts.find((a) => a.id === rec.accountId)?.name || '';
+              return (
+                <div
+                  key={rec.id}
+                  className={`rounded-xl border p-3.5 space-y-2.5 ${
+                    rec.active
+                      ? 'border-slate-200 dark:border-slate-800'
+                      : 'border-slate-200/60 dark:border-slate-800/60 opacity-65'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {rec.title}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400 font-money mt-0.5">
+                        {formatMoney(rec.amount, currency, { withSymbol: true })} · {rec.frequency} · Next {rec.nextDueDate}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {strings.add.types[rec.type]} {accName ? `· ${accName}` : ''} · {rec.autoPost ? 'Auto-post' : 'Prompt'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Delete ${rec.title}`}
+                      onClick={() => void deleteRecurringTransaction(user.uid, rec.id)}
+                      className="text-slate-400 hover:text-red-500 p-1"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await executeRecurringTransaction(user.uid, rec, debts, tasks, { currency });
+                        pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
+                    >
+                      Post now
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const nextDue = advanceDueDate(rec.nextDueDate, rec.frequency);
+                        if (nextDue) {
+                          await updateRecurringTransaction(user.uid, rec.id, { nextDueDate: nextDue });
+                          pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
+                        }
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                    >
+                      <SkipForward className="w-3.5 h-3.5" /> Skip
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void updateRecurringTransaction(user.uid, rec.id, { autoPost: !rec.autoPost })}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                    >
+                      {rec.autoPost ? 'Auto' : 'Prompt'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void updateRecurringTransaction(user.uid, rec.id, { active: !rec.active })}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                    >
+                      {rec.active ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                      {rec.active ? 'Pause' : 'Resume'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </BottomSheet>
 
       {/* Account Reset Sheet */}

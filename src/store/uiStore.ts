@@ -11,6 +11,7 @@ export interface AddSheetPreset {
   businessId?: string;
   taskId?: string;
   note?: string;
+  repeat?: boolean;
 }
 
 export interface ToastItem {

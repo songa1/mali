@@ -10,9 +10,10 @@ import {
   formatMoney,
   generateDueIncomeEvents,
   getAccountDeltas,
+  getDueRecurringTransactions,
   sumTransactionsByIds,
 } from './finance';
-import type { BudgetItem, Debt, IncomeStream, Transaction } from './schemas';
+import type { BudgetItem, Debt, IncomeStream, RecurringTransaction, Transaction } from './schemas';
 
 describe('Mali Financial Engine (integer math & rules)', () => {
   it('formats RWF and compact k shorthand accurately', () => {
@@ -289,5 +290,62 @@ describe('Mali Financial Engine (integer math & rules)', () => {
     expect(over.rawPct).toBe(120);
     expect(over.overBy).toBe(20000);
     expect(over.remaining).toBe(0);
+  });
+
+  it('filters due recurring scheduled transactions by active, autoPost, and due date', () => {
+    const items: RecurringTransaction[] = [
+      {
+        id: 'rec_rent',
+        ownerId: 'u1',
+        title: 'Rent',
+        type: 'expense',
+        amount: 50000,
+        accountId: 'acc1',
+        frequency: 'monthly',
+        nextDueDate: '2026-12-10',
+        autoPost: true,
+        active: true,
+      },
+      {
+        id: 'rec_sub',
+        ownerId: 'u1',
+        title: 'Cloud Hosting',
+        type: 'expense',
+        amount: 20000,
+        accountId: 'acc1',
+        frequency: 'monthly',
+        nextDueDate: '2026-12-11',
+        autoPost: false,
+        active: true,
+      },
+      {
+        id: 'rec_future',
+        ownerId: 'u1',
+        title: 'Internet',
+        type: 'expense',
+        amount: 9000,
+        accountId: 'acc1',
+        frequency: 'monthly',
+        nextDueDate: '2026-12-15',
+        autoPost: true,
+        active: true,
+      },
+      {
+        id: 'rec_paused',
+        ownerId: 'u1',
+        title: 'Gym',
+        type: 'expense',
+        amount: 15000,
+        accountId: 'acc1',
+        frequency: 'monthly',
+        nextDueDate: '2026-12-01',
+        autoPost: true,
+        active: false,
+      },
+    ];
+
+    expect(getDueRecurringTransactions(items, '2026-12-11').map((i) => i.id)).toEqual(['rec_rent', 'rec_sub']);
+    expect(getDueRecurringTransactions(items, '2026-12-11', { autoPostOnly: true }).map((i) => i.id)).toEqual(['rec_rent']);
+    expect(getDueRecurringTransactions(items, '2026-12-11', { manualOnly: true }).map((i) => i.id)).toEqual(['rec_sub']);
   });
 });

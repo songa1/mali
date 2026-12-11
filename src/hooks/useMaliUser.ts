@@ -21,13 +21,18 @@ import type {
   MonthContainer,
   NotificationItem,
   Person,
+  RecurringTransaction,
   Task,
   Transaction,
   TransactionGroup,
   UserProfile,
 } from '@shared/schemas';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { ensureUserProfile, syncDueIncomeEvents } from '../lib/maliData';
+import {
+  ensureUserProfile,
+  syncDueAutoRecurringTransactions,
+  syncDueIncomeEvents,
+} from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
 export interface MaliUserData {
@@ -45,6 +50,7 @@ export interface MaliUserData {
   debts: Debt[];
   transactions: Transaction[];
   transactionGroups: TransactionGroup[];
+  recurringTransactions: RecurringTransaction[];
   tasks: Task[];
   expectedIncomeEvents: ExpectedIncomeEvent[];
   notifications: NotificationItem[];
@@ -71,6 +77,7 @@ export function useMaliUser(): MaliUserData {
   const [debts, setDebts] = useState<Debt[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [transactionGroups, setTransactionGroups] = useState<TransactionGroup[]>([]);
+  const [recurringTransactions, setRecurringTransactions] = useState<RecurringTransaction[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [expectedIncomeEvents, setExpectedIncomeEvents] = useState<ExpectedIncomeEvent[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -105,6 +112,7 @@ export function useMaliUser(): MaliUserData {
         setDebts([]);
         setTransactions([]);
         setTransactionGroups([]);
+        setRecurringTransactions([]);
         setTasks([]);
         setExpectedIncomeEvents([]);
         setNotifications([]);
@@ -158,6 +166,7 @@ export function useMaliUser(): MaliUserData {
     watchCollection<Debt>('debts', setDebts, 150);
     watchCollection<Transaction>('transactions', setTransactions, 250, 'date');
     watchCollection<TransactionGroup>('transactionGroups', setTransactionGroups, 100);
+    watchCollection<RecurringTransaction>('recurringTransactions', setRecurringTransactions, 100);
     watchCollection<Task>('tasks', setTasks, 150);
     watchCollection<ExpectedIncomeEvent>('expectedIncomeEvents', setExpectedIncomeEvents, 50);
     watchCollection<NotificationItem>('notifications', setNotifications, 50);
@@ -205,11 +214,29 @@ export function useMaliUser(): MaliUserData {
     };
   }, [authReady, uid, activeMonth]);
 
-  // Sync expected income events when streams load
+  // Sync expected income events & due auto-posted recurring transactions when loaded
   useEffect(() => {
-    if (!uid || !profile?.onboardingDone || incomeStreams.length === 0) return;
-    void syncDueIncomeEvents(uid, incomeStreams, expectedIncomeEvents);
-  }, [uid, profile?.onboardingDone, incomeStreams, expectedIncomeEvents.length]);
+    if (!uid || !profile?.onboardingDone) return;
+    if (incomeStreams.length > 0) {
+      void syncDueIncomeEvents(uid, incomeStreams, expectedIncomeEvents);
+    }
+    if (recurringTransactions.length > 0) {
+      void syncDueAutoRecurringTransactions(
+        uid,
+        recurringTransactions,
+        debts,
+        tasks,
+        profile.currency,
+      );
+    }
+  }, [
+    uid,
+    profile?.onboardingDone,
+    profile?.currency,
+    incomeStreams,
+    expectedIncomeEvents.length,
+    recurringTransactions,
+  ]);
 
   return {
     authReady,
@@ -226,6 +253,7 @@ export function useMaliUser(): MaliUserData {
     debts,
     transactions,
     transactionGroups,
+    recurringTransactions,
     tasks,
     expectedIncomeEvents,
     notifications,

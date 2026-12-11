@@ -15,10 +15,10 @@ const JWKS_URL =
 
 let cachedKeys: { keys: JwkKey[]; expiresAt: number } | null = null;
 
-function base64UrlToUint8Array(input: string): Uint8Array {
+function base64UrlToUint8Array(input: string): Uint8Array<ArrayBuffer> {
   const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
   const bin = atob(padded);
-  const bytes = new Uint8Array(bin.length);
+  const bytes = new Uint8Array(new ArrayBuffer(bin.length));
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
 }
@@ -75,7 +75,9 @@ export async function verifyFirebaseIdToken(
     ['verify'],
   );
 
-  const signedData = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const encoded = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const signedData = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+  signedData.set(encoded);
   const signature = base64UrlToUint8Array(sigB64);
   const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, signature, signedData);
   if (!valid) throw new Error('Invalid token signature');

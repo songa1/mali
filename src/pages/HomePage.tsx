@@ -10,20 +10,28 @@ import {
   CheckSquare,
   Layers,
   PieChart,
+  Repeat,
   TrendingUp,
 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
+  advanceDueDate,
   computeBudgetProgress,
   formatMoney,
   getDateKey,
+  getDueRecurringTransactions,
   getMonthKey,
   isSpendTransactionType,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { ExpectedIncomeEvent } from '@shared/schemas';
+import type { ExpectedIncomeEvent, RecurringTransaction } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
-import { createTransactionGroup, resolveExpectedIncomeEvent } from '../lib/maliData';
+import {
+  createTransactionGroup,
+  executeRecurringTransaction,
+  resolveExpectedIncomeEvent,
+  updateRecurringTransaction,
+} from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 import { BottomSheet } from '../components/BottomSheet';
 
@@ -38,6 +46,8 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     incomeStreams,
     incomeSources,
     transactions,
+    recurringTransactions,
+    tasks,
     expectedIncomeEvents,
   } = data;
 
@@ -77,9 +87,17 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     return { earned, spent, plannedIncome, plannedBudget, leftToSpend, budgetPct };
   }, [transactions, currentMonth, incomeStreams, budgetItems]);
 
-  // Up to 3 actionable alerts
+  // Actionable alerts (income due, scheduled recurring due, overspend, carried debts)
   const alerts = useMemo(() => {
-    const list: Array<{ id: string; title: string; detail: string; kind: 'income' | 'over' | 'debt'; event?: ExpectedIncomeEvent }> = [];
+    const list: Array<{
+      id: string;
+      title: string;
+      detail: string;
+      kind: 'income' | 'recurring' | 'over' | 'debt';
+      event?: ExpectedIncomeEvent;
+      recurring?: RecurringTransaction;
+    }> = [];
+    const today = getDateKey();
     for (const ev of expectedIncomeEvents.filter((e) => e.status === 'pending')) {
       list.push({
         id: ev.id,
@@ -87,6 +105,15 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         detail: `${formatMoney(ev.expectedAmount, currency)} expected ${ev.dueDate}`,
         kind: 'income',
         event: ev,
+      });
+    }
+    for (const rec of getDueRecurringTransactions(recurringTransactions, today, { manualOnly: true })) {
+      list.push({
+        id: `rec_${rec.id}`,
+        title: `Due: ${rec.title}`,
+        detail: `${formatMoney(rec.amount, currency)} · ${rec.frequency} (${rec.nextDueDate})`,
+        kind: 'recurring',
+        recurring: rec,
       });
     }
     for (const b of budgetItems) {
@@ -108,8 +135,8 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         kind: 'debt',
       });
     }
-    return list.slice(0, 3);
-  }, [expectedIncomeEvents, budgetItems, debts, currency]);
+    return list.slice(0, 5);
+  }, [expectedIncomeEvents, recurringTransactions, budgetItems, debts, currency]);
 
   // 7-day spending chart data
   const last7Days = useMemo(() => {
@@ -274,6 +301,8 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
                     ) : a.kind === 'income' ? (
                       <TrendingUp className="w-4 h-4 text-[#0D7A5F] shrink-0" />
+                    ) : a.kind === 'recurring' ? (
+                      <Repeat className="w-4 h-4 text-[#0D7A5F] shrink-0" />
                     ) : (
                       <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                     )}
@@ -292,6 +321,34 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                     >
                       Confirm
                     </button>
+                  ) : a.recurring ? (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!user || !a.recurring) return;
+                          await executeRecurringTransaction(user.uid, a.recurring, debts, tasks, { currency });
+                          pushToast({ message: `Posted ${a.recurring.title}`, tone: 'success' });
+                        }}
+                        className="min-h-[36px] px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
+                      >
+                        Post
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!user || !a.recurring) return;
+                          const nextDue = advanceDueDate(a.recurring.nextDueDate, a.recurring.frequency);
+                          if (nextDue) {
+                            await updateRecurringTransaction(user.uid, a.recurring.id, { nextDueDate: nextDue });
+                            pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
+                          }
+                        }}
+                        className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                      >
+                        Skip
+                      </button>
+                    </div>
                   ) : (
                     <Link
                       to="/budget"

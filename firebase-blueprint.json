@@ -218,6 +218,36 @@
       },
       "required": ["id", "ownerId", "name", "transactionIds", "totalAmount", "createdAt", "updatedAt"]
     },
+    "RecurringTransaction": {
+      "title": "RecurringTransaction",
+      "description": "Scheduled recurring transaction template (rent, subscriptions, etc.).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "type": { "type": "string", "enum": ["expense", "income", "debt_borrowed", "debt_payment", "lent", "lent_repayment", "business_investment", "business_draw", "transfer"] },
+        "amount": { "type": "integer" },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toAccountId": { "type": "string", "maxLength": 128 },
+        "budgetItemId": { "type": "string", "maxLength": 128 },
+        "personId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "businessDrawKind": { "type": "string", "enum": ["income", "loan"] },
+        "incomeStreamId": { "type": "string", "maxLength": 128 },
+        "incomeSourceId": { "type": "string", "maxLength": 128 },
+        "taskId": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 240 },
+        "frequency": { "type": "string", "enum": ["weekly", "biweekly", "monthly", "yearly"] },
+        "nextDueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "lastProcessedDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "autoPost": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "title", "type", "amount", "accountId", "frequency", "nextDueDate", "autoPost", "active", "createdAt", "updatedAt"]
+    },
     "Task": {
       "title": "Task",
       "description": "Task with subtasks, collaborators, priority, and linked spending.",
@@ -375,6 +405,10 @@
     "/users/{userId}/transactionGroups/{groupId}": {
       "schema": { "$ref": "#/entities/TransactionGroup" },
       "description": "Owner-only transaction groups."
+    },
+    "/users/{userId}/recurringTransactions/{recurringId}": {
+      "schema": { "$ref": "#/entities/RecurringTransaction" },
+      "description": "Owner-only scheduled recurring transaction templates."
     },
     "/users/{userId}/tasks/{taskId}": {
       "schema": { "$ref": "#/entities/Task" },

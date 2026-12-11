@@ -273,6 +273,39 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidRecurringTransaction(data, userId, recId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'type', 'amount', 'accountId', 'frequency', 'nextDueDate', 'autoPost', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'type', 'amount', 'accountId', 'toAccountId',
+          'budgetItemId', 'personId', 'businessId', 'businessDrawKind',
+          'incomeStreamId', 'incomeSourceId', 'taskId', 'note',
+          'frequency', 'nextDueDate', 'lastProcessedDate', 'autoPost', 'active',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == recId
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.type in ['expense', 'income', 'debt_borrowed', 'debt_payment', 'lent', 'lent_repayment', 'business_investment', 'business_draw', 'transfer']
+        && data.amount is int && data.amount > 0
+        && isValidId(data.accountId)
+        && (!('toAccountId' in data) || isValidId(data.toAccountId))
+        && (!('budgetItemId' in data) || isValidId(data.budgetItemId))
+        && (!('personId' in data) || isValidId(data.personId))
+        && (!('businessId' in data) || isValidId(data.businessId))
+        && (!('businessDrawKind' in data) || data.businessDrawKind in ['income', 'loan'])
+        && (!('incomeStreamId' in data) || isValidId(data.incomeStreamId))
+        && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
+        && (!('taskId' in data) || isValidId(data.taskId))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && data.frequency in ['weekly', 'biweekly', 'monthly', 'yearly']
+        && isValidDate(data.nextDueDate)
+        && (!('lastProcessedDate' in data) || isValidDate(data.lastProcessedDate))
+        && data.autoPost is bool
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidTask(data, userId, taskId) {
       return data.keys().hasAll(['id', 'ownerId', 'title', 'status', 'progress', 'priority', 'associationType', 'collaborators', 'subtasks', 'linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['id', 'ownerId', 'title', 'description', 'status', 'progress', 'priority', 'dueDate', 'associationType', 'associationId', 'associationLabel', 'collaborators', 'subtasks', 'linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'createdAt', 'updatedAt'])
@@ -563,6 +596,26 @@ service cloud.firestore {
           && immutableBasics(userId)
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'taskId', 'businessId', 'transactionIds', 'totalAmount', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidId(groupId) && isOwner(userId);
+      }
+
+      match /recurringTransactions/{recId} {
+        allow get: if isValidId(userId) && isValidId(recId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(recId)
+          && isOwner(userId)
+          && isValidRecurringTransaction(incoming(), userId, recId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(recId)
+          && isOwner(userId)
+          && isValidRecurringTransaction(incoming(), userId, recId)
+          && immutableBasics(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['nextDueDate', 'lastProcessedDate', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'accountId', 'toAccountId', 'budgetItemId', 'note', 'frequency', 'nextDueDate', 'lastProcessedDate', 'autoPost', 'active', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(recId) && isOwner(userId);
       }
 
       match /tasks/{taskId} {

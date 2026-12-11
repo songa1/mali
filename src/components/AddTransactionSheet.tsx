@@ -11,13 +11,28 @@ import {
   HandCoins,
   Plus,
   Receipt,
+  Repeat,
   TrendingUp,
 } from 'lucide-react';
-import { computeBudgetProgress, formatMoney, getDateKey } from '@shared/finance';
+import {
+  advanceDueDate,
+  computeBudgetProgress,
+  formatMoney,
+  getDateKey,
+} from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { TransactionType } from '@shared/schemas';
+import type {
+  RecurringFrequency,
+  RecurringTransaction,
+  TransactionType,
+} from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
-import { deleteTransaction, recordTransaction, savePerson } from '../lib/maliData';
+import {
+  deleteTransaction,
+  recordTransaction,
+  savePerson,
+  saveRecurringTransaction,
+} from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 import { BottomSheet } from './BottomSheet';
 
@@ -37,8 +52,28 @@ const TX_TYPES: Array<{
   { type: 'transfer', label: strings.add.types.transfer, icon: ArrowLeftRight },
 ];
 
+const FREQUENCIES: Array<{ value: RecurringFrequency; label: string }> = [
+  { value: 'weekly', label: 'Weekly' },
+  { value: 'biweekly', label: '2 wks' },
+  { value: 'monthly', label: 'Monthly' },
+  { value: 'yearly', label: 'Yearly' },
+];
+
 export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
-  const { user, profile, accounts, budgetItems, people, businesses, incomeStreams, incomeSources, debts, tasks, transactions } = data;
+  const {
+    user,
+    profile,
+    accounts,
+    budgetItems,
+    people,
+    businesses,
+    incomeStreams,
+    incomeSources,
+    debts,
+    tasks,
+    transactions,
+    recurringTransactions,
+  } = data;
   const open = useUiStore((s) => s.addSheetOpen);
   const preset = useUiStore((s) => s.addSheetPreset);
   const closeAddSheet = useUiStore((s) => s.closeAddSheet);
@@ -63,6 +98,12 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const [newPersonName, setNewPersonName] = useState('');
   const [saving, setSaving] = useState(false);
 
+  // Recurring schedule fields
+  const [repeatEnabled, setRepeatEnabled] = useState(false);
+  const [repeatFrequency, setRepeatFrequency] = useState<RecurringFrequency>('monthly');
+  const [repeatTitle, setRepeatTitle] = useState('');
+  const [repeatAutoPost, setRepeatAutoPost] = useState(true);
+
   useEffect(() => {
     if (!open) return;
     setAmountStr('');
@@ -79,9 +120,15 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setSearch('');
     setStreamId(incomeStreams[0]?.id || '');
     setSourceId('');
+    setRepeatEnabled(Boolean(preset?.repeat));
+    setRepeatFrequency('monthly');
+    setRepeatTitle('');
+    setRepeatAutoPost(true);
   }, [open, preset, accounts, incomeStreams]);
 
   const amount = parseInt(amountStr || '0', 10) || 0;
+  const today = getDateKey();
+  const isFutureSchedule = repeatEnabled && date > today;
 
   const recentBudgetItems = useMemo(() => {
     const recentOrder = new Map<string, number>();
@@ -98,15 +145,37 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       .sort((a, b) => (recentOrder.get(a.id) ?? 999) - (recentOrder.get(b.id) ?? 999));
   }, [budgetItems, transactions, search, type]);
 
+  const activeRecurringTemplates = useMemo(
+    () => recurringTransactions.filter((r) => r.active).slice(0, 6),
+    [recurringTransactions],
+  );
+
   const selectedBudget = budgetItems.find((b) => b.id === budgetItemId);
   const overspendInfo = useMemo(() => {
-    if (!selectedBudget || amount <= 0) return null;
+    if (!selectedBudget || amount <= 0 || isFutureSchedule) return null;
     const prog = computeBudgetProgress(selectedBudget.plannedAmount, selectedBudget.spentAmount + amount);
     if (prog.overBy > 0) {
       return { title: selectedBudget.title, overBy: prog.overBy };
     }
     return null;
-  }, [selectedBudget, amount]);
+  }, [selectedBudget, amount, isFutureSchedule]);
+
+  const applyRecurringPreset = (rec: RecurringTransaction) => {
+    setAmountStr(String(rec.amount));
+    setType(rec.type);
+    setAccountId(rec.accountId || accounts[0]?.id || '');
+    setToAccountId(rec.toAccountId || accounts[1]?.id || accounts[0]?.id || '');
+    setBudgetItemId(rec.budgetItemId || '');
+    setPersonId(rec.personId || '');
+    setBusinessId(rec.businessId || '');
+    setBusinessDrawKind(rec.businessDrawKind || 'income');
+    setStreamId(rec.incomeStreamId || '');
+    setSourceId(rec.incomeSourceId || '');
+    setTaskId(rec.taskId || '');
+    setNote(rec.note || rec.title);
+    setRepeatEnabled(false);
+    setStep(3);
+  };
 
   const pressKey = (k: string) => {
     if (k === 'back') {
@@ -132,6 +201,42 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       const selectedPerson = people.find((p) => p.id === personId);
       const selectedBusiness = businesses.find((b) => b.id === businessId);
       const selectedSource = incomeSources.find((s) => s.id === sourceId);
+      const resolvedBusinessId = businessId || selectedSource?.businessId || undefined;
+      const scheduleLabel =
+        repeatTitle.trim() ||
+        note.trim() ||
+        selectedBudget?.title ||
+        selectedPerson?.name ||
+        selectedBusiness?.name ||
+        strings.add.types[type];
+
+      if (repeatEnabled && date > today) {
+        await saveRecurringTransaction(user.uid, {
+          title: scheduleLabel,
+          type,
+          amount,
+          accountId,
+          toAccountId: type === 'transfer' ? toAccountId : undefined,
+          budgetItemId: budgetItemId || undefined,
+          personId: personId || undefined,
+          businessId: resolvedBusinessId,
+          businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
+          incomeStreamId: type === 'income' ? streamId || undefined : undefined,
+          incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+          taskId: taskId || undefined,
+          note: note.trim() || undefined,
+          frequency: repeatFrequency,
+          nextDueDate: date,
+          autoPost: repeatAutoPost,
+          active: true,
+        });
+        closeAddSheet();
+        pushToast({
+          message: `Scheduled ${scheduleLabel} for ${date}`,
+          tone: 'success',
+        });
+        return;
+      }
 
       const res = await recordTransaction(
         user.uid,
@@ -144,13 +249,13 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           budgetItemId: budgetItemId || undefined,
           personId: personId || undefined,
           personName: selectedPerson?.name,
-          businessId: businessId || selectedSource?.businessId || undefined,
+          businessId: resolvedBusinessId,
           businessName: selectedBusiness?.name,
           businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
           taskId: taskId || undefined,
           incomeStreamId: type === 'income' ? streamId || undefined : undefined,
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
-          note: note.trim() || undefined,
+          note: note.trim() || (repeatEnabled ? scheduleLabel : undefined),
           currency,
           notificationPrefs: profile?.notificationPrefs,
         },
@@ -158,8 +263,32 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         tasks,
       );
 
+      if (repeatEnabled) {
+        const nextDueDate = advanceDueDate(date, repeatFrequency) || date;
+        await saveRecurringTransaction(user.uid, {
+          title: scheduleLabel,
+          type,
+          amount,
+          accountId,
+          toAccountId: type === 'transfer' ? toAccountId : undefined,
+          budgetItemId: budgetItemId || undefined,
+          personId: personId || undefined,
+          businessId: resolvedBusinessId,
+          businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
+          incomeStreamId: type === 'income' ? streamId || undefined : undefined,
+          incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+          taskId: taskId || undefined,
+          note: note.trim() || undefined,
+          frequency: repeatFrequency,
+          nextDueDate,
+          lastProcessedDate: date,
+          autoPost: repeatAutoPost,
+          active: true,
+        });
+      }
+
       closeAddSheet();
-      const msg =
+      const baseMsg =
         res.budgetTitle && res.budgetRemaining !== undefined
           ? res.budgetRemaining >= 0
             ? `${res.budgetTitle}: ${formatMoney(res.budgetRemaining, currency)} left`
@@ -167,7 +296,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           : `Saved ${formatMoney(amount, currency, { withSymbol: true })}`;
 
       pushToast({
-        message: msg,
+        message: repeatEnabled ? `${baseMsg} · Repeats ${repeatFrequency}` : baseMsg,
         tone: res.overspentBy && res.overspentBy > 0 ? 'warning' : 'success',
         undoLabel: 'Undo',
         onUndo: async () => {
@@ -179,6 +308,12 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       setSaving(false);
     }
   };
+
+  const saveLabel = isFutureSchedule
+    ? `Schedule ${formatMoney(amount, currency, { withSymbol: true })}`
+    : repeatEnabled
+      ? `Save & repeat ${formatMoney(amount, currency, { withSymbol: true })}`
+      : `${strings.add.save} ${formatMoney(amount, currency, { withSymbol: true })}`;
 
   return (
     <BottomSheet
@@ -212,7 +347,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               onClick={handleSave}
               className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold transition-colors"
             >
-              {saving ? 'Saving...' : `${strings.add.save} ${formatMoney(amount, currency, { withSymbol: true })}`}
+              {saving ? 'Saving...' : saveLabel}
             </button>
           )}
         </div>
@@ -255,6 +390,27 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               </button>
             ))}
           </div>
+
+          {activeRecurringTemplates.length > 0 && (
+            <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2 flex items-center gap-1.5">
+                <Repeat className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                Scheduled presets
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                {activeRecurringTemplates.map((rec) => (
+                  <button
+                    key={rec.id}
+                    type="button"
+                    onClick={() => applyRecurringPreset(rec)}
+                    className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+                  >
+                    {rec.title} · <span className="font-money">{formatMoney(rec.amount, currency, { compact: true })}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -286,7 +442,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         </div>
       )}
 
-      {/* Step 3: Target & Account */}
+      {/* Step 3: Target, Account & Repeat Schedule */}
       {step === 3 && (
         <div className="mt-4 space-y-4">
           {/* Expense / Investment budget target */}
@@ -444,7 +600,6 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                   <Plus className="w-3.5 h-3.5" /> Add
                 </button>
               </div>
-              {/* Open business loans selectable during debt_payment */}
               {type === 'debt_payment' &&
                 debts
                   .filter((d) => d.direction === 'iOwe' && d.status === 'open' && d.businessId)
@@ -552,7 +707,9 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               </div>
             ) : (
               <div>
-                <label className="block text-[11px] text-slate-500 mb-1">Date</label>
+                <label className="block text-[11px] text-slate-500 mb-1">
+                  {repeatEnabled ? 'Start / due date' : 'Date'}
+                </label>
                 <input
                   type="date"
                   value={date}
@@ -562,6 +719,18 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               </div>
             )}
           </div>
+
+          {type === 'transfer' && repeatEnabled && (
+            <div>
+              <label className="block text-[11px] text-slate-500 mb-1">Start / due date</label>
+              <input
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+              />
+            </div>
+          )}
 
           {/* Note & Optional Task */}
           <div className="grid grid-cols-2 gap-2">
@@ -586,6 +755,91 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                   </option>
                 ))}
             </select>
+          </div>
+
+          {/* Recurring Schedule Toggle & Options */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Repeat className="w-4 h-4 text-[#0D7A5F]" />
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Repeat schedule
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={repeatEnabled}
+                onClick={() => setRepeatEnabled((v) => !v)}
+                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  repeatEnabled
+                    ? 'bg-[#0D7A5F] text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {repeatEnabled ? 'On' : 'Off'}
+              </button>
+            </div>
+
+            {repeatEnabled && (
+              <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <input
+                  type="text"
+                  value={repeatTitle}
+                  onChange={(e) => setRepeatTitle(e.target.value)}
+                  placeholder="Schedule name (e.g. Monthly rent, Spotify)"
+                  className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+                />
+
+                <div className="grid grid-cols-4 gap-1.5">
+                  {FREQUENCIES.map((f) => (
+                    <button
+                      key={f.value}
+                      type="button"
+                      onClick={() => setRepeatFrequency(f.value)}
+                      className={`min-h-[36px] rounded-lg border text-xs font-medium ${
+                        repeatFrequency === f.value
+                          ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setRepeatAutoPost(true)}
+                    className={`min-h-[36px] rounded-lg border text-xs font-medium ${
+                      repeatAutoPost
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Auto-post on due date
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRepeatAutoPost(false)}
+                    className={`min-h-[36px] rounded-lg border text-xs font-medium ${
+                      !repeatAutoPost
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Prompt on Home
+                  </button>
+                </div>
+
+                {isFutureSchedule && (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Starts {date}. Wallet updates on the due date.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

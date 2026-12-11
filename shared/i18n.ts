@@ -76,6 +76,7 @@ export const strings = {
     people: 'People',
     businesses: 'Businesses',
     incomeStreams: 'Income streams',
+    scheduled: 'Scheduled',
     reports: 'Email reports',
     notifications: 'Alerts & push',
     referral: 'Invite friends',

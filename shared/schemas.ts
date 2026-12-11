@@ -259,6 +259,36 @@ export type TransactionGroup = z.infer<typeof TransactionGroupSchema> & {
   updatedAt?: unknown;
 };
 
+export const RecurringFrequencySchema = z.enum(['weekly', 'biweekly', 'monthly', 'yearly']);
+export type RecurringFrequency = z.infer<typeof RecurringFrequencySchema>;
+
+export const RecurringTransactionSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  title: z.string().min(1).max(100),
+  type: TransactionTypeSchema,
+  amount: z.number().int().positive(),
+  accountId: z.string().regex(ID_REGEX),
+  toAccountId: z.string().regex(ID_REGEX).optional(),
+  budgetItemId: z.string().regex(ID_REGEX).optional(),
+  personId: z.string().regex(ID_REGEX).optional(),
+  businessId: z.string().regex(ID_REGEX).optional(),
+  businessDrawKind: z.enum(['income', 'loan']).optional(),
+  incomeStreamId: z.string().regex(ID_REGEX).optional(),
+  incomeSourceId: z.string().regex(ID_REGEX).optional(),
+  taskId: z.string().regex(ID_REGEX).optional(),
+  note: z.string().max(240).optional(),
+  frequency: RecurringFrequencySchema,
+  nextDueDate: z.string().regex(DATE_REGEX),
+  lastProcessedDate: z.string().regex(DATE_REGEX).optional(),
+  autoPost: z.boolean().default(true),
+  active: z.boolean().default(true),
+});
+export type RecurringTransaction = z.infer<typeof RecurringTransactionSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
 export const SubtaskSchema = z.object({
   id: z.string().regex(ID_REGEX),
   title: z.string().min(1).max(120),
