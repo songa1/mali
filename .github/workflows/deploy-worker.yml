@@ -32,6 +32,51 @@ jobs:
         working-directory: worker
         run: npm run typecheck
 
+      - name: Ensure Cloudflare KV, R2, and Queue exist
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if ! npx wrangler queues list 2>/dev/null | grep -q "mali-notifications-and-reports"; then
+            OUT=$(npx wrangler queues create mali-notifications-and-reports 2>&1) || {
+              echo "$OUT"
+              if ! echo "$OUT" | grep -qi "already"; then exit 1; fi
+            }
+            echo "$OUT"
+          fi
+
+          if ! npx wrangler r2 bucket list 2>/dev/null | grep -q "mali-reset-archives"; then
+            OUT=$(npx wrangler r2 bucket create mali-reset-archives 2>&1) || {
+              echo "$OUT"
+              if ! echo "$OUT" | grep -qi "already"; then exit 1; fi
+            }
+            echo "$OUT"
+          fi
+
+          KV_JSON=$(npx wrangler kv namespace list 2>/dev/null || echo "[]")
+          KV_ID=$(node -e '
+            try {
+              const list = JSON.parse(process.argv[1] || "[]");
+              const match = list.find(n => n.title === "mali-worker-MALI_KV" || n.title === "MALI_KV");
+              if (match && match.id) process.stdout.write(match.id);
+            } catch {}
+          ' "$KV_JSON")
+          if [ -n "$KV_ID" ]; then
+            node -e '
+              const fs = require("fs");
+              const p = "wrangler.toml";
+              let txt = fs.readFileSync(p, "utf8");
+              if (txt.includes("REPLACE_WITH_KV_NAMESPACE_ID")) {
+                txt = txt.replace("REPLACE_WITH_KV_NAMESPACE_ID", process.argv[1]);
+              } else if (!/binding\s*=\s*"MALI_KV"\s*\nid\s*=/.test(txt)) {
+                txt = txt.replace(/binding\s*=\s*"MALI_KV"/, `binding = "MALI_KV"\nid = "${process.argv[1]}"`);
+              }
+              fs.writeFileSync(p, txt);
+            ' "$KV_ID"
+            echo "Bound existing MALI_KV namespace ID: $KV_ID"
+          fi
+
       - name: Deploy Worker & Sync Secrets
         uses: cloudflare/wrangler-action@v3
         with:

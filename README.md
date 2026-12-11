@@ -41,13 +41,12 @@ Mali is a calm, mobile-first Progressive Web App for personal finance management
 
 ## Cloudflare Worker & Pages Deployment
 
-1. **Create Cloudflare resources**
+1. **Create Cloudflare resources (optional — auto-created by CI / Wrangler v4)**
    ```bash
-   npx wrangler kv namespace create MALI_KV
    npx wrangler r2 bucket create mali-reset-archives
    npx wrangler queues create mali-notifications-and-reports
    ```
-   Update the `id` in `worker/wrangler.toml`.
+   `MALI_KV` is defined by binding name only in `worker/wrangler.toml` and is automatically provisioned on `wrangler deploy`.
 
 2. **Generate VAPID keys for Web Push**
    ```bash

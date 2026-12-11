@@ -7,7 +7,6 @@ APP_URL = "https://mali.pages.dev"
 
 [[kv_namespaces]]
 binding = "MALI_KV"
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
 
 [[r2_buckets]]
 binding = "MALI_ARCHIVE"
