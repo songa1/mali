@@ -6,6 +6,7 @@ import {
   Circle,
   Flag,
   Layers,
+  Pencil,
   Plus,
   Search,
   Trash2,
@@ -18,7 +19,7 @@ import { useMaliUser } from '../hooks/useMaliUser';
 import { attachSpendToTask, deleteTask, makeId, saveTask } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
-type TaskFilter = 'today' | 'upcoming' | 'priority' | 'association' | 'done';
+type TaskFilter = 'active' | 'today' | 'upcoming' | 'priority' | 'association' | 'done';
 
 const PRIORITY_META: Record<TaskPriority, { label: string; cls: string }> = {
   urgent: { label: 'Urgent', cls: 'text-red-600 dark:text-red-400' },
@@ -37,14 +38,24 @@ const PRIORITY_RANK: Record<TaskPriority, number> = {
 export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
   const { user, profile, tasks, people, businesses, transactions, transactionGroups } = data;
   const openAddSheet = useUiStore((s) => s.openAddSheet);
+  const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const currency = profile?.currency || 'RWF';
   const today = getDateKey();
 
-  const [filter, setFilter] = useState<TaskFilter>('today');
+  const [filter, setFilter] = useState<TaskFilter>('active');
   const [search, setSearch] = useState('');
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  const [editingTask, setEditingTask] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editPriority, setEditPriority] = useState<TaskPriority>('med');
+  const [editDue, setEditDue] = useState('');
+  const [editAssocType, setEditAssocType] = useState<Task['associationType']>('none');
+  const [editAssocId, setEditAssocId] = useState('');
+  const [editAssocLabel, setEditAssocLabel] = useState('');
+  const [savingTask, setSavingTask] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
 
   // Create form state
@@ -150,8 +161,50 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
     await saveTask(user.uid, updated);
   };
 
+  const openTaskDetail = (task: Task) => {
+    setSelectedTask(task);
+    setEditingTask(false);
+    setEditTitle(task.title);
+    setEditDesc(task.description || '');
+    setEditPriority(task.priority);
+    setEditDue(task.dueDate || '');
+    setEditAssocType(task.associationType);
+    setEditAssocId(task.associationId || '');
+    setEditAssocLabel(task.associationLabel || '');
+  };
+
+  const handleSaveTaskEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !selectedTask || !editTitle.trim()) return;
+    setSavingTask(true);
+    try {
+      let label = editAssocLabel.trim();
+      if (editAssocType === 'business' && editAssocId) {
+        label = businesses.find((b) => b.id === editAssocId)?.name || label;
+      } else if (editAssocType === 'person' && editAssocId) {
+        label = people.find((p) => p.id === editAssocId)?.name || label;
+      }
+      const updated = await saveTask(user.uid, {
+        ...selectedTask,
+        title: editTitle.trim(),
+        description: editDesc.trim() || undefined,
+        priority: editPriority,
+        dueDate: editDue || undefined,
+        associationType: editAssocType,
+        associationId: editAssocId || undefined,
+        associationLabel: label || undefined,
+      });
+      setSelectedTask(updated);
+      setEditingTask(false);
+      pushToast({ message: 'Task updated', tone: 'success' });
+    } finally {
+      setSavingTask(false);
+    }
+  };
+
   const handleOpenMarkDone = (task: Task) => {
     setSelectedTask(null);
+    setEditingTask(false);
     setAttachTxIds([]);
     setAttachGroupIds([]);
     setSpendPromptTask(task);
@@ -198,7 +251,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
 
         <button
           type="button"
-          onClick={() => setSelectedTask(task)}
+          onClick={() => openTaskDetail(task)}
           className="flex-1 min-w-0 text-left"
         >
           <div className="flex items-start justify-between gap-2">
@@ -280,17 +333,17 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
         </button>
       </div>
 
-      {/* Filter Tabs */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+      {/* Filter Tabs (borderless, no visible scrollbar) */}
+      <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-1">
         {(Object.keys(strings.tasks.filters) as TaskFilter[]).map((f) => (
           <button
             key={f}
             type="button"
             onClick={() => setFilter(f)}
-            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 ${
+            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
               filter === f
                 ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                : 'bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                : 'bg-slate-100/90 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
             }`}
           >
             {strings.tasks.filters[f]}
@@ -463,13 +516,35 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
         </form>
       </BottomSheet>
 
-      {/* Task Detail Sheet */}
+      {/* Task Detail & Edit Sheet */}
       <BottomSheet
         open={!!selectedTask}
-        onClose={() => setSelectedTask(null)}
+        onClose={() => {
+          setSelectedTask(null);
+          setEditingTask(false);
+        }}
         title={selectedTask?.title || ''}
         footer={
-          selectedTask && (
+          selectedTask &&
+          (editingTask ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingTask(false)}
+                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="edit-task-form"
+                disabled={savingTask || !editTitle.trim()}
+                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {savingTask ? 'Saving...' : 'Save changes'}
+              </button>
+            </div>
+          ) : (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -477,12 +552,20 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                   if (!user) return;
                   await deleteTask(user.uid, selectedTask.id);
                   setSelectedTask(null);
-                  pushToast({ message: 'Task deleted', tone: 'neutral' });
+                  pushToast({ message: 'Task deleted (logged)', tone: 'neutral' });
                 }}
                 aria-label="Delete task"
-                className="min-h-[46px] min-w-[46px] flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
               >
                 <Trash2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingTask(true)}
+                className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit
               </button>
               <button
                 type="button"
@@ -495,7 +578,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                     businessId: t.associationType === 'business' ? t.associationId : undefined,
                   });
                 }}
-                className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
               >
                 + Spend
               </button>
@@ -503,120 +586,232 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                 <button
                   type="button"
                   onClick={() => handleOpenMarkDone(selectedTask)}
-                  className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+                  className="flex-1 min-h-[46px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
                 >
-                  Mark done
+                  Done
                 </button>
               )}
             </div>
-          )
+          ))
         }
       >
-        {selectedTask && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between text-xs text-slate-500">
-              <select
-                value={selectedTask.status}
-                onChange={async (e) => {
-                  if (!user) return;
-                  const nextStatus = e.target.value as TaskStatus;
-                  const updated = { ...selectedTask, status: nextStatus };
-                  setSelectedTask(updated);
-                  await saveTask(user.uid, updated);
-                }}
-                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs font-medium"
-              >
-                <option value="todo">To do</option>
-                <option value="doing">Doing</option>
-                <option value="done">Done</option>
-              </select>
-              <span className="font-money font-semibold text-slate-800 dark:text-slate-200">
-                Total spent: {formatMoney(selectedTask.totalSpent, currency, { withSymbol: true })}
-              </span>
-            </div>
-
-            {selectedTask.description && (
-              <p className="text-sm text-slate-600 dark:text-slate-300">{selectedTask.description}</p>
-            )}
-
-            {/* Subtasks */}
-            <div>
-              <div className="text-xs font-semibold text-slate-500 mb-2">
-                Subtasks ({selectedTask.subtasks.filter((s) => s.done).length}/{selectedTask.subtasks.length})
-              </div>
-              <div className="space-y-1.5">
-                {selectedTask.subtasks.map((sub) => (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => void toggleSubtask(selectedTask, sub.id)}
-                    className="w-full flex items-center gap-2.5 py-2 text-left text-sm"
-                  >
-                    <span
-                      className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
-                        sub.done
-                          ? 'bg-[#0D7A5F] border-[#0D7A5F] text-white'
-                          : 'border-slate-300 dark:border-slate-600'
-                      }`}
-                    >
-                      {sub.done && <Check className="w-3.5 h-3.5" />}
-                    </span>
-                    <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.title}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="mt-2 flex gap-2">
+        {selectedTask &&
+          (editingTask ? (
+            <form id="edit-task-form" onSubmit={handleSaveTaskEdit} className="space-y-4">
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Title</label>
                 <input
                   type="text"
-                  value={newSubtaskTitle}
-                  onChange={(e) => setNewSubtaskTitle(e.target.value)}
-                  placeholder="Add subtask..."
-                  className="flex-1 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+                  required
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
                 />
-                <button
-                  type="button"
-                  onClick={() => void addSubtask()}
-                  className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium"
+              </div>
+              <div>
+                <label className="block text-xs text-slate-500 mb-1">Notes (optional)</label>
+                <textarea
+                  rows={2}
+                  value={editDesc}
+                  onChange={(e) => setEditDesc(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent p-3 text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Priority</label>
+                  <select
+                    value={editPriority}
+                    onChange={(e) => setEditPriority(e.target.value as TaskPriority)}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                  >
+                    <option value="low">Low</option>
+                    <option value="med">Medium</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Due date</label>
+                  <input
+                    type="date"
+                    value={editDue}
+                    onChange={(e) => setEditDue(e.target.value)}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Association</label>
+                  <select
+                    value={editAssocType}
+                    onChange={(e) => {
+                      setEditAssocType(e.target.value as Task['associationType']);
+                      setEditAssocId('');
+                      setEditAssocLabel('');
+                    }}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                  >
+                    <option value="none">Personal</option>
+                    <option value="business">Business</option>
+                    <option value="project">Project</option>
+                    <option value="person">Person</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-slate-500 mb-1">Target</label>
+                  {editAssocType === 'business' ? (
+                    <select
+                      value={editAssocId}
+                      onChange={(e) => setEditAssocId(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                    >
+                      <option value="">Select business</option>
+                      {businesses.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : editAssocType === 'person' ? (
+                    <select
+                      value={editAssocId}
+                      onChange={(e) => setEditAssocId(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                    >
+                      <option value="">Select person</option>
+                      {people.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={editAssocLabel}
+                      onChange={(e) => setEditAssocLabel(e.target.value)}
+                      placeholder="Label (optional)"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                    />
+                  )}
+                </div>
+              </div>
+            </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between text-xs text-slate-500">
+                <select
+                  value={selectedTask.status}
+                  onChange={async (e) => {
+                    if (!user) return;
+                    const nextStatus = e.target.value as TaskStatus;
+                    const updated = { ...selectedTask, status: nextStatus };
+                    setSelectedTask(updated);
+                    await saveTask(user.uid, updated);
+                  }}
+                  className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs font-medium"
                 >
-                  Add
-                </button>
+                  <option value="todo">To do</option>
+                  <option value="doing">Doing</option>
+                  <option value="done">Done</option>
+                </select>
+                <span className="font-money font-semibold text-slate-800 dark:text-slate-200">
+                  Total spent: {formatMoney(selectedTask.totalSpent, currency, { withSymbol: true })}
+                </span>
+              </div>
+
+              {selectedTask.description && (
+                <p className="text-sm text-slate-600 dark:text-slate-300">{selectedTask.description}</p>
+              )}
+
+              {/* Subtasks */}
+              <div>
+                <div className="text-xs font-semibold text-slate-500 mb-2">
+                  Subtasks ({selectedTask.subtasks.filter((s) => s.done).length}/{selectedTask.subtasks.length})
+                </div>
+                <div className="space-y-1.5">
+                  {selectedTask.subtasks.map((sub) => (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => void toggleSubtask(selectedTask, sub.id)}
+                      className="w-full flex items-center gap-2.5 py-2 text-left text-sm"
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                          sub.done
+                            ? 'bg-[#0D7A5F] border-[#0D7A5F] text-white'
+                            : 'border-slate-300 dark:border-slate-600'
+                        }`}
+                      >
+                        {sub.done && <Check className="w-3.5 h-3.5" />}
+                      </span>
+                      <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.title}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    type="text"
+                    value={newSubtaskTitle}
+                    onChange={(e) => setNewSubtaskTitle(e.target.value)}
+                    placeholder="Add subtask..."
+                    className="flex-1 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void addSubtask()}
+                    className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium"
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
+
+              {/* Linked Spending */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                <div className="text-xs font-semibold text-slate-500">Linked spending</div>
+                {selectedTask.linkedGroupIds.map((gid) => {
+                  const grp = transactionGroups.find((g) => g.id === gid);
+                  if (!grp) return null;
+                  return (
+                    <div
+                      key={gid}
+                      className="flex items-center justify-between text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60"
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <Layers className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                        {grp.name} ({grp.transactionIds.length})
+                      </span>
+                      <span className="font-money font-semibold">{formatMoney(grp.totalAmount, currency)}</span>
+                    </div>
+                  );
+                })}
+                {selectedTask.linkedTransactionIds.map((tid) => {
+                  const tx = transactions.find((t) => t.id === tid);
+                  if (!tx) return null;
+                  return (
+                    <button
+                      key={tid}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTask(null);
+                        openEditTransaction(tx);
+                      }}
+                      className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <span className="text-slate-600 dark:text-slate-400 truncate">
+                        {tx.date} · {tx.note || strings.add.types[tx.type]}
+                      </span>
+                      <span className="font-money shrink-0">{formatMoney(tx.amount, currency)}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
-
-            {/* Linked Spending */}
-            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-              <div className="text-xs font-semibold text-slate-500">Linked spending</div>
-              {selectedTask.linkedGroupIds.map((gid) => {
-                const grp = transactionGroups.find((g) => g.id === gid);
-                if (!grp) return null;
-                return (
-                  <div
-                    key={gid}
-                    className="flex items-center justify-between text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60"
-                  >
-                    <span className="inline-flex items-center gap-1.5 font-medium">
-                      <Layers className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                      {grp.name} ({grp.transactionIds.length})
-                    </span>
-                    <span className="font-money font-semibold">{formatMoney(grp.totalAmount, currency)}</span>
-                  </div>
-                );
-              })}
-              {selectedTask.linkedTransactionIds.map((tid) => {
-                const tx = transactions.find((t) => t.id === tid);
-                if (!tx) return null;
-                return (
-                  <div key={tid} className="flex items-center justify-between text-xs py-1">
-                    <span className="text-slate-600 dark:text-slate-400">
-                      {tx.date} · {tx.note || strings.add.types[tx.type]}
-                    </span>
-                    <span className="font-money">{formatMoney(tx.amount, currency)}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+          ))}
       </BottomSheet>
 
       {/* Mark Done + "Any spending?" Prompt */}
@@ -625,7 +820,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
         onClose={() => setSpendPromptTask(null)}
         title={strings.tasks.markDonePrompt}
         footer={
-          <div className="flex items-center gap-2">
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => {
@@ -645,7 +840,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
             <button
               type="button"
               onClick={() => void handleFinishMarkDone()}
-              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+              className="min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
             >
               Complete task
             </button>

@@ -94,11 +94,14 @@ export type UserProfile = z.infer<typeof UserProfileSchema> & {
   updatedAt?: unknown;
 };
 
+export const AccountTypeSchema = z.enum(['cash', 'mobile_money', 'bank', 'other']);
+export type AccountType = z.infer<typeof AccountTypeSchema>;
+
 export const AccountSchema = z.object({
   id: z.string().regex(ID_REGEX),
   ownerId: z.string().regex(ID_REGEX),
   name: z.string().min(1).max(60),
-  type: z.enum(['cash', 'mobile_money', 'bank', 'other']),
+  type: AccountTypeSchema,
   openingBalance: z.number().int(),
   currentBalance: z.number().int(),
 });
@@ -361,3 +364,31 @@ export const PushSubscriptionSchema = z.object({
   }),
 });
 export type PushSubscriptionInput = z.infer<typeof PushSubscriptionSchema>;
+
+export const ActivityLogEntitySchema = z.enum([
+  'transaction',
+  'budget_item',
+  'person',
+  'account',
+  'business',
+  'task',
+]);
+export type ActivityLogEntity = z.infer<typeof ActivityLogEntitySchema>;
+
+export const ActivityLogActionSchema = z.enum(['edited', 'deleted']);
+export type ActivityLogAction = z.infer<typeof ActivityLogActionSchema>;
+
+export const ActivityLogSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  entityType: ActivityLogEntitySchema,
+  entityId: z.string().regex(ID_REGEX),
+  action: ActivityLogActionSchema,
+  title: z.string().min(1).max(160),
+  summary: z.string().min(1).max(320),
+  before: z.string().max(1500).optional(),
+  after: z.string().max(1500).optional(),
+});
+export type ActivityLog = z.infer<typeof ActivityLogSchema> & {
+  createdAt?: unknown;
+};

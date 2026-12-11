@@ -146,7 +146,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#0B0F14] px-4 py-8 flex items-center justify-center">
+    <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#0B0F14] px-4 pt-8 pb-[calc(2.5rem+env(safe-area-inset-bottom,0px))] flex items-center justify-center">
       <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-6 md:p-8">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5">
@@ -460,50 +460,45 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
           )}
         </div>
 
-        <div className="mt-6 flex items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
-          {step > 0 ? (
+        <div className="mt-6 flex items-center gap-2 pt-4 pb-1 border-t border-slate-100 dark:border-slate-800">
+          {step > 0 && (
             <button
               type="button"
               onClick={() => setStep(step - 1)}
-              className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             >
               Back
             </button>
-          ) : (
-            <div />
           )}
-
-          <div className="flex items-center gap-2">
-            {step > 0 && step < 5 && (
-              <button
-                type="button"
-                onClick={() => setStep(step + 1)}
-                className="min-h-[44px] px-4 rounded-xl text-sm font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-              >
-                Skip
-              </button>
-            )}
-            {step < 5 ? (
-              <button
-                type="button"
-                onClick={() => setStep(step + 1)}
-                className="min-h-[44px] px-5 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-sm font-medium inline-flex items-center gap-2"
-              >
-                Next
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={handleFinish}
-                className="min-h-[44px] px-5 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-60 text-white text-sm font-medium inline-flex items-center gap-2"
-              >
-                <Check className="w-4 h-4" />
-                {saving ? 'Generating...' : 'Generate month'}
-              </button>
-            )}
-          </div>
+          {step > 0 && step < 5 && (
+            <button
+              type="button"
+              onClick={() => setStep(step + 1)}
+              className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+            >
+              Skip
+            </button>
+          )}
+          {step < 5 ? (
+            <button
+              type="button"
+              onClick={() => setStep(step + 1)}
+              className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+            >
+              Next
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleFinish}
+              className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+            >
+              <Check className="w-4 h-4" />
+              {saving ? 'Generating...' : 'Generate month'}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -47,9 +47,15 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({ open, onClose, title, 
             <X className="w-5 h-5" />
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div
+          className={`flex-1 overflow-y-auto px-5 pt-4 ${
+            footer ? 'pb-5' : 'pb-[calc(2rem+env(safe-area-inset-bottom,0px))] md:pb-6'
+          }`}
+        >
+          {children}
+        </div>
         {footer && (
-          <div className="px-5 py-3 pb-safe border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-[#131922]">
+          <div className="px-5 pt-3 pb-[calc(1.75rem+env(safe-area-inset-bottom,0px))] md:pb-5 border-t border-slate-100 dark:border-slate-800 bg-white dark:bg-[#131922]">
             {footer}
           </div>
         )}

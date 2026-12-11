@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -12,6 +13,8 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type DocumentSnapshot,
+  type Transaction as FirestoreTransaction,
 } from 'firebase/firestore';
 import {
   advanceDueDate,
@@ -28,6 +31,7 @@ import {
 } from '@shared/finance';
 import {
   AccountSchema,
+  ActivityLogSchema,
   BudgetItemSchema,
   BusinessSchema,
   CategoryLimitsSchema,
@@ -39,6 +43,8 @@ import {
   TransactionGroupSchema,
   TransactionSchema,
   type Account,
+  type ActivityLogAction,
+  type ActivityLogEntity,
   type BudgetCategory,
   type BudgetItem,
   type Business,
@@ -75,6 +81,57 @@ export function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
     }
   }
   return out as T;
+}
+
+export interface ActivityLogInput {
+  entityType: ActivityLogEntity;
+  entityId: string;
+  action: ActivityLogAction;
+  title: string;
+  summary: string;
+  before?: string;
+  after?: string;
+}
+
+function buildActivityLogPayload(uid: string, input: ActivityLogInput) {
+  const id = makeId('log');
+  return ActivityLogSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      entityType: input.entityType,
+      entityId: input.entityId.slice(0, 128),
+      action: input.action,
+      title: input.title.trim().slice(0, 160) || 'Entry',
+      summary: input.summary.trim().slice(0, 320) || 'Updated',
+      before: input.before ? input.before.slice(0, 1500) : undefined,
+      after: input.after ? input.after.slice(0, 1500) : undefined,
+    }),
+  );
+}
+
+export function writeActivityLogInTrx(trx: FirestoreTransaction, uid: string, input: ActivityLogInput): void {
+  const parsed = buildActivityLogPayload(uid, input);
+  trx.set(doc(db, 'users', uid, 'activityLogs', parsed.id), {
+    ...parsed,
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function logActivity(uid: string, input: ActivityLogInput): Promise<void> {
+  const parsed = buildActivityLogPayload(uid, input);
+  try {
+    await setDoc(doc(db, 'users', uid, 'activityLogs', parsed.id), {
+      ...parsed,
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Audit logging should never block user action if offline or retried
+  }
+}
+
+function formatTxSnapshot(tx: Pick<Transaction, 'date' | 'type' | 'amount' | 'accountId' | 'note'>): string {
+  return `${tx.date} · ${tx.type} · ${tx.amount}${tx.note ? ` · ${tx.note}` : ''}`;
 }
 
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
@@ -217,12 +274,23 @@ export async function createOrUpdateAccount(
   const ref = doc(db, 'users', uid, 'accounts', id);
   try {
     if (input.id) {
+      const prevSnap = await getDoc(ref);
+      const prev = prevSnap.exists() ? (prevSnap.data() as Account) : null;
       await updateDoc(ref, {
         name: parsed.name,
         type: parsed.type,
         openingBalance: parsed.openingBalance,
         currentBalance: parsed.currentBalance,
         updatedAt: serverTimestamp(),
+      });
+      await logActivity(uid, {
+        entityType: 'account',
+        entityId: id,
+        action: 'edited',
+        title: parsed.name,
+        summary: `Edited wallet ${parsed.name}`,
+        before: prev ? `${prev.name} (${prev.type}) · bal ${prev.currentBalance}` : undefined,
+        after: `${parsed.name} (${parsed.type}) · bal ${parsed.currentBalance}`,
       });
     } else {
       await setDoc(ref, {
@@ -238,8 +306,19 @@ export async function createOrUpdateAccount(
 }
 
 export async function deleteAccount(uid: string, id: string): Promise<void> {
+  const ref = doc(db, 'users', uid, 'accounts', id);
   try {
-    await deleteDoc(doc(db, 'users', uid, 'accounts', id));
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Account) : null;
+    await deleteDoc(ref);
+    await logActivity(uid, {
+      entityType: 'account',
+      entityId: id,
+      action: 'deleted',
+      title: prev?.name || 'Wallet',
+      summary: `Deleted wallet ${prev?.name || id}`,
+      before: prev ? `${prev.name} (${prev.type}) · bal ${prev.currentBalance}` : undefined,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/accounts/${id}`);
   }
@@ -262,11 +341,22 @@ export async function savePerson(
   const ref = doc(db, 'users', uid, 'people', id);
   try {
     if (input.id) {
+      const prevSnap = await getDoc(ref);
+      const prev = prevSnap.exists() ? (prevSnap.data() as Person) : null;
       await updateDoc(ref, {
         name: parsed.name,
-        ...(parsed.phone !== undefined ? { phone: parsed.phone } : {}),
-        ...(parsed.note !== undefined ? { note: parsed.note } : {}),
+        phone: parsed.phone !== undefined ? parsed.phone : deleteField(),
+        note: parsed.note !== undefined ? parsed.note : deleteField(),
         updatedAt: serverTimestamp(),
+      });
+      await logActivity(uid, {
+        entityType: 'person',
+        entityId: id,
+        action: 'edited',
+        title: parsed.name,
+        summary: `Edited person ${parsed.name}`,
+        before: prev ? `${prev.name}${prev.phone ? ` · ${prev.phone}` : ''}${prev.note ? ` · ${prev.note}` : ''}` : undefined,
+        after: `${parsed.name}${parsed.phone ? ` · ${parsed.phone}` : ''}${parsed.note ? ` · ${parsed.note}` : ''}`,
       });
     } else {
       await setDoc(ref, { ...parsed, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
@@ -278,8 +368,19 @@ export async function savePerson(
 }
 
 export async function deletePerson(uid: string, id: string): Promise<void> {
+  const ref = doc(db, 'users', uid, 'people', id);
   try {
-    await deleteDoc(doc(db, 'users', uid, 'people', id));
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Person) : null;
+    await deleteDoc(ref);
+    await logActivity(uid, {
+      entityType: 'person',
+      entityId: id,
+      action: 'deleted',
+      title: prev?.name || 'Person',
+      summary: `Deleted person ${prev?.name || id}`,
+      before: prev ? `${prev.name}${prev.phone ? ` · ${prev.phone}` : ''}` : undefined,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/people/${id}`);
   }
@@ -301,10 +402,21 @@ export async function saveBusiness(
   const ref = doc(db, 'users', uid, 'businesses', id);
   try {
     if (input.id) {
+      const prevSnap = await getDoc(ref);
+      const prev = prevSnap.exists() ? (prevSnap.data() as Business) : null;
       await updateDoc(ref, {
         name: parsed.name,
-        ...(parsed.note !== undefined ? { note: parsed.note } : {}),
+        note: parsed.note !== undefined ? parsed.note : deleteField(),
         updatedAt: serverTimestamp(),
+      });
+      await logActivity(uid, {
+        entityType: 'business',
+        entityId: id,
+        action: 'edited',
+        title: parsed.name,
+        summary: `Edited business ${parsed.name}`,
+        before: prev ? `${prev.name}${prev.note ? ` · ${prev.note}` : ''}` : undefined,
+        after: `${parsed.name}${parsed.note ? ` · ${parsed.note}` : ''}`,
       });
     } else {
       await setDoc(ref, { ...parsed, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
@@ -316,8 +428,19 @@ export async function saveBusiness(
 }
 
 export async function deleteBusiness(uid: string, id: string): Promise<void> {
+  const ref = doc(db, 'users', uid, 'businesses', id);
   try {
-    await deleteDoc(doc(db, 'users', uid, 'businesses', id));
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Business) : null;
+    await deleteDoc(ref);
+    await logActivity(uid, {
+      entityType: 'business',
+      entityId: id,
+      action: 'deleted',
+      title: prev?.name || 'Business',
+      summary: `Deleted business ${prev?.name || id}`,
+      before: prev ? `${prev.name}${prev.note ? ` · ${prev.note}` : ''}` : undefined,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/businesses/${id}`);
   }
@@ -491,6 +614,8 @@ export async function saveBudgetItem(
   const ref = doc(db, 'users', uid, 'months', input.month, 'budgetItems', id);
   try {
     if (input.id) {
+      const prevSnap = await getDoc(ref);
+      const prev = prevSnap.exists() ? (prevSnap.data() as BudgetItem) : null;
       await updateDoc(ref, {
         title: parsed.title,
         category: parsed.category,
@@ -498,10 +623,19 @@ export async function saveBudgetItem(
         spentAmount: parsed.spentAmount,
         status: parsed.status,
         sortOrder: parsed.sortOrder,
-        ...(parsed.personId ? { personId: parsed.personId } : {}),
-        ...(parsed.businessId ? { businessId: parsed.businessId } : {}),
-        ...(parsed.debtId ? { debtId: parsed.debtId } : {}),
+        personId: parsed.personId !== undefined ? parsed.personId : deleteField(),
+        businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
+        debtId: parsed.debtId !== undefined ? parsed.debtId : deleteField(),
         updatedAt: serverTimestamp(),
+      });
+      await logActivity(uid, {
+        entityType: 'budget_item',
+        entityId: id,
+        action: 'edited',
+        title: parsed.title,
+        summary: `Edited budget item ${parsed.title} (${parsed.month})`,
+        before: prev ? `${prev.title} · planned ${prev.plannedAmount}` : undefined,
+        after: `${parsed.title} · planned ${parsed.plannedAmount}`,
       });
     } else {
       await setDoc(ref, {
@@ -521,8 +655,19 @@ export async function saveBudgetItem(
 }
 
 export async function deleteBudgetItem(uid: string, month: string, id: string): Promise<void> {
+  const ref = doc(db, 'users', uid, 'months', month, 'budgetItems', id);
   try {
-    await deleteDoc(doc(db, 'users', uid, 'months', month, 'budgetItems', id));
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as BudgetItem) : null;
+    await deleteDoc(ref);
+    await logActivity(uid, {
+      entityType: 'budget_item',
+      entityId: id,
+      action: 'deleted',
+      title: prev?.title || 'Budget item',
+      summary: `Deleted budget item ${prev?.title || id} (${month})`,
+      before: prev ? `${prev.title} · planned ${prev.plannedAmount} · spent ${prev.spentAmount}` : undefined,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/months/${month}/budgetItems/${id}`);
   }
@@ -883,6 +1028,366 @@ export async function recordTransaction(
   }
 }
 
+function getDebtSpec(
+  type: TransactionType,
+  businessDrawKind?: 'income' | 'loan',
+  businessId?: string,
+): { kind: 'increase' | 'repayment'; direction: 'iOwe' | 'theyOwe' } | null {
+  if (type === 'debt_borrowed') return { kind: 'increase', direction: 'iOwe' };
+  if (type === 'debt_payment') return { kind: 'repayment', direction: 'iOwe' };
+  if (type === 'lent') return { kind: 'increase', direction: 'theyOwe' };
+  if (type === 'lent_repayment') return { kind: 'repayment', direction: 'theyOwe' };
+  if (type === 'business_draw' && businessDrawKind === 'loan' && businessId) {
+    return { kind: 'increase', direction: 'iOwe' };
+  }
+  return null;
+}
+
+export async function updateTransaction(
+  uid: string,
+  oldTx: Transaction,
+  input: RecordTransactionInput,
+  existingDebts: Debt[] = [],
+  tasksList: Task[] = [],
+): Promise<{
+  transaction: Transaction;
+  budgetRemaining?: number;
+  budgetTitle?: string;
+  overspentBy?: number;
+}> {
+  const date = input.date || oldTx.date;
+  const month = getMonthKey(date);
+  const amount = Math.round(input.amount);
+  if (amount <= 0) throw new Error('Amount must be greater than 0');
+
+  let resolvedBusinessId = input.businessId;
+  const linkedTask = input.taskId ? tasksList.find((t) => t.id === input.taskId) : undefined;
+  if (linkedTask && linkedTask.associationType === 'business' && linkedTask.associationId && !resolvedBusinessId) {
+    resolvedBusinessId = linkedTask.associationId;
+  }
+
+  const oldSpec = getDebtSpec(oldTx.type, oldTx.businessDrawKind, oldTx.businessId);
+  const newSpec = getDebtSpec(input.type, input.businessDrawKind, resolvedBusinessId);
+
+  let targetDebtId: string | undefined;
+  if (newSpec) {
+    const oldDebt = oldTx.debtId ? existingDebts.find((d) => d.id === oldTx.debtId) : undefined;
+    const sameParty =
+      oldDebt &&
+      oldDebt.direction === newSpec.direction &&
+      ((resolvedBusinessId && oldDebt.businessId === resolvedBusinessId) ||
+        (input.personId && oldDebt.personId === input.personId) ||
+        (!resolvedBusinessId && !input.personId && oldTx.debtId));
+
+    if (sameParty && oldTx.debtId) {
+      targetDebtId = oldTx.debtId;
+    } else if (input.debtId) {
+      targetDebtId = input.debtId;
+    } else {
+      const openMatch = existingDebts.find((d) => {
+        if (d.direction !== newSpec.direction || d.status !== 'open') return false;
+        if (resolvedBusinessId && d.businessId === resolvedBusinessId) return true;
+        if (input.personId && d.personId === input.personId) return true;
+        return false;
+      });
+      targetDebtId = openMatch?.id ?? makeId('debt');
+    }
+  }
+
+  const txParsed = TransactionSchema.parse(
+    stripUndefined({
+      id: oldTx.id,
+      ownerId: uid,
+      month,
+      date,
+      type: input.type,
+      amount,
+      accountId: input.accountId,
+      toAccountId: input.type === 'transfer' ? input.toAccountId || undefined : undefined,
+      budgetItemId: input.budgetItemId || undefined,
+      freeCategory: input.freeCategory?.trim() ? input.freeCategory.trim().slice(0, 60) : undefined,
+      note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
+      personId: input.personId || undefined,
+      debtId: targetDebtId || undefined,
+      businessId: resolvedBusinessId || undefined,
+      businessDrawKind: input.type === 'business_draw' ? input.businessDrawKind || undefined : undefined,
+      taskId: input.taskId || undefined,
+      groupId: oldTx.groupId || undefined,
+      incomeStreamId: input.type === 'income' ? input.incomeStreamId || undefined : undefined,
+      incomeSourceId: input.type === 'income' ? input.incomeSourceId || undefined : undefined,
+      expectedIncomeEventId: oldTx.expectedIncomeEventId || undefined,
+    }),
+  );
+
+  await ensureMonthContainer(uid, month);
+
+  let budgetRemaining: number | undefined;
+  let budgetTitle: string | undefined;
+  let overspentBy = 0;
+
+  try {
+    await runTransaction(db, async (trx) => {
+      // === PHASE 1: ALL READS (deduplicated) ===
+      const txRef = doc(db, 'users', uid, 'transactions', oldTx.id);
+      const txSnap = await trx.get(txRef);
+      if (!txSnap.exists()) throw new Error('Transaction not found');
+
+      const accIds = Array.from(
+        new Set([oldTx.accountId, oldTx.toAccountId, txParsed.accountId, txParsed.toAccountId].filter((x): x is string => Boolean(x))),
+      );
+      const accSnaps = new Map<string, DocumentSnapshot>();
+      for (const accId of accIds) {
+        accSnaps.set(accId, await trx.get(doc(db, 'users', uid, 'accounts', accId)));
+      }
+
+      const budgetRefs = new Map<string, ReturnType<typeof doc>>();
+      if (oldTx.budgetItemId) {
+        const key = `${oldTx.month}::${oldTx.budgetItemId}`;
+        budgetRefs.set(key, doc(db, 'users', uid, 'months', oldTx.month, 'budgetItems', oldTx.budgetItemId));
+      }
+      if (txParsed.budgetItemId) {
+        const key = `${month}::${txParsed.budgetItemId}`;
+        budgetRefs.set(key, doc(db, 'users', uid, 'months', month, 'budgetItems', txParsed.budgetItemId));
+      }
+      const budgetSnaps = new Map<string, DocumentSnapshot>();
+      for (const [key, ref] of budgetRefs.entries()) {
+        budgetSnaps.set(key, await trx.get(ref));
+      }
+
+      const debtIds = Array.from(
+        new Set([oldTx.debtId, targetDebtId].filter((x): x is string => Boolean(x))),
+      );
+      const debtSnaps = new Map<string, DocumentSnapshot>();
+      for (const dId of debtIds) {
+        debtSnaps.set(dId, await trx.get(doc(db, 'users', uid, 'debts', dId)));
+      }
+
+      const taskIds = Array.from(
+        new Set([oldTx.taskId, txParsed.taskId].filter((x): x is string => Boolean(x))),
+      );
+      const taskSnaps = new Map<string, DocumentSnapshot>();
+      for (const tId of taskIds) {
+        taskSnaps.set(tId, await trx.get(doc(db, 'users', uid, 'tasks', tId)));
+      }
+
+      // === PHASE 2: COMPUTE & WRITE ===
+
+      // 1. Account balances
+      const oldDeltas = getAccountDeltas(oldTx);
+      const newDeltas = getAccountDeltas(txParsed);
+      for (const accId of accIds) {
+        const netDelta = (newDeltas[accId] ?? 0) - (oldDeltas[accId] ?? 0);
+        const snap = accSnaps.get(accId);
+        if (netDelta !== 0 && snap?.exists()) {
+          const acc = snap.data() as Account;
+          trx.update(doc(db, 'users', uid, 'accounts', accId), {
+            currentBalance: acc.currentBalance + netDelta,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      // 2. Budget items
+      const budgetDeltas = new Map<string, number>();
+      if (oldTx.budgetItemId) {
+        const k = `${oldTx.month}::${oldTx.budgetItemId}`;
+        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) - oldTx.amount);
+      }
+      if (txParsed.budgetItemId) {
+        const k = `${month}::${txParsed.budgetItemId}`;
+        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) + txParsed.amount);
+      }
+      const newBudgetKey = txParsed.budgetItemId ? `${month}::${txParsed.budgetItemId}` : null;
+      for (const [key, delta] of budgetDeltas.entries()) {
+        const snap = budgetSnaps.get(key);
+        const ref = budgetRefs.get(key);
+        if (!ref || !snap?.exists()) continue;
+        const bi = snap.data() as BudgetItem;
+        const nextSpent = Math.max(0, bi.spentAmount + delta);
+        const prog = computeBudgetProgress(bi.plannedAmount, nextSpent, bi.status === 'carried');
+        if (key === newBudgetKey) {
+          budgetRemaining = prog.remaining;
+          budgetTitle = bi.title;
+          overspentBy = prog.overBy;
+        }
+        if (delta !== 0) {
+          trx.update(ref, {
+            spentAmount: nextSpent,
+            status: prog.status,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      // 3. Debts (reverse oldTx debt mutation, then apply newTx debt mutation)
+      const debtState = new Map<string, Debt | null>();
+      const debtExisted = new Map<string, boolean>();
+      for (const dId of debtIds) {
+        const snap = debtSnaps.get(dId);
+        debtExisted.set(dId, Boolean(snap?.exists()));
+        debtState.set(dId, snap?.exists() ? (snap.data() as Debt) : null);
+      }
+
+      if (oldTx.debtId && oldSpec) {
+        const cur = debtState.get(oldTx.debtId);
+        if (cur) {
+          const nextPrincipal =
+            oldSpec.kind === 'increase' ? Math.max(0, cur.principalTotal - oldTx.amount) : cur.principalTotal;
+          const nextPaid =
+            oldSpec.kind === 'repayment' ? Math.max(0, cur.paidTotal - oldTx.amount) : cur.paidTotal;
+          const nextRemaining = Math.max(0, nextPrincipal - nextPaid);
+          debtState.set(oldTx.debtId, {
+            ...cur,
+            principalTotal: nextPrincipal,
+            paidTotal: nextPaid,
+            remainingBalance: nextRemaining,
+            status: nextRemaining === 0 ? 'settled' : 'open',
+          });
+        }
+      }
+
+      if (targetDebtId && newSpec) {
+        const cur = debtState.get(targetDebtId) ?? null;
+        const labelName =
+          input.personName ||
+          cur?.personName ||
+          (resolvedBusinessId ? `${input.businessName || 'Business'} (Loan)` : 'Contact');
+        const mutated = applyDebtMutation({
+          existingDebt: cur,
+          ownerId: uid,
+          idIfNew: targetDebtId,
+          personId: input.personId ?? cur?.personId,
+          personName: labelName.slice(0, 100),
+          businessId: resolvedBusinessId ?? cur?.businessId,
+          direction: newSpec.direction,
+          kind: newSpec.kind,
+          amount,
+          month,
+        });
+        debtState.set(targetDebtId, {
+          ...mutated,
+          personId: input.personId || cur?.personId,
+          personName: labelName.slice(0, 100),
+          businessId: resolvedBusinessId || cur?.businessId,
+        });
+      }
+
+      for (const dId of debtIds) {
+        const finalDebt = debtState.get(dId);
+        if (!finalDebt) continue;
+        const dRef = doc(db, 'users', uid, 'debts', dId);
+        if (debtExisted.get(dId)) {
+          trx.update(
+            dRef,
+            stripUndefined({
+              personId: finalDebt.personId,
+              personName: finalDebt.personName,
+              businessId: finalDebt.businessId,
+              principalTotal: finalDebt.principalTotal,
+              paidTotal: finalDebt.paidTotal,
+              remainingBalance: finalDebt.remainingBalance,
+              status: finalDebt.status,
+              lastActivityMonth: finalDebt.lastActivityMonth,
+              updatedAt: serverTimestamp(),
+            }),
+          );
+        } else {
+          trx.set(dRef, {
+            ...stripUndefined(finalDebt as unknown as Record<string, unknown>),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      // 4. Tasks spend links
+      const taskState = new Map<string, Task>();
+      for (const tId of taskIds) {
+        const snap = taskSnaps.get(tId);
+        if (snap?.exists()) taskState.set(tId, snap.data() as Task);
+      }
+      if (oldTx.taskId && taskState.has(oldTx.taskId)) {
+        const t = taskState.get(oldTx.taskId)!;
+        const hadLink = t.linkedTransactionIds.includes(oldTx.id);
+        taskState.set(oldTx.taskId, {
+          ...t,
+          linkedTransactionIds: t.linkedTransactionIds.filter((id) => id !== oldTx.id),
+          totalSpent: hadLink ? Math.max(0, t.totalSpent - oldTx.amount) : t.totalSpent,
+        });
+      }
+      if (txParsed.taskId && taskState.has(txParsed.taskId)) {
+        const t = taskState.get(txParsed.taskId)!;
+        const hasLink = t.linkedTransactionIds.includes(txParsed.id);
+        taskState.set(txParsed.taskId, {
+          ...t,
+          linkedTransactionIds: hasLink ? t.linkedTransactionIds : [...t.linkedTransactionIds, txParsed.id].slice(0, 100),
+          totalSpent: hasLink ? t.totalSpent : t.totalSpent + amount,
+        });
+      }
+      for (const [tId, updatedTask] of taskState.entries()) {
+        trx.update(doc(db, 'users', uid, 'tasks', tId), {
+          linkedTransactionIds: updatedTask.linkedTransactionIds,
+          totalSpent: updatedTask.totalSpent,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // 5. Update transaction document (clear removed optional fields cleanly)
+      const optionalTxKeys = [
+        'toAccountId',
+        'budgetItemId',
+        'freeCategory',
+        'note',
+        'personId',
+        'debtId',
+        'businessId',
+        'businessDrawKind',
+        'taskId',
+        'incomeStreamId',
+        'incomeSourceId',
+      ] as const;
+
+      const txUpdatePayload: Record<string, unknown> = {
+        month: txParsed.month,
+        date: txParsed.date,
+        type: txParsed.type,
+        amount: txParsed.amount,
+        accountId: txParsed.accountId,
+        updatedAt: serverTimestamp(),
+      };
+      for (const k of optionalTxKeys) {
+        const nextVal = txParsed[k];
+        if (nextVal !== undefined) {
+          txUpdatePayload[k] = nextVal;
+        } else if (oldTx[k] !== undefined) {
+          txUpdatePayload[k] = deleteField();
+        }
+      }
+      trx.update(txRef, txUpdatePayload);
+
+      // 6. Immutable Activity Log
+      writeActivityLogInTrx(trx, uid, {
+        entityType: 'transaction',
+        entityId: oldTx.id,
+        action: 'edited',
+        title: txParsed.note || input.businessName || input.personName || txParsed.type,
+        summary: `Edited entry (${oldTx.amount} -> ${txParsed.amount})`,
+        before: formatTxSnapshot(oldTx),
+        after: formatTxSnapshot(txParsed),
+      });
+    });
+
+    return {
+      transaction: txParsed,
+      budgetRemaining,
+      budgetTitle,
+      overspentBy,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/transactions/${oldTx.id}`);
+  }
+}
+
 export async function deleteTransaction(uid: string, tx: Transaction): Promise<void> {
   try {
     await runTransaction(db, async (trx) => {
@@ -900,6 +1405,9 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
 
       const debtRef = tx.debtId ? doc(db, 'users', uid, 'debts', tx.debtId) : null;
       const debtSnap = debtRef ? await trx.get(debtRef) : null;
+
+      const taskRef = tx.taskId ? doc(db, 'users', uid, 'tasks', tx.taskId) : null;
+      const taskSnap = taskRef ? await trx.get(taskRef) : null;
 
       if (accSnap.exists()) {
         const acc = accSnap.data() as Account;
@@ -944,7 +1452,26 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
         });
       }
 
+      if (taskRef && taskSnap?.exists()) {
+        const t = taskSnap.data() as Task;
+        const hadLink = t.linkedTransactionIds.includes(tx.id);
+        trx.update(taskRef, {
+          linkedTransactionIds: t.linkedTransactionIds.filter((id) => id !== tx.id),
+          totalSpent: hadLink ? Math.max(0, t.totalSpent - tx.amount) : t.totalSpent,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       trx.delete(doc(db, 'users', uid, 'transactions', tx.id));
+
+      writeActivityLogInTrx(trx, uid, {
+        entityType: 'transaction',
+        entityId: tx.id,
+        action: 'deleted',
+        title: tx.note || tx.type,
+        summary: `Deleted ${tx.type} entry (${tx.amount})`,
+        before: formatTxSnapshot(tx),
+      });
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/transactions/${tx.id}`);
@@ -1020,22 +1547,33 @@ export async function saveTask(
   const ref = doc(db, 'users', uid, 'tasks', id);
   try {
     if (input.id) {
+      const prevSnap = await getDoc(ref);
+      const prev = prevSnap.exists() ? (prevSnap.data() as Task) : null;
       await updateDoc(ref, {
         title: parsed.title,
-        ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+        description: parsed.description !== undefined ? parsed.description : deleteField(),
         status: parsed.status,
         progress: parsed.progress,
         priority: parsed.priority,
-        ...(parsed.dueDate !== undefined ? { dueDate: parsed.dueDate } : {}),
+        dueDate: parsed.dueDate !== undefined ? parsed.dueDate : deleteField(),
         associationType: parsed.associationType,
-        ...(parsed.associationId !== undefined ? { associationId: parsed.associationId } : {}),
-        ...(parsed.associationLabel !== undefined ? { associationLabel: parsed.associationLabel } : {}),
+        associationId: parsed.associationId !== undefined ? parsed.associationId : deleteField(),
+        associationLabel: parsed.associationLabel !== undefined ? parsed.associationLabel : deleteField(),
         collaborators: parsed.collaborators,
         subtasks: parsed.subtasks,
         linkedTransactionIds: parsed.linkedTransactionIds,
         linkedGroupIds: parsed.linkedGroupIds,
         totalSpent: parsed.totalSpent,
         updatedAt: serverTimestamp(),
+      });
+      await logActivity(uid, {
+        entityType: 'task',
+        entityId: id,
+        action: 'edited',
+        title: parsed.title,
+        summary: `Edited task ${parsed.title}`,
+        before: prev ? `${prev.title} · ${prev.status} · ${prev.priority}` : undefined,
+        after: `${parsed.title} · ${parsed.status} · ${parsed.priority}`,
       });
     } else {
       await setDoc(ref, {
@@ -1051,8 +1589,19 @@ export async function saveTask(
 }
 
 export async function deleteTask(uid: string, id: string): Promise<void> {
+  const ref = doc(db, 'users', uid, 'tasks', id);
   try {
-    await deleteDoc(doc(db, 'users', uid, 'tasks', id));
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as Task) : null;
+    await deleteDoc(ref);
+    await logActivity(uid, {
+      entityType: 'task',
+      entityId: id,
+      action: 'deleted',
+      title: prev?.title || 'Task',
+      summary: `Deleted task ${prev?.title || id}`,
+      before: prev ? `${prev.title} · ${prev.status}` : undefined,
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${uid}/tasks/${id}`);
   }

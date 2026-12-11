@@ -1,19 +1,29 @@
-import React, { useMemo } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, TrendingDown, TrendingUp } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, CheckCircle2, Pencil, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import { computeBusinessPosition, formatMoney, formatMonthLabel } from '@shared/finance';
 import { strings } from '@shared/i18n';
+import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
+import { deleteBusiness, saveBusiness } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
 export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
   const { id } = useParams<{ id: string }>();
-  const { profile, businesses, transactions, debts, tasks } = data;
+  const navigate = useNavigate();
+  const { user, profile, businesses, transactions, debts, tasks } = data;
   const openAddSheet = useUiStore((s) => s.openAddSheet);
+  const openEditTransaction = useUiStore((s) => s.openEditTransaction);
+  const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
 
   const biz = businesses.find((b) => b.id === id);
+
+  const [editOpen, setEditOpen] = useState(false);
+  const [editName, setEditName] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [saving, setSaving] = useState(false);
 
   const pos = useMemo(
     () => (id ? computeBusinessPosition(id, transactions, debts) : null),
@@ -49,34 +59,80 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
     );
   }
 
+  const openEdit = () => {
+    setEditName(biz.name);
+    setEditNote(biz.note || '');
+    setEditOpen(true);
+  };
+
+  const handleSaveBusiness = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !editName.trim()) return;
+    setSaving(true);
+    try {
+      await saveBusiness(user.uid, {
+        id: biz.id,
+        name: editName.trim(),
+        note: editNote.trim() || undefined,
+      });
+      setEditOpen(false);
+      pushToast({ message: 'Business updated', tone: 'success' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteBusiness = async () => {
+    if (!user) return;
+    setSaving(true);
+    try {
+      await deleteBusiness(user.uid, biz.id);
+      setEditOpen(false);
+      pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+      navigate('/me');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Link to="/" className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Link to="/" className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0">
             <ArrowLeft className="w-5 h-5" />
           </Link>
-          <div>
-            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">{biz.name}</h1>
-            {biz.note && <p className="text-xs text-slate-500">{biz.note}</p>}
+          <div className="min-w-0">
+            <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 truncate">{biz.name}</h1>
+            {biz.note && <p className="text-xs text-slate-500 truncate">{biz.note}</p>}
           </div>
         </div>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={() => openAddSheet({ type: 'business_investment', businessId: biz.id })}
-            className="min-h-[40px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
-          >
-            Invest
-          </button>
-          <button
-            type="button"
-            onClick={() => openAddSheet({ type: 'business_draw', businessId: biz.id })}
-            className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
-          >
-            Draw
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={openEdit}
+          className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-semibold inline-flex items-center gap-1.5"
+        >
+          <Pencil className="w-3.5 h-3.5" />
+          Edit
+        </button>
+      </div>
+
+      {/* Evenly arranged quick actions */}
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={() => openAddSheet({ type: 'business_investment', businessId: biz.id })}
+          className="min-h-[42px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+        >
+          Invest
+        </button>
+        <button
+          type="button"
+          onClick={() => openAddSheet({ type: 'business_draw', businessId: biz.id })}
+          className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-semibold"
+        >
+          Draw
+        </button>
       </div>
 
       {/* Profit Indicator + 4 Metrics */}
@@ -104,7 +160,11 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
           </div>
           <div>
             <div className="text-xs text-slate-500">Outstanding loan</div>
-            <div className="font-money text-lg font-bold text-amber-600">{formatMoney(pos.outstandingLoan, currency, { compact: true })}</div>
+            <div className="font-money text-lg font-bold text-red-600 dark:text-red-400">
+              {pos.outstandingLoan > 0
+                ? formatMoney(-pos.outstandingLoan, currency, { compact: true, signed: true })
+                : formatMoney(0, currency, { compact: true })}
+            </div>
           </div>
           <div>
             <div className="text-xs text-slate-500">Net position</div>
@@ -156,19 +216,89 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
           {bizTxs.length === 0 ? (
             <p className="text-xs text-slate-400">No entries yet.</p>
           ) : (
-            <div className="space-y-2">
-              {bizTxs.slice(0, 15).map((tx) => (
-                <div key={tx.id} className="flex items-center justify-between text-xs">
-                  <span className="text-slate-600 dark:text-slate-400">
-                    {tx.date} · {tx.note || strings.add.types[tx.type]}
-                  </span>
-                  <span className="font-money font-semibold">{formatMoney(tx.amount, currency)}</span>
-                </div>
-              ))}
+            <div className="space-y-1">
+              {bizTxs.slice(0, 20).map((tx) => {
+                const isLoan = tx.type === 'business_draw' && tx.businessDrawKind === 'loan';
+                const isProfit = tx.type === 'business_draw' && tx.businessDrawKind !== 'loan';
+                return (
+                  <button
+                    key={tx.id}
+                    type="button"
+                    onClick={() => openEditTransaction(tx)}
+                    className="w-full text-left flex items-center justify-between gap-2 py-2 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 text-xs transition-colors"
+                  >
+                    <span className="text-slate-600 dark:text-slate-400 truncate">
+                      {tx.date} · {tx.note || strings.add.types[tx.type]}
+                      {isLoan ? ' · Loan (I owe)' : ''}
+                    </span>
+                    <span
+                      className={`font-money font-semibold shrink-0 ${
+                        isLoan
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : isProfit
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
+                      {formatMoney(isProfit || isLoan ? tx.amount : -tx.amount, currency, { signed: true })}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </section>
       </div>
+
+      {/* Edit Business Sheet */}
+      <BottomSheet
+        open={editOpen}
+        onClose={() => setEditOpen(false)}
+        title="Edit business"
+        footer={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleDeleteBusiness()}
+              aria-label="Delete business"
+              className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+            <button
+              type="submit"
+              form="edit-biz-form"
+              disabled={saving || !editName.trim()}
+              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+            >
+              {saving ? 'Saving...' : 'Save changes'}
+            </button>
+          </div>
+        }
+      >
+        <form id="edit-biz-form" onSubmit={handleSaveBusiness} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Business name</label>
+            <input
+              type="text"
+              required
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+              className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Note (optional)</label>
+            <textarea
+              rows={2}
+              value={editNote}
+              onChange={(e) => setEditNote(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent p-3 text-sm"
+            />
+          </div>
+        </form>
+      </BottomSheet>
     </div>
   );
 };

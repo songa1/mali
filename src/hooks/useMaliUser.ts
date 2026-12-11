@@ -12,6 +12,7 @@ import {
 } from 'firebase/firestore';
 import type {
   Account,
+  ActivityLog,
   BudgetItem,
   Business,
   Debt,
@@ -54,6 +55,7 @@ export interface MaliUserData {
   tasks: Task[];
   expectedIncomeEvents: ExpectedIncomeEvent[];
   notifications: NotificationItem[];
+  activityLogs: ActivityLog[];
   referralCount: number;
 }
 
@@ -81,6 +83,7 @@ export function useMaliUser(): MaliUserData {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [expectedIncomeEvents, setExpectedIncomeEvents] = useState<ExpectedIncomeEvent[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
   const [referralCount, setReferralCount] = useState(0);
 
   useEffect(() => {
@@ -116,6 +119,7 @@ export function useMaliUser(): MaliUserData {
         setTasks([]);
         setExpectedIncomeEvents([]);
         setNotifications([]);
+        setActivityLogs([]);
         setReferralCount(0);
       }
     });
@@ -170,6 +174,28 @@ export function useMaliUser(): MaliUserData {
     watchCollection<Task>('tasks', setTasks, 150);
     watchCollection<ExpectedIncomeEvent>('expectedIncomeEvents', setExpectedIncomeEvents, 50);
     watchCollection<NotificationItem>('notifications', setNotifications, 50);
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'users', uid, 'activityLogs'), where('ownerId', '==', uid), limit(100)),
+        (snap) => {
+          const list = snap.docs.map((d) => d.data() as ActivityLog);
+          const toMs = (ts: unknown) => {
+            if (!ts) return 0;
+            if (typeof ts === 'object' && ts !== null && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+              return (ts as { toMillis: () => number }).toMillis();
+            }
+            if (typeof ts === 'object' && ts !== null && 'seconds' in ts) {
+              return Number((ts as { seconds: number }).seconds) * 1000;
+            }
+            return 0;
+          };
+          list.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+          setActivityLogs(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/activityLogs`),
+      ),
+    );
 
     // One-time referral count (zero PII)
     getCountFromServer(collection(db, 'users', uid, 'referralEvents'))
@@ -257,6 +283,7 @@ export function useMaliUser(): MaliUserData {
     tasks,
     expectedIncomeEvents,
     notifications,
+    activityLogs,
     referralCount,
   };
 }

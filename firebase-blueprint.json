@@ -359,6 +359,24 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["code", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable audit log entry for edited or deleted records.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "entityType": { "type": "string", "enum": ["transaction", "budget_item", "person", "account", "business", "task"] },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "enum": ["edited", "deleted"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 320 },
+        "before": { "type": "string", "maxLength": 1500 },
+        "after": { "type": "string", "maxLength": 1500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "entityType", "entityId", "action", "title", "summary", "createdAt"]
     }
   },
   "firestore": {
@@ -429,6 +447,10 @@
     "/users/{userId}/resetRequests/{requestId}": {
       "schema": { "$ref": "#/entities/ResetAudit" },
       "description": "Owner-only account reset audit trail."
+    },
+    "/users/{userId}/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Owner-only immutable audit log for edits and deletions."
     },
     "/users/{userId}/referralEvents/{referredUid}": {
       "schema": { "$ref": "#/entities/ReferralEvent" },

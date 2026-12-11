@@ -206,7 +206,7 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
             {scope === 'month' ? formatMonthLabel(activeMonth) : selectedYear}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
           <div className="inline-flex rounded-xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-1">
             {(['month', 'year'] as const).map((s) => (
               <button
@@ -221,21 +221,23 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            onClick={exportCsv}
-            className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center gap-1.5"
-          >
-            <Download className="w-3.5 h-3.5" /> CSV
-          </button>
-          <button
-            type="button"
-            disabled={sendingReport}
-            onClick={() => void handleSendEmailReport()}
-            className="min-h-[40px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center gap-1.5"
-          >
-            <Mail className="w-3.5 h-3.5" /> Email me
-          </button>
+          <div className="flex items-center gap-2 flex-1 sm:flex-initial">
+            <button
+              type="button"
+              onClick={exportCsv}
+              className="flex-1 sm:flex-initial min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center justify-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" /> CSV
+            </button>
+            <button
+              type="button"
+              disabled={sendingReport}
+              onClick={() => void handleSendEmailReport()}
+              className="flex-1 sm:flex-initial min-h-[40px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5"
+            >
+              <Mail className="w-3.5 h-3.5" /> Email me
+            </button>
+          </div>
         </div>
       </div>
 
@@ -354,14 +356,31 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
       {/* Debts, Businesses & Task Costs */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-2">
-          <h2 className="text-sm font-semibold">Debts</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Debts</h2>
+            <span
+              className={`font-money text-xs font-semibold ${
+                debtSummary.theyOwe - debtSummary.iOwe < 0
+                  ? 'text-red-600 dark:text-red-400'
+                  : debtSummary.theyOwe - debtSummary.iOwe > 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-500'
+              }`}
+            >
+              {formatMoney(debtSummary.theyOwe - debtSummary.iOwe, currency, { signed: true })}
+            </span>
+          </div>
           <div className="flex justify-between text-xs">
             <span className="text-slate-500">I owe</span>
-            <span className="font-money font-semibold text-red-600">{formatMoney(debtSummary.iOwe, currency)}</span>
+            <span className="font-money font-semibold text-red-600 dark:text-red-400">
+              {debtSummary.iOwe > 0 ? `-${formatMoney(debtSummary.iOwe, currency)}` : formatMoney(0, currency)}
+            </span>
           </div>
           <div className="flex justify-between text-xs">
             <span className="text-slate-500">Owed to me</span>
-            <span className="font-money font-semibold text-emerald-600">{formatMoney(debtSummary.theyOwe, currency)}</span>
+            <span className="font-money font-semibold text-emerald-600 dark:text-emerald-400">
+              {debtSummary.theyOwe > 0 ? `+${formatMoney(debtSummary.theyOwe, currency)}` : formatMoney(0, currency)}
+            </span>
           </div>
           <div className="flex justify-between text-xs">
             <span className="text-slate-500">Paid this period</span>

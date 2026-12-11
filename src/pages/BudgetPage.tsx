@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertCircle,
   AlertTriangle,
@@ -8,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Pencil,
   Plus,
   SlidersHorizontal,
   Trash2,
@@ -70,11 +72,17 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const activeMonth = useUiStore((s) => s.activeMonth);
   const setActiveMonth = useUiStore((s) => s.setActiveMonth);
   const openAddSheet = useUiStore((s) => s.openAddSheet);
+  const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const currency = profile?.currency || 'RWF';
   const [tab, setTab] = useState<TabKey>('necessities');
   const [selectedItem, setSelectedItem] = useState<BudgetItem | null>(null);
+  const [editingItem, setEditingItem] = useState(false);
+  const [editItemTitle, setEditItemTitle] = useState('');
+  const [editItemPlanned, setEditItemPlanned] = useState('');
+  const [editItemBizId, setEditItemBizId] = useState('');
+  const [savingItem, setSavingItem] = useState(false);
   const [expandedDebtId, setExpandedDebtId] = useState<string | null>(null);
   const [showAllLimits, setShowAllLimits] = useState(false);
 
@@ -250,6 +258,40 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     setItemPlanned('');
     setNewItemOpen(false);
     pushToast({ message: 'Budget item saved', tone: 'success' });
+  };
+
+  const openDetailItem = (item: BudgetItem) => {
+    setSelectedItem(item);
+    setEditingItem(false);
+    setEditItemTitle(item.title);
+    setEditItemPlanned(String(item.plannedAmount));
+    setEditItemBizId(item.businessId || '');
+  };
+
+  const handleSaveSelectedItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !selectedItem || !editItemTitle.trim()) return;
+    setSavingItem(true);
+    try {
+      const updated = await saveBudgetItem(user.uid, {
+        id: selectedItem.id,
+        month: selectedItem.month,
+        category: selectedItem.category,
+        title: editItemTitle.trim(),
+        plannedAmount: Math.max(0, parseInt(editItemPlanned || '0', 10) || 0),
+        spentAmount: selectedItem.spentAmount,
+        personId: selectedItem.personId,
+        businessId: selectedItem.category === 'investments' && editItemBizId ? editItemBizId : undefined,
+        debtId: selectedItem.debtId,
+        carriedFromMonth: selectedItem.carriedFromMonth,
+        sortOrder: selectedItem.sortOrder,
+      });
+      setSelectedItem(updated);
+      setEditingItem(false);
+      pushToast({ message: 'Budget item updated', tone: 'success' });
+    } finally {
+      setSavingItem(false);
+    }
   };
 
   const renderCategoryLimitCard = () => {
@@ -473,10 +515,28 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   onClick={() => setExpandedDebtId(expanded ? null : d.id)}
                   className="text-left flex-1 min-w-0"
                 >
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
-                      {d.personName}
-                    </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {d.personId ? (
+                      <Link
+                        to={`/person/${d.personId}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="font-semibold text-sm text-slate-900 dark:text-slate-100 hover:text-[#0D7A5F] hover:underline truncate"
+                      >
+                        {d.personName}
+                      </Link>
+                    ) : d.businessId ? (
+                      <Link
+                        to={`/business/${d.businessId}`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="font-semibold text-sm text-slate-900 dark:text-slate-100 hover:text-[#0D7A5F] hover:underline truncate"
+                      >
+                        {d.personName}
+                      </Link>
+                    ) : (
+                      <span className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
+                        {d.personName}
+                      </span>
+                    )}
                     {d.carriedFromMonth && (
                       <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
                         · {strings.budget.carried} ({d.carriedFromMonth})
@@ -487,13 +547,28 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-money">
                     {formatMoney(d.principalTotal, currency, { compact: true })}, paid{' '}
                     {formatMoney(d.paidTotal, currency, { compact: true })},{' '}
-                    <strong className={d.remainingBalance > 0 ? 'text-red-600 dark:text-red-400' : 'text-emerald-600'}>
-                      {formatMoney(d.remainingBalance, currency, { compact: true })} left
+                    <strong
+                      className={
+                        d.remainingBalance === 0
+                          ? 'text-emerald-600'
+                          : direction === 'iOwe'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                      }
+                    >
+                      {d.remainingBalance === 0
+                        ? 'Settled'
+                        : formatMoney(
+                            direction === 'iOwe' ? -d.remainingBalance : d.remainingBalance,
+                            currency,
+                            { compact: true, signed: true },
+                          )}{' '}
+                      {d.remainingBalance > 0 ? 'left' : ''}
                     </strong>
                   </div>
                 </button>
 
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className={`grid gap-1.5 shrink-0 ${d.status === 'open' ? 'grid-cols-2 min-w-[132px]' : 'grid-cols-1'}`}>
                   {d.status === 'open' && (
                     <button
                       type="button"
@@ -529,19 +604,24 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </div>
 
               {expanded && (
-                <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1">
                   {history.length === 0 ? (
                     <div className="text-xs text-slate-400">No recorded transactions yet.</div>
                   ) : (
                     history.map((h) => (
-                      <div key={h.id} className="flex items-center justify-between text-xs">
+                      <button
+                        key={h.id}
+                        type="button"
+                        onClick={() => openEditTransaction(h)}
+                        className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                      >
                         <span className="text-slate-500">
-                          {h.date} · {strings.add.types[h.type]}
+                          {h.date} · {h.note || strings.add.types[h.type]}
                         </span>
                         <span className="font-money font-medium text-slate-800 dark:text-slate-200">
                           {formatMoney(h.amount, currency)}
                         </span>
-                      </div>
+                      </button>
                     ))
                   )}
                 </div>
@@ -645,11 +725,11 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className={`grid gap-2 flex-1 sm:flex-initial ${tab !== 'income' ? 'grid-cols-3' : 'grid-cols-2'}`}>
           <button
             type="button"
             onClick={() => setShowAllLimits((v) => !v)}
-            className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+            className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
               showAllLimits
                 ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
                 : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-slate-700 dark:text-slate-200'
@@ -664,7 +744,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           <button
             type="button"
             onClick={() => void openStartMonth()}
-            className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+            className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
           >
             <CalendarPlus className="w-4 h-4 text-[#0D7A5F]" />
             {strings.budget.startNewMonth}
@@ -673,7 +753,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             <button
               type="button"
               onClick={() => setNewItemOpen(true)}
-              className="min-h-[42px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+              className="min-h-[42px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
               {strings.budget.addItem}
@@ -684,8 +764,8 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
       {renderAllLimitsOverview()}
 
-      {/* Category Segmented Tabs */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+      {/* Category Segmented Tabs (borderless, no visible scrollbar) */}
+      <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-1">
         {TABS.map((t) => {
           const stat = t.key !== 'income' ? categoryStats[t.key] : null;
           const level = stat?.progress.level;
@@ -697,7 +777,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               className={`min-h-[40px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors ${
                 tab === t.key
                   ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                  : 'bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                  : 'bg-slate-100/90 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800'
               }`}
             >
               <span>{t.label}</span>
@@ -733,7 +813,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           <p className="text-sm text-slate-500 dark:text-slate-400">
             No items in {strings.budget.categories[tab]} for {formatMonthLabel(activeMonth)}.
           </p>
-          <div className="mt-4 flex items-center justify-center gap-2">
+          <div className="mt-4 grid grid-cols-2 gap-2 max-w-xs mx-auto">
             <button
               type="button"
               onClick={() => setNewItemOpen(true)}
@@ -762,7 +842,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setSelectedItem(item)}
+                onClick={() => openDetailItem(item)}
                 className="w-full text-left p-4 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
               >
                 <div className="flex items-center justify-between gap-3">
@@ -845,7 +925,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   type="button"
                   disabled={savingLimit}
                   onClick={() => void handleClearCategoryLimit()}
-                  className="min-h-[46px] px-4 rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-sm font-medium"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-sm font-medium"
                 >
                   Remove
                 </button>
@@ -862,13 +942,35 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         )}
       </BottomSheet>
 
-      {/* Item Detail Sheet */}
+      {/* Item Detail & Edit Sheet */}
       <BottomSheet
         open={!!selectedItem}
-        onClose={() => setSelectedItem(null)}
+        onClose={() => {
+          setSelectedItem(null);
+          setEditingItem(false);
+        }}
         title={selectedItem?.title || ''}
         footer={
-          selectedItem && (
+          selectedItem &&
+          (editingItem ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingItem(false)}
+                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="edit-budget-item-form"
+                disabled={savingItem || !editItemTitle.trim()}
+                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {savingItem ? 'Saving...' : 'Save changes'}
+              </button>
+            </div>
+          ) : (
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -876,12 +978,20 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   if (!user) return;
                   await deleteBudgetItem(user.uid, selectedItem.month, selectedItem.id);
                   setSelectedItem(null);
-                  pushToast({ message: 'Budget item deleted', tone: 'neutral' });
+                  pushToast({ message: 'Budget item deleted (logged)', tone: 'neutral' });
                 }}
                 aria-label="Delete item"
-                className="min-h-[46px] min-w-[46px] flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
               >
                 <Trash2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingItem(true)}
+                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold inline-flex items-center justify-center gap-1.5"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit
               </button>
               <button
                 type="button"
@@ -899,34 +1009,84 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 Add spend
               </button>
             </div>
-          )
+          ))
         }
       >
-        {selectedItem && (
-          <div className="space-y-3">
-            <div className="flex justify-between text-sm">
-              <span className="text-slate-500">Planned</span>
-              <span className="font-money font-semibold">{formatMoney(selectedItem.plannedAmount, currency, { withSymbol: true })}</span>
+        {selectedItem &&
+          (editingItem ? (
+            <form id="edit-budget-item-form" onSubmit={handleSaveSelectedItem} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Title</label>
+                <input
+                  type="text"
+                  required
+                  value={editItemTitle}
+                  onChange={(e) => setEditItemTitle(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount ({currency})</label>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  required
+                  value={editItemPlanned}
+                  onChange={(e) => setEditItemPlanned(e.target.value)}
+                  className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm font-money"
+                />
+              </div>
+              {selectedItem.category === 'investments' && businesses.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-500 mb-1">Business</label>
+                  <select
+                    value={editItemBizId}
+                    onChange={(e) => setEditItemBizId(e.target.value)}
+                    className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-sm"
+                  >
+                    <option value="">No business</option>
+                    {businesses.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </form>
+          ) : (
+            <div className="space-y-3">
+              <div className="flex justify-between text-sm">
+                <span className="text-slate-500">Planned</span>
+                <span className="font-money font-semibold">{formatMoney(selectedItem.plannedAmount, currency, { withSymbol: true })}</span>
+              </div>
+              <div className="flex justify-between text-sm">
+                <span className="text-slate-500">Spent</span>
+                <span className="font-money font-semibold">{formatMoney(selectedItem.spentAmount, currency, { withSymbol: true })}</span>
+              </div>
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                <div className="text-xs font-medium text-slate-500 mb-1">Transactions</div>
+                {transactions
+                  .filter((t) => t.budgetItemId === selectedItem.id && t.month === selectedItem.month)
+                  .map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedItem(null);
+                        openEditTransaction(t);
+                      }}
+                      className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <span className="text-slate-600 dark:text-slate-300 truncate">
+                        {t.date} · {t.note || strings.add.types[t.type]}
+                      </span>
+                      <span className="font-money font-semibold shrink-0">{formatMoney(t.amount, currency)}</span>
+                    </button>
+                  ))}
+              </div>
             </div>
-            <div className="flex justify-between text-sm">
-              <span className="text-slate-500">Spent</span>
-              <span className="font-money font-semibold">{formatMoney(selectedItem.spentAmount, currency, { withSymbol: true })}</span>
-            </div>
-            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-              <div className="text-xs font-medium text-slate-500">Transactions</div>
-              {transactions
-                .filter((t) => t.budgetItemId === selectedItem.id && t.month === selectedItem.month)
-                .map((t) => (
-                  <div key={t.id} className="flex items-center justify-between text-xs py-1">
-                    <span className="text-slate-600 dark:text-slate-300">
-                      {t.date} · {t.note || strings.add.types[t.type]}
-                    </span>
-                    <span className="font-money font-semibold">{formatMoney(t.amount, currency)}</span>
-                  </div>
-                ))}
-            </div>
-          </div>
-        )}
+          ))}
       </BottomSheet>
 
       {/* Add Budget Item Sheet */}

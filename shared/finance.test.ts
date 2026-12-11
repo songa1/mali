@@ -3,9 +3,12 @@ import {
   advanceDueDate,
   applyDebtMutation,
   buildNextMonthBudgetDraft,
+  computeAccountSummary,
   computeBudgetProgress,
   computeCategoryLimitProgress,
   computeBusinessPosition,
+  computeNetSummary,
+  computePersonPosition,
   computeTaskProgress,
   formatMoney,
   generateDueIncomeEvents,
@@ -13,7 +16,7 @@ import {
   getDueRecurringTransactions,
   sumTransactionsByIds,
 } from './finance';
-import type { BudgetItem, Debt, IncomeStream, RecurringTransaction, Transaction } from './schemas';
+import type { Account, BudgetItem, Debt, IncomeStream, RecurringTransaction, Transaction } from './schemas';
 
 describe('Mali Financial Engine (integer math & rules)', () => {
   it('formats RWF and compact k shorthand accurately', () => {
@@ -347,5 +350,71 @@ describe('Mali Financial Engine (integer math & rules)', () => {
     expect(getDueRecurringTransactions(items, '2026-12-11').map((i) => i.id)).toEqual(['rec_rent', 'rec_sub']);
     expect(getDueRecurringTransactions(items, '2026-12-11', { autoPostOnly: true }).map((i) => i.id)).toEqual(['rec_rent']);
     expect(getDueRecurringTransactions(items, '2026-12-11', { manualOnly: true }).map((i) => i.id)).toEqual(['rec_sub']);
+  });
+
+  it('computes person position and account summary accurately', () => {
+    const txs: Transaction[] = [
+      { id: 't1', ownerId: 'u1', month: '2026-12', date: '2026-12-01', type: 'income', amount: 100000, accountId: 'a1' },
+      { id: 't2', ownerId: 'u1', month: '2026-12', date: '2026-12-02', type: 'lent', amount: 25000, accountId: 'a1', personId: 'p1' },
+      { id: 't3', ownerId: 'u1', month: '2026-12', date: '2026-12-03', type: 'lent_repayment', amount: 10000, accountId: 'a2', personId: 'p1' },
+      { id: 't4', ownerId: 'u1', month: '2026-12', date: '2026-12-04', type: 'transfer', amount: 15000, accountId: 'a1', toAccountId: 'a2' },
+    ];
+    const debts: Debt[] = [
+      {
+        id: 'd1',
+        ownerId: 'u1',
+        personId: 'p1',
+        personName: 'Kwizera',
+        direction: 'theyOwe',
+        principalTotal: 25000,
+        paidTotal: 10000,
+        remainingBalance: 15000,
+        status: 'open',
+        originMonth: '2026-12',
+        lastActivityMonth: '2026-12',
+      },
+    ];
+    const personPos = computePersonPosition('p1', txs, debts);
+    expect(personPos.theyOwe).toBe(15000);
+    expect(personPos.iOwe).toBe(0);
+    expect(personPos.netPosition).toBe(15000);
+    expect(personPos.totalLent).toBe(25000);
+    expect(personPos.totalRepaidToMe).toBe(10000);
+    expect(personPos.txCount).toBe(2);
+
+    const acc: Account = {
+      id: 'a1',
+      ownerId: 'u1',
+      name: 'MoMo',
+      type: 'mobile_money',
+      openingBalance: 50000,
+      currentBalance: 110000,
+    };
+    const accSummary = computeAccountSummary(acc, txs);
+    expect(accSummary.totalIn).toBe(100000);
+    expect(accSummary.totalOut).toBe(40000);
+    expect(accSummary.netChange).toBe(60000);
+    expect(accSummary.txCount).toBe(3);
+  });
+
+  it('computes net summary across positive, negative accounts and debts', () => {
+    const accounts: Array<Pick<Account, 'currentBalance'>> = [
+      { currentBalance: 120000 },
+      { currentBalance: -20000 },
+    ];
+    const debts: Array<Pick<Debt, 'direction' | 'status' | 'remainingBalance'>> = [
+      { direction: 'iOwe', status: 'open', remainingBalance: 60000 },
+      { direction: 'theyOwe', status: 'open', remainingBalance: 15000 },
+      { direction: 'iOwe', status: 'settled', remainingBalance: 5000 },
+    ];
+    const summary = computeNetSummary(accounts, debts);
+    expect(summary.accountsTotal).toBe(100000);
+    expect(summary.positiveAccountsTotal).toBe(120000);
+    expect(summary.negativeAccountsTotal).toBe(-20000);
+    expect(summary.totalIOwe).toBe(60000);
+    expect(summary.totalTheyOwe).toBe(15000);
+    expect(summary.debtNet).toBe(-45000);
+    expect(summary.netAfterDebts).toBe(40000);
+    expect(summary.netPosition).toBe(55000);
   });
 });

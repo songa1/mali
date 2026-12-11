@@ -390,6 +390,21 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidActivityLog(data, userId, logId) {
+      return data.keys().hasAll(['id', 'ownerId', 'entityType', 'entityId', 'action', 'title', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'entityType', 'entityId', 'action', 'title', 'summary', 'before', 'after', 'createdAt'])
+        && data.id == logId
+        && data.ownerId == userId
+        && data.entityType in ['transaction', 'budget_item', 'person', 'account', 'business', 'task']
+        && isValidId(data.entityId)
+        && data.action in ['edited', 'deleted']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 320
+        && (!('before' in data) || (data.before is string && data.before.size() <= 1500))
+        && (!('after' in data) || (data.after is string && data.after.size() <= 1500))
+        && data.createdAt is timestamp;
+    }
+
     // === User Root & Subcollections ===
 
     match /users/{userId} {
@@ -559,6 +574,7 @@ service cloud.firestore {
           && immutableBasics(userId)
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['personId', 'personName', 'businessId', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['personName', 'dueDate', 'status', 'updatedAt'])
           );
         allow delete: if isValidId(userId) && isValidId(debtId) && isOwner(userId);
@@ -577,7 +593,15 @@ service cloud.firestore {
           && isOwner(userId)
           && isValidTransaction(incoming(), userId, txId)
           && immutableBasics(userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['note', 'taskId', 'groupId', 'businessId', 'updatedAt']);
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['note', 'taskId', 'groupId', 'businessId', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
+              'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId',
+              'businessId', 'businessDrawKind', 'taskId', 'groupId',
+              'incomeStreamId', 'incomeSourceId', 'updatedAt'
+            ])
+          );
         allow delete: if isValidId(userId) && isValidId(txId) && isOwner(userId);
       }
 
@@ -693,6 +717,17 @@ service cloud.firestore {
         allow create: if isValidId(userId) && isValidId(reqId)
           && isOwner(userId)
           && isValidResetRequest(incoming(), userId, reqId)
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update, delete: if false;
+      }
+
+      match /activityLogs/{logId} {
+        allow get: if isValidId(userId) && isValidId(logId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(logId)
+          && isOwner(userId)
+          && isValidActivityLog(incoming(), userId, logId)
           && incoming().createdAt == request.time
           && parentUserExists(userId);
         allow update, delete: if false;

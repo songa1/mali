@@ -8,9 +8,11 @@ import {
   ChevronRight,
   Copy,
   Download,
+  History,
   LogOut,
   Mail,
   Pause,
+  Pencil,
   Play,
   Plus,
   Repeat,
@@ -23,7 +25,7 @@ import {
 } from 'lucide-react';
 import { advanceDueDate, formatMoney, getDateKey } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import { CURRENCY_META, type CurrencyCode, type IncomeFrequency } from '@shared/schemas';
+import { CURRENCY_META, type AccountType, type CurrencyCode, type IncomeFrequency } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useMaliUser } from '../hooks/useMaliUser';
@@ -47,7 +49,28 @@ import {
 } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
-type ManageSheet = 'accounts' | 'people' | 'businesses' | 'streams' | 'scheduled' | 'reset' | null;
+type ManageSheet = 'accounts' | 'people' | 'businesses' | 'streams' | 'scheduled' | 'logs' | 'reset' | null;
+
+function formatLogTimestamp(ts: unknown): string {
+  if (!ts) return 'Just now';
+  if (typeof ts === 'object' && ts !== null && 'toDate' in ts && typeof (ts as { toDate: () => Date }).toDate === 'function') {
+    return (ts as { toDate: () => Date }).toDate().toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+  if (typeof ts === 'object' && ts !== null && 'seconds' in ts) {
+    return new Date(Number((ts as { seconds: number }).seconds) * 1000).toLocaleString([], {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+  return 'Recent';
+}
 
 export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
   const {
@@ -62,6 +85,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     debts,
     tasks,
     transactions,
+    activityLogs,
     referralCount,
   } = data;
   const pushToast = useUiStore((s) => s.pushToast);
@@ -72,14 +96,19 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const [resetInput, setResetInput] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // Quick add states
+  // Quick add / edit states
+  const [editingAccId, setEditingAccId] = useState<string | null>(null);
   const [accName, setAccName] = useState('');
-  const [accType, setAccType] = useState<'cash' | 'mobile_money' | 'bank' | 'other'>('mobile_money');
+  const [accType, setAccType] = useState<AccountType>('mobile_money');
+  const [accOpening, setAccOpening] = useState('');
   const [accBal, setAccBal] = useState('');
 
+  const [editingPersonId, setEditingPersonId] = useState<string | null>(null);
   const [personName, setPersonName] = useState('');
   const [personPhone, setPersonPhone] = useState('');
+  const [personNote, setPersonNote] = useState('');
 
+  const [editingBizId, setEditingBizId] = useState<string | null>(null);
   const [bizName, setBizName] = useState('');
   const [bizNote, setBizNote] = useState('');
 
@@ -227,6 +256,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           { key: 'businesses' as const, label: strings.me.businesses, count: businesses.length, icon: Briefcase },
           { key: 'streams' as const, label: strings.me.incomeStreams, count: incomeStreams.length, icon: Plus },
           { key: 'scheduled' as const, label: strings.me.scheduled, count: recurringTransactions.length, icon: Repeat },
+          { key: 'logs' as const, label: strings.me.logs, count: activityLogs.length, icon: History },
         ].map((row) => {
           const Icon = row.icon;
           return (
@@ -383,7 +413,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       </div>
 
       {/* Danger Zone & Sign Out */}
-      <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 flex flex-wrap items-center justify-between gap-3">
+      <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 grid grid-cols-2 gap-3">
         <button
           type="button"
           onClick={() => setSheet('reset')}
@@ -394,7 +424,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
         <button
           type="button"
           onClick={() => void signOut(auth)}
-          className="min-h-[44px] px-4 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-2"
+          className="min-h-[44px] px-4 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center justify-center gap-2"
         >
           <LogOut className="w-4 h-4" />
           {strings.auth.signOut}
@@ -402,129 +432,311 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       </section>
 
       {/* Manage Accounts Sheet */}
-      <BottomSheet open={sheet === 'accounts'} onClose={() => setSheet(null)} title="Accounts">
+      <BottomSheet
+        open={sheet === 'accounts'}
+        onClose={() => {
+          setSheet(null);
+          setEditingAccId(null);
+        }}
+        title="Accounts"
+      >
         <div className="space-y-4">
           <div className="space-y-2">
             {accounts.map((a) => (
-              <div key={a.id} className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
-                <div>
-                  <div className="text-sm font-medium">{a.name}</div>
-                  <div className="text-xs text-slate-500 font-money">{formatMoney(a.currentBalance, currency, { withSymbol: true })}</div>
+              <div key={a.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                <Link to={`/account/${a.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{a.name}</div>
+                  <div
+                    className={`text-xs font-money ${
+                      a.currentBalance < 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-500'
+                    }`}
+                  >
+                    {formatMoney(a.currentBalance, currency, {
+                      withSymbol: true,
+                      signed: a.currentBalance < 0,
+                    })}
+                  </div>
+                </Link>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-label={`Edit ${a.name}`}
+                    onClick={() => {
+                      setEditingAccId(a.id);
+                      setAccName(a.name);
+                      setAccType(a.type);
+                      setAccOpening(String(a.openingBalance));
+                      setAccBal(String(a.currentBalance));
+                    }}
+                    className="p-2 text-slate-400 hover:text-[#0D7A5F]"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${a.name}`}
+                    onClick={async () => {
+                      await deleteAccount(user.uid, a.id);
+                      pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
+                    }}
+                    className="p-2 text-slate-400 hover:text-red-500"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
-                <button type="button" onClick={() => void deleteAccount(user.uid, a.id)} className="text-slate-400 hover:text-red-500">
-                  <Trash2 className="w-4 h-4" />
-                </button>
               </div>
             ))}
           </div>
-          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-12 gap-2">
-            <input
-              type="text"
-              value={accName}
-              onChange={(e) => setAccName(e.target.value)}
-              placeholder="Name"
-              className="col-span-5 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
-            />
-            <select
-              value={accType}
-              onChange={(e) => setAccType(e.target.value as typeof accType)}
-              className="col-span-3 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
-            >
-              <option value="mobile_money">MoMo</option>
-              <option value="bank">Bank</option>
-              <option value="cash">Cash</option>
-            </select>
-            <input
-              type="number"
-              inputMode="numeric"
-              value={accBal}
-              onChange={(e) => setAccBal(e.target.value)}
-              placeholder="0"
-              className="col-span-4 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
-            />
-            <button
-              type="button"
-              onClick={async () => {
-                if (!accName.trim()) return;
-                await createOrUpdateAccount(user.uid, {
-                  name: accName.trim(),
-                  type: accType,
-                  openingBalance: parseInt(accBal || '0', 10) || 0,
-                });
-                setAccName('');
-                setAccBal('');
-              }}
-              className="col-span-12 min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
-            >
-              Add wallet
-            </button>
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <div className="text-xs font-semibold text-slate-500">
+              {editingAccId ? 'Edit wallet' : 'New wallet'}
+            </div>
+            <div className="grid grid-cols-12 gap-2">
+              <input
+                type="text"
+                value={accName}
+                onChange={(e) => setAccName(e.target.value)}
+                placeholder="Name"
+                className="col-span-5 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+              />
+              <select
+                value={accType}
+                onChange={(e) => setAccType(e.target.value as AccountType)}
+                className="col-span-3 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
+              >
+                <option value="mobile_money">MoMo</option>
+                <option value="bank">Bank</option>
+                <option value="cash">Cash</option>
+                <option value="other">Other</option>
+              </select>
+              <input
+                type="number"
+                inputMode="numeric"
+                value={accBal}
+                onChange={(e) => setAccBal(e.target.value)}
+                placeholder={editingAccId ? 'Current bal' : 'Balance'}
+                className="col-span-4 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
+              />
+              {editingAccId && (
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  value={accOpening}
+                  onChange={(e) => setAccOpening(e.target.value)}
+                  placeholder="Opening balance"
+                  className="col-span-12 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
+                />
+              )}
+            </div>
+            <div className={`grid gap-2 ${editingAccId ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              {editingAccId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingAccId(null);
+                    setAccName('');
+                    setAccOpening('');
+                    setAccBal('');
+                  }}
+                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!accName.trim()) return;
+                  const bal = parseInt(accBal || '0', 10) || 0;
+                  const openBal = editingAccId ? parseInt(accOpening || '0', 10) || 0 : bal;
+                  await createOrUpdateAccount(user.uid, {
+                    id: editingAccId || undefined,
+                    name: accName.trim(),
+                    type: accType,
+                    openingBalance: openBal,
+                    currentBalance: bal,
+                  });
+                  pushToast({ message: editingAccId ? 'Wallet updated' : 'Wallet added', tone: 'success' });
+                  setEditingAccId(null);
+                  setAccName('');
+                  setAccOpening('');
+                  setAccBal('');
+                }}
+                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+              >
+                {editingAccId ? 'Save wallet' : 'Add wallet'}
+              </button>
+            </div>
           </div>
         </div>
       </BottomSheet>
 
       {/* Manage People Sheet */}
-      <BottomSheet open={sheet === 'people'} onClose={() => setSheet(null)} title="People">
+      <BottomSheet
+        open={sheet === 'people'}
+        onClose={() => {
+          setSheet(null);
+          setEditingPersonId(null);
+        }}
+        title="People"
+      >
         <div className="space-y-4">
           <div className="space-y-2">
             {people.map((p) => (
-              <div key={p.id} className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
-                <div>
-                  <div className="text-sm font-medium">{p.name}</div>
-                  {p.phone && <div className="text-xs text-slate-500">{p.phone}</div>}
+              <div key={p.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                <Link to={`/person/${p.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{p.name}</div>
+                  {(p.phone || p.note) && (
+                    <div className="text-xs text-slate-500 truncate">
+                      {[p.phone, p.note].filter(Boolean).join(' · ')}
+                    </div>
+                  )}
+                </Link>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-label={`Edit ${p.name}`}
+                    onClick={() => {
+                      setEditingPersonId(p.id);
+                      setPersonName(p.name);
+                      setPersonPhone(p.phone || '');
+                      setPersonNote(p.note || '');
+                    }}
+                    className="p-2 text-slate-400 hover:text-[#0D7A5F]"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${p.name}`}
+                    onClick={async () => {
+                      await deletePerson(user.uid, p.id);
+                      pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
+                    }}
+                    className="p-2 text-slate-400 hover:text-red-500"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
-                <button type="button" onClick={() => void deletePerson(user.uid, p.id)} className="text-slate-400 hover:text-red-500">
-                  <Trash2 className="w-4 h-4" />
-                </button>
               </div>
             ))}
           </div>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <div className="text-xs font-semibold text-slate-500">
+              {editingPersonId ? 'Edit person' : 'New person'}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                value={personName}
+                onChange={(e) => setPersonName(e.target.value)}
+                placeholder="Name"
+                className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+              />
+              <input
+                type="text"
+                value={personPhone}
+                onChange={(e) => setPersonPhone(e.target.value)}
+                placeholder="Phone (optional)"
+                className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+              />
+            </div>
             <input
               type="text"
-              value={personName}
-              onChange={(e) => setPersonName(e.target.value)}
-              placeholder="Name"
-              className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+              value={personNote}
+              onChange={(e) => setPersonNote(e.target.value)}
+              placeholder="Note (optional)"
+              className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
             />
-            <input
-              type="text"
-              value={personPhone}
-              onChange={(e) => setPersonPhone(e.target.value)}
-              placeholder="Phone (optional)"
-              className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
-            />
-            <button
-              type="button"
-              onClick={async () => {
-                if (!personName.trim()) return;
-                await savePerson(user.uid, { name: personName.trim(), phone: personPhone.trim() || undefined });
-                setPersonName('');
-                setPersonPhone('');
-              }}
-              className="col-span-2 min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
-            >
-              Add person
-            </button>
+            <div className={`grid gap-2 ${editingPersonId ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              {editingPersonId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingPersonId(null);
+                    setPersonName('');
+                    setPersonPhone('');
+                    setPersonNote('');
+                  }}
+                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!personName.trim()) return;
+                  await savePerson(user.uid, {
+                    id: editingPersonId || undefined,
+                    name: personName.trim(),
+                    phone: personPhone.trim() || undefined,
+                    note: personNote.trim() || undefined,
+                  });
+                  pushToast({ message: editingPersonId ? 'Person updated' : 'Person added', tone: 'success' });
+                  setEditingPersonId(null);
+                  setPersonName('');
+                  setPersonPhone('');
+                  setPersonNote('');
+                }}
+                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+              >
+                {editingPersonId ? 'Save person' : 'Add person'}
+              </button>
+            </div>
           </div>
         </div>
       </BottomSheet>
 
       {/* Manage Businesses Sheet */}
-      <BottomSheet open={sheet === 'businesses'} onClose={() => setSheet(null)} title="Businesses">
+      <BottomSheet
+        open={sheet === 'businesses'}
+        onClose={() => {
+          setSheet(null);
+          setEditingBizId(null);
+        }}
+        title="Businesses"
+      >
         <div className="space-y-4">
           <div className="space-y-2">
             {businesses.map((b) => (
-              <div key={b.id} className="flex items-center justify-between rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
-                <Link to={`/business/${b.id}`} onClick={() => setSheet(null)} className="text-sm font-medium text-[#0D7A5F] hover:underline">
-                  {b.name}
+              <div key={b.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2.5">
+                <Link to={`/business/${b.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-[#0D7A5F] hover:underline truncate">{b.name}</div>
+                  {b.note && <div className="text-xs text-slate-500 truncate">{b.note}</div>}
                 </Link>
-                <button type="button" onClick={() => void deleteBusiness(user.uid, b.id)} className="text-slate-400 hover:text-red-500">
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-label={`Edit ${b.name}`}
+                    onClick={() => {
+                      setEditingBizId(b.id);
+                      setBizName(b.name);
+                      setBizNote(b.note || '');
+                    }}
+                    className="p-2 text-slate-400 hover:text-[#0D7A5F]"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${b.name}`}
+                    onClick={async () => {
+                      await deleteBusiness(user.uid, b.id);
+                      pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+                    }}
+                    className="p-2 text-slate-400 hover:text-red-500"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
-          <div className="space-y-2">
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <div className="text-xs font-semibold text-slate-500">
+              {editingBizId ? 'Edit business' : 'New business'}
+            </div>
             <input
               type="text"
               value={bizName}
@@ -539,18 +751,39 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               placeholder="Note (optional)"
               className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
             />
-            <button
-              type="button"
-              onClick={async () => {
-                if (!bizName.trim()) return;
-                await saveBusiness(user.uid, { name: bizName.trim(), note: bizNote.trim() || undefined });
-                setBizName('');
-                setBizNote('');
-              }}
-              className="w-full min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
-            >
-              Add business
-            </button>
+            <div className={`grid gap-2 ${editingBizId ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              {editingBizId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingBizId(null);
+                    setBizName('');
+                    setBizNote('');
+                  }}
+                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!bizName.trim()) return;
+                  await saveBusiness(user.uid, {
+                    id: editingBizId || undefined,
+                    name: bizName.trim(),
+                    note: bizNote.trim() || undefined,
+                  });
+                  pushToast({ message: editingBizId ? 'Business updated' : 'Business added', tone: 'success' });
+                  setEditingBizId(null);
+                  setBizName('');
+                  setBizNote('');
+                }}
+                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+              >
+                {editingBizId ? 'Save business' : 'Add business'}
+              </button>
+            </div>
           </div>
         </div>
       </BottomSheet>
@@ -730,7 +963,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                     </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
                     <button
                       type="button"
                       onClick={async () => {
@@ -750,7 +983,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                           pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
                         }
                       }}
-                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1"
                     >
                       <SkipForward className="w-3.5 h-3.5" /> Skip
                     </button>
@@ -764,7 +997,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                     <button
                       type="button"
                       onClick={() => void updateRecurringTransaction(user.uid, rec.id, { active: !rec.active })}
-                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1"
                     >
                       {rec.active ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                       {rec.active ? 'Pause' : 'Resume'}
@@ -773,6 +1006,51 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                 </div>
               );
             })}
+          </div>
+        )}
+      </BottomSheet>
+
+      {/* Immutable System Activity Log Sheet */}
+      <BottomSheet open={sheet === 'logs'} onClose={() => setSheet(null)} title={strings.me.logs}>
+        {activityLogs.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            No edits or deletions recorded yet. Changes to entries, budgets, tasks, people, and wallets are logged here.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {activityLogs.map((log) => (
+              <div
+                key={log.id}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded ${
+                        log.action === 'deleted'
+                          ? 'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-400'
+                          : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400'
+                      }`}
+                    >
+                      {log.action}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {log.title}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-400 shrink-0">
+                    {formatLogTimestamp(log.createdAt)}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-600 dark:text-slate-300">{log.summary}</div>
+                {(log.before || log.after) && (
+                  <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 space-y-0.5 font-mono">
+                    {log.before && <div className="truncate">Before: {log.before}</div>}
+                    {log.after && <div className="truncate text-[#0D7A5F] dark:text-emerald-400">After: {log.after}</div>}
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         )}
       </BottomSheet>

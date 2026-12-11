@@ -8,10 +8,12 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { NotificationsSheet } from './components/NotificationsSheet';
 import { SetupWizard } from './components/SetupWizard';
 import { useMaliUser } from './hooks/useMaliUser';
+import { AccountDetailPage } from './pages/AccountDetailPage';
 import { BudgetPage } from './pages/BudgetPage';
 import { BusinessDetailPage } from './pages/BusinessDetailPage';
 import { HomePage } from './pages/HomePage';
 import { MePage } from './pages/MePage';
+import { PersonDetailPage } from './pages/PersonDetailPage';
 import { ReportsPage } from './pages/ReportsPage';
 import { TasksPage } from './pages/TasksPage';
 import { applyThemeToDocument, useUiStore } from './store/uiStore';
@@ -82,6 +84,8 @@ const MaliAppContent: React.FC = () => {
           <Route path="/me" element={<MePage data={data} />} />
           <Route path="/reports" element={<ReportsPage data={data} />} />
           <Route path="/business/:id" element={<BusinessDetailPage data={data} />} />
+          <Route path="/person/:id" element={<PersonDetailPage data={data} />} />
+          <Route path="/account/:id" element={<AccountDetailPage data={data} />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </AppShell>

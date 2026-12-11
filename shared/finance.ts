@@ -1,5 +1,6 @@
 import {
   CURRENCY_META,
+  type Account,
   type BudgetItem,
   type BudgetItemStatus,
   type CurrencyCode,
@@ -472,4 +473,134 @@ export function computeBusinessPosition(
 
 export function isSpendTransactionType(type: TransactionType): boolean {
   return type === 'expense' || type === 'business_investment' || type === 'debt_payment' || type === 'lent';
+}
+
+export function computePersonPosition(
+  personId: string,
+  transactions: Transaction[],
+  debts: Debt[],
+): {
+  iOwe: number;
+  theyOwe: number;
+  netPosition: number;
+  totalBorrowed: number;
+  totalRepaidByMe: number;
+  totalLent: number;
+  totalRepaidToMe: number;
+  txCount: number;
+} {
+  let totalBorrowed = 0;
+  let totalRepaidByMe = 0;
+  let totalLent = 0;
+  let totalRepaidToMe = 0;
+  let txCount = 0;
+
+  for (const tx of transactions) {
+    if (tx.personId !== personId) continue;
+    txCount++;
+    if (tx.type === 'debt_borrowed') totalBorrowed += tx.amount;
+    else if (tx.type === 'debt_payment') totalRepaidByMe += tx.amount;
+    else if (tx.type === 'lent') totalLent += tx.amount;
+    else if (tx.type === 'lent_repayment') totalRepaidToMe += tx.amount;
+  }
+
+  let iOwe = 0;
+  let theyOwe = 0;
+  for (const d of debts) {
+    if (d.personId !== personId || d.status !== 'open') continue;
+    if (d.direction === 'iOwe') iOwe += d.remainingBalance;
+    else theyOwe += d.remainingBalance;
+  }
+
+  return {
+    iOwe,
+    theyOwe,
+    netPosition: theyOwe - iOwe,
+    totalBorrowed,
+    totalRepaidByMe,
+    totalLent,
+    totalRepaidToMe,
+    txCount,
+  };
+}
+
+export function computeAccountSummary(
+  account: Pick<Account, 'id' | 'openingBalance' | 'currentBalance'>,
+  transactions: Transaction[],
+): {
+  openingBalance: number;
+  currentBalance: number;
+  totalIn: number;
+  totalOut: number;
+  netChange: number;
+  txCount: number;
+} {
+  let totalIn = 0;
+  let totalOut = 0;
+  let txCount = 0;
+
+  for (const tx of transactions) {
+    const deltas = getAccountDeltas(tx);
+    const delta = deltas[account.id];
+    if (delta === undefined) continue;
+    txCount++;
+    if (delta >= 0) totalIn += delta;
+    else totalOut += Math.abs(delta);
+  }
+
+  return {
+    openingBalance: account.openingBalance,
+    currentBalance: account.currentBalance,
+    totalIn,
+    totalOut,
+    netChange: account.currentBalance - account.openingBalance,
+    txCount,
+  };
+}
+
+export function computeNetSummary(
+  accounts: Array<Pick<Account, 'currentBalance'>>,
+  debts: Array<Pick<Debt, 'direction' | 'status' | 'remainingBalance'>>,
+): {
+  accountsTotal: number;
+  positiveAccountsTotal: number;
+  negativeAccountsTotal: number;
+  totalIOwe: number;
+  totalTheyOwe: number;
+  debtNet: number;
+  netAfterDebts: number;
+  netPosition: number;
+} {
+  let accountsTotal = 0;
+  let positiveAccountsTotal = 0;
+  let negativeAccountsTotal = 0;
+
+  for (const a of accounts) {
+    accountsTotal += a.currentBalance;
+    if (a.currentBalance >= 0) positiveAccountsTotal += a.currentBalance;
+    else negativeAccountsTotal += a.currentBalance;
+  }
+
+  let totalIOwe = 0;
+  let totalTheyOwe = 0;
+  for (const d of debts) {
+    if (d.status !== 'open' || d.remainingBalance <= 0) continue;
+    if (d.direction === 'iOwe') totalIOwe += d.remainingBalance;
+    else totalTheyOwe += d.remainingBalance;
+  }
+
+  const debtNet = totalTheyOwe - totalIOwe;
+  const netAfterDebts = accountsTotal - totalIOwe;
+  const netPosition = accountsTotal - totalIOwe + totalTheyOwe;
+
+  return {
+    accountsTotal,
+    positiveAccountsTotal,
+    negativeAccountsTotal,
+    totalIOwe,
+    totalTheyOwe,
+    debtNet,
+    netAfterDebts,
+    netPosition,
+  };
 }

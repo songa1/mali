@@ -17,6 +17,7 @@ import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
   advanceDueDate,
   computeBudgetProgress,
+  computeNetSummary,
   formatMoney,
   getDateKey,
   getDueRecurringTransactions,
@@ -24,7 +25,7 @@ import {
   isSpendTransactionType,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { ExpectedIncomeEvent, RecurringTransaction } from '@shared/schemas';
+import type { ExpectedIncomeEvent, RecurringTransaction, Transaction } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
 import {
   createTransactionGroup,
@@ -52,6 +53,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   } = data;
 
   const openAddSheet = useUiStore((s) => s.openAddSheet);
+  const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
   const currentMonth = getMonthKey();
@@ -64,15 +66,20 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   const [incomeAccountId, setIncomeAccountId] = useState('');
   const [incomeSourceId, setIncomeSourceId] = useState('');
 
-  const totalBalance = useMemo(
-    () => accounts.reduce((acc, a) => acc + a.currentBalance, 0),
-    [accounts],
+  const netSummary = useMemo(() => computeNetSummary(accounts, debts), [accounts, debts]);
+  const openIOwe = useMemo(
+    () => debts.filter((d) => d.direction === 'iOwe' && d.status === 'open' && d.remainingBalance > 0),
+    [debts],
+  );
+  const openTheyOwe = useMemo(
+    () => debts.filter((d) => d.direction === 'theyOwe' && d.status === 'open' && d.remainingBalance > 0),
+    [debts],
   );
 
   const monthStats = useMemo(() => {
     const monthTxs = transactions.filter((t) => t.month === currentMonth);
     const earned = monthTxs
-      .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
+      .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind !== 'loan'))
       .reduce((acc, t) => acc + t.amount, 0);
     const spent = monthTxs
       .filter((t) => t.type === 'expense' || t.type === 'business_investment')
@@ -193,28 +200,185 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     });
   };
 
+  const getEntryDisplay = (tx: Transaction) => {
+    switch (tx.type) {
+      case 'income':
+        return {
+          text: formatMoney(tx.amount, currency, { signed: true }),
+          cls: 'text-emerald-600 dark:text-emerald-400',
+          tag: 'Earned',
+        };
+      case 'business_draw':
+        if (tx.businessDrawKind === 'loan') {
+          return {
+            text: formatMoney(tx.amount, currency, { signed: true }),
+            cls: 'text-amber-700 dark:text-amber-400',
+            tag: 'Biz loan · I owe',
+          };
+        }
+        return {
+          text: formatMoney(tx.amount, currency, { signed: true }),
+          cls: 'text-emerald-600 dark:text-emerald-400',
+          tag: 'Biz profit',
+        };
+      case 'debt_borrowed':
+        return {
+          text: formatMoney(tx.amount, currency, { signed: true }),
+          cls: 'text-amber-700 dark:text-amber-400',
+          tag: 'Borrowed · I owe',
+        };
+      case 'debt_payment':
+        return {
+          text: formatMoney(-tx.amount, currency, { signed: true }),
+          cls: 'text-red-600 dark:text-red-400',
+          tag: 'Paid debt',
+        };
+      case 'lent':
+        return {
+          text: formatMoney(-tx.amount, currency, { signed: true }),
+          cls: 'text-sky-700 dark:text-sky-400',
+          tag: 'Lent · owed to me',
+        };
+      case 'lent_repayment':
+        return {
+          text: formatMoney(tx.amount, currency, { signed: true }),
+          cls: 'text-emerald-600 dark:text-emerald-400',
+          tag: 'Repaid to me',
+        };
+      case 'transfer':
+        return {
+          text: formatMoney(tx.amount, currency),
+          cls: 'text-slate-600 dark:text-slate-300',
+          tag: 'Transfer',
+        };
+      case 'business_investment':
+        return {
+          text: formatMoney(-tx.amount, currency, { signed: true }),
+          cls: 'text-slate-900 dark:text-slate-100',
+          tag: 'Biz in',
+        };
+      default:
+        return {
+          text: formatMoney(-tx.amount, currency, { signed: true }),
+          cls: 'text-slate-900 dark:text-slate-100',
+          tag: null,
+        };
+    }
+  };
+
   return (
     <div className="space-y-5">
-      {/* Top 2-Column Desktop Grid: Total Balance + This Month */}
+      {/* Top 2-Column Desktop Grid: Net Position & Wallets + This Month */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <section className="lg:col-span-5 rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 flex flex-col justify-between">
           <div>
-            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              {strings.home.totalBalance}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Net position
+              </span>
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                Wallets − I owe + Owed
+              </span>
             </div>
-            <div className="mt-1 font-money text-3xl md:text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-              {formatMoney(totalBalance, currency, { withSymbol: true })}
+            <div
+              className={`mt-1 font-money text-3xl md:text-4xl font-bold tracking-tight ${
+                netSummary.netPosition < 0
+                  ? 'text-red-600 dark:text-red-400'
+                  : 'text-slate-900 dark:text-slate-100'
+              }`}
+            >
+              {formatMoney(netSummary.netPosition, currency, {
+                withSymbol: true,
+                signed: netSummary.netPosition < 0,
+              })}
+            </div>
+            <div className="mt-1 flex items-center gap-1.5 text-xs">
+              <span className="text-slate-500 dark:text-slate-400">After debts:</span>
+              <span
+                className={`font-money font-semibold ${
+                  netSummary.netAfterDebts < 0
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-emerald-600 dark:text-emerald-400'
+                }`}
+              >
+                {formatMoney(netSummary.netAfterDebts, currency, {
+                  withSymbol: true,
+                  signed: netSummary.netAfterDebts < 0,
+                })}
+              </span>
+            </div>
+
+            {/* Clean 3-column summary: Wallets vs What I owe vs Owed to me */}
+            <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-2">
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Wallets</div>
+                <div
+                  className={`mt-0.5 font-money text-sm font-bold ${
+                    netSummary.accountsTotal < 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-slate-900 dark:text-slate-100'
+                  }`}
+                >
+                  {formatMoney(netSummary.accountsTotal, currency, {
+                    compact: true,
+                    signed: netSummary.accountsTotal < 0,
+                  })}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">What I owe</div>
+                <div
+                  className={`mt-0.5 font-money text-sm font-bold ${
+                    netSummary.totalIOwe > 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {netSummary.totalIOwe > 0
+                    ? formatMoney(-netSummary.totalIOwe, currency, { compact: true, signed: true })
+                    : formatMoney(0, currency, { compact: true })}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Owed to me</div>
+                <div
+                  className={`mt-0.5 font-money text-sm font-bold ${
+                    netSummary.totalTheyOwe > 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {netSummary.totalTheyOwe > 0
+                    ? formatMoney(netSummary.totalTheyOwe, currency, { compact: true, signed: true })
+                    : formatMoney(0, currency, { compact: true })}
+                </div>
+              </div>
             </div>
           </div>
 
-          <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-x-5 gap-y-2">
+          <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap gap-x-4 gap-y-2">
             {accounts.map((acc) => (
-              <div key={acc.id} className="text-xs">
+              <Link
+                key={acc.id}
+                to={`/account/${acc.id}`}
+                className="text-xs hover:underline inline-flex items-center gap-1.5"
+              >
                 <span className="text-slate-500 dark:text-slate-400">{acc.name}</span>
-                <span className="ml-1.5 font-money font-semibold text-slate-800 dark:text-slate-200">
-                  {formatMoney(acc.currentBalance, currency, { compact: true })}
+                <span
+                  className={`font-money font-semibold ${
+                    acc.currentBalance < 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : acc.currentBalance > 0
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-400'
+                  }`}
+                >
+                  {formatMoney(acc.currentBalance, currency, {
+                    compact: true,
+                    signed: acc.currentBalance < 0,
+                  })}
                 </span>
-              </div>
+              </Link>
             ))}
           </div>
         </section>
@@ -280,6 +444,151 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         </section>
       </div>
 
+      {/* Clear Debt & Receivables Summary */}
+      {(openIOwe.length > 0 || openTheyOwe.length > 0) && (
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                What I owe &amp; owed to me
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Debt difference:{' '}
+                <span
+                  className={`font-money font-semibold ${
+                    netSummary.debtNet < 0
+                      ? 'text-red-600 dark:text-red-400'
+                      : netSummary.debtNet > 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {formatMoney(netSummary.debtNet, currency, { withSymbol: true, signed: true })}
+                </span>
+              </p>
+            </div>
+            <Link
+              to="/budget"
+              className="text-xs font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+            >
+              Manage <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* What I owe */}
+            <div className="rounded-xl bg-red-50/50 dark:bg-red-950/15 border border-red-100 dark:border-red-900/40 p-3.5">
+              <div className="flex items-center justify-between mb-2.5">
+                <span className="text-xs font-semibold text-red-700 dark:text-red-400">
+                  What I owe ({openIOwe.length})
+                </span>
+                <span className="font-money text-sm font-bold text-red-600 dark:text-red-400">
+                  {netSummary.totalIOwe > 0
+                    ? formatMoney(-netSummary.totalIOwe, currency, { withSymbol: true, signed: true })
+                    : formatMoney(0, currency, { withSymbol: true })}
+                </span>
+              </div>
+              {openIOwe.length === 0 ? (
+                <p className="text-xs text-slate-400">No open debts.</p>
+              ) : (
+                <div className="space-y-2">
+                  {openIOwe.slice(0, 4).map((d) => (
+                    <div key={d.id} className="flex items-center justify-between gap-2 text-xs">
+                      {d.personId ? (
+                        <Link
+                          to={`/person/${d.personId}`}
+                          className="font-medium text-slate-800 dark:text-slate-200 hover:underline truncate"
+                        >
+                          {d.personName}
+                        </Link>
+                      ) : d.businessId ? (
+                        <Link
+                          to={`/business/${d.businessId}`}
+                          className="font-medium text-slate-800 dark:text-slate-200 hover:underline truncate"
+                        >
+                          {d.personName}
+                        </Link>
+                      ) : (
+                        <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{d.personName}</span>
+                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-money font-semibold text-red-600 dark:text-red-400">
+                          {formatMoney(-d.remainingBalance, currency, { compact: true, signed: true })}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openAddSheet({
+                              type: 'debt_payment',
+                              personId: d.personId,
+                              businessId: d.businessId,
+                            })
+                          }
+                          className="min-h-[28px] px-2.5 rounded-lg bg-red-600 text-white text-[11px] font-medium"
+                        >
+                          Pay
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Owed to me */}
+            <div className="rounded-xl bg-emerald-50/50 dark:bg-emerald-950/15 border border-emerald-100 dark:border-emerald-900/40 p-3.5">
+              <div className="flex items-center justify-between mb-2.5">
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  Owed to me ({openTheyOwe.length})
+                </span>
+                <span className="font-money text-sm font-bold text-emerald-600 dark:text-emerald-400">
+                  {netSummary.totalTheyOwe > 0
+                    ? formatMoney(netSummary.totalTheyOwe, currency, { withSymbol: true, signed: true })
+                    : formatMoney(0, currency, { withSymbol: true })}
+                </span>
+              </div>
+              {openTheyOwe.length === 0 ? (
+                <p className="text-xs text-slate-400">Nobody owes you.</p>
+              ) : (
+                <div className="space-y-2">
+                  {openTheyOwe.slice(0, 4).map((d) => (
+                    <div key={d.id} className="flex items-center justify-between gap-2 text-xs">
+                      {d.personId ? (
+                        <Link
+                          to={`/person/${d.personId}`}
+                          className="font-medium text-slate-800 dark:text-slate-200 hover:underline truncate"
+                        >
+                          {d.personName}
+                        </Link>
+                      ) : (
+                        <span className="font-medium text-slate-800 dark:text-slate-200 truncate">{d.personName}</span>
+                      )}
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-money font-semibold text-emerald-600 dark:text-emerald-400">
+                          {formatMoney(d.remainingBalance, currency, { compact: true, signed: true })}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openAddSheet({
+                              type: 'lent_repayment',
+                              personId: d.personId,
+                            })
+                          }
+                          className="min-h-[28px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-medium"
+                        >
+                          Repaid
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Alerts + 7-Day Spending */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <section className="lg:col-span-6 rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
@@ -322,7 +631,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       Confirm
                     </button>
                   ) : a.recurring ? (
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="grid grid-cols-2 gap-1.5 shrink-0 min-w-[120px]">
                       <button
                         type="button"
                         onClick={async () => {
@@ -330,7 +639,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                           await executeRecurringTransaction(user.uid, a.recurring, debts, tasks, { currency });
                           pushToast({ message: `Posted ${a.recurring.title}`, tone: 'success' });
                         }}
-                        className="min-h-[36px] px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
+                        className="min-h-[36px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
                       >
                         Post
                       </button>
@@ -397,7 +706,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         </section>
       </div>
 
-      {/* Recent Activity with Multi-Select Grouping */}
+      {/* Recent Activity with Multi-Select Grouping & Tap-to-Edit */}
       <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
         <div className="flex items-center justify-between gap-3 mb-3">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Recent entries</h2>
@@ -449,25 +758,26 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {recentTxs.map((tx) => {
-              const isPositive =
-                tx.type === 'income' ||
-                tx.type === 'debt_borrowed' ||
-                tx.type === 'lent_repayment' ||
-                tx.type === 'business_draw';
+              const display = getEntryDisplay(tx);
               const checked = selectedIds.includes(tx.id);
               const budgetTitle = budgetItems.find((b) => b.id === tx.budgetItemId)?.title;
               const accountName = accounts.find((a) => a.id === tx.accountId)?.name || '';
+              const toAccountName = tx.toAccountId ? accounts.find((a) => a.id === tx.toAccountId)?.name : '';
 
               return (
-                <div
+                <button
                   key={tx.id}
+                  type="button"
                   onClick={() => {
-                    if (!selecting) return;
-                    setSelectedIds((prev) =>
-                      prev.includes(tx.id) ? prev.filter((id) => id !== tx.id) : [...prev, tx.id],
-                    );
+                    if (selecting) {
+                      setSelectedIds((prev) =>
+                        prev.includes(tx.id) ? prev.filter((id) => id !== tx.id) : [...prev, tx.id],
+                      );
+                    } else {
+                      openEditTransaction(tx);
+                    }
                   }}
-                  className={`py-3 flex items-center justify-between gap-3 ${selecting ? 'cursor-pointer' : ''}`}
+                  className="w-full text-left py-3 px-1 -mx-1 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 flex items-center justify-between gap-3 transition-colors"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     {selecting && (
@@ -488,7 +798,25 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 truncate">
                         <span>{tx.date}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{accountName}</span>
+                        <span>
+                          {tx.type === 'transfer' && toAccountName
+                            ? `${accountName} → ${toAccountName}`
+                            : accountName}
+                        </span>
+                        {display.tag && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={
+                                tx.type === 'debt_borrowed' || (tx.type === 'business_draw' && tx.businessDrawKind === 'loan')
+                                  ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                  : ''
+                              }
+                            >
+                              {display.tag}
+                            </span>
+                          </>
+                        )}
                         {tx.taskId && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -498,16 +826,10 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       </div>
                     </div>
                   </div>
-                  <div
-                    className={`font-money text-sm font-semibold shrink-0 ${
-                      isPositive
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-slate-900 dark:text-slate-100'
-                    }`}
-                  >
-                    {formatMoney(isPositive ? tx.amount : -tx.amount, currency, { signed: true })}
+                  <div className={`font-money text-sm font-semibold shrink-0 ${display.cls}`}>
+                    {display.text}
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>

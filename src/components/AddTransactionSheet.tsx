@@ -12,6 +12,7 @@ import {
   Plus,
   Receipt,
   Repeat,
+  Trash2,
   TrendingUp,
 } from 'lucide-react';
 import {
@@ -32,6 +33,7 @@ import {
   recordTransaction,
   savePerson,
   saveRecurringTransaction,
+  updateTransaction,
 } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 import { BottomSheet } from './BottomSheet';
@@ -76,9 +78,11 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   } = data;
   const open = useUiStore((s) => s.addSheetOpen);
   const preset = useUiStore((s) => s.addSheetPreset);
+  const editingTransaction = useUiStore((s) => s.editingTransaction);
   const closeAddSheet = useUiStore((s) => s.closeAddSheet);
   const pushToast = useUiStore((s) => s.pushToast);
 
+  const isEditing = Boolean(editingTransaction);
   const currency = profile?.currency || 'RWF';
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [amountStr, setAmountStr] = useState('');
@@ -106,6 +110,29 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
 
   useEffect(() => {
     if (!open) return;
+    if (editingTransaction) {
+      setAmountStr(String(editingTransaction.amount));
+      setStep(3);
+      setType(editingTransaction.type);
+      setAccountId(editingTransaction.accountId || accounts[0]?.id || '');
+      setToAccountId(editingTransaction.toAccountId || accounts[1]?.id || accounts[0]?.id || '');
+      setBudgetItemId(editingTransaction.budgetItemId || '');
+      setPersonId(editingTransaction.personId || '');
+      setBusinessId(editingTransaction.businessId || '');
+      setBusinessDrawKind(editingTransaction.businessDrawKind || 'income');
+      setStreamId(editingTransaction.incomeStreamId || '');
+      setSourceId(editingTransaction.incomeSourceId || '');
+      setTaskId(editingTransaction.taskId || '');
+      setNote(editingTransaction.note || '');
+      setDate(editingTransaction.date || getDateKey());
+      setSearch('');
+      setRepeatEnabled(false);
+      setRepeatFrequency('monthly');
+      setRepeatTitle('');
+      setRepeatAutoPost(true);
+      return;
+    }
+
     setAmountStr('');
     setStep(1);
     setType(preset?.type || 'expense');
@@ -114,6 +141,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setBudgetItemId(preset?.budgetItemId || '');
     setPersonId(preset?.personId || '');
     setBusinessId(preset?.businessId || '');
+    setBusinessDrawKind('income');
     setTaskId(preset?.taskId || '');
     setNote(preset?.note || '');
     setDate(getDateKey());
@@ -124,11 +152,11 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setRepeatFrequency('monthly');
     setRepeatTitle('');
     setRepeatAutoPost(true);
-  }, [open, preset, accounts, incomeStreams]);
+  }, [open, preset, editingTransaction, accounts, incomeStreams]);
 
   const amount = parseInt(amountStr || '0', 10) || 0;
   const today = getDateKey();
-  const isFutureSchedule = repeatEnabled && date > today;
+  const isFutureSchedule = !isEditing && repeatEnabled && date > today;
 
   const recentBudgetItems = useMemo(() => {
     const recentOrder = new Map<string, number>();
@@ -153,12 +181,19 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const selectedBudget = budgetItems.find((b) => b.id === budgetItemId);
   const overspendInfo = useMemo(() => {
     if (!selectedBudget || amount <= 0 || isFutureSchedule) return null;
-    const prog = computeBudgetProgress(selectedBudget.plannedAmount, selectedBudget.spentAmount + amount);
+    const prevContribution =
+      editingTransaction && editingTransaction.budgetItemId === selectedBudget.id
+        ? editingTransaction.amount
+        : 0;
+    const prog = computeBudgetProgress(
+      selectedBudget.plannedAmount,
+      Math.max(0, selectedBudget.spentAmount - prevContribution + amount),
+    );
     if (prog.overBy > 0) {
       return { title: selectedBudget.title, overBy: prog.overBy };
     }
     return null;
-  }, [selectedBudget, amount, isFutureSchedule]);
+  }, [selectedBudget, amount, isFutureSchedule, editingTransaction]);
 
   const applyRecurringPreset = (rec: RecurringTransaction) => {
     setAmountStr(String(rec.amount));
@@ -194,6 +229,18 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setNewPersonName('');
   };
 
+  const handleDeleteExisting = async () => {
+    if (!user || !editingTransaction) return;
+    setSaving(true);
+    try {
+      await deleteTransaction(user.uid, editingTransaction);
+      closeAddSheet();
+      pushToast({ message: 'Entry deleted (logged)', tone: 'neutral' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     if (!user || amount <= 0 || !accountId) return;
     setSaving(true);
@@ -202,6 +249,44 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       const selectedBusiness = businesses.find((b) => b.id === businessId);
       const selectedSource = incomeSources.find((s) => s.id === sourceId);
       const resolvedBusinessId = businessId || selectedSource?.businessId || undefined;
+
+      if (editingTransaction) {
+        const res = await updateTransaction(
+          user.uid,
+          editingTransaction,
+          {
+            type,
+            amount,
+            accountId,
+            toAccountId: type === 'transfer' ? toAccountId : undefined,
+            date,
+            budgetItemId: budgetItemId || undefined,
+            personId: personId || undefined,
+            personName: selectedPerson?.name,
+            businessId: resolvedBusinessId,
+            businessName: selectedBusiness?.name,
+            businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
+            taskId: taskId || undefined,
+            incomeStreamId: type === 'income' ? streamId || undefined : undefined,
+            incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+            note: note.trim() || undefined,
+            currency,
+            notificationPrefs: profile?.notificationPrefs,
+          },
+          debts,
+          tasks,
+        );
+        closeAddSheet();
+        pushToast({
+          message:
+            res.overspentBy && res.overspentBy > 0 && res.budgetTitle
+              ? `Entry updated · ${res.budgetTitle} over by ${formatMoney(res.overspentBy, currency)}`
+              : 'Entry updated',
+          tone: res.overspentBy && res.overspentBy > 0 ? 'warning' : 'success',
+        });
+        return;
+      }
+
       const scheduleLabel =
         repeatTitle.trim() ||
         note.trim() ||
@@ -309,24 +394,37 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     }
   };
 
-  const saveLabel = isFutureSchedule
-    ? `Schedule ${formatMoney(amount, currency, { withSymbol: true })}`
-    : repeatEnabled
-      ? `Save & repeat ${formatMoney(amount, currency, { withSymbol: true })}`
-      : `${strings.add.save} ${formatMoney(amount, currency, { withSymbol: true })}`;
+  const saveLabel = isEditing
+    ? 'Save changes'
+    : isFutureSchedule
+      ? `Schedule ${formatMoney(amount, currency, { withSymbol: true })}`
+      : repeatEnabled
+        ? `Save & repeat ${formatMoney(amount, currency, { withSymbol: true })}`
+        : `${strings.add.save} ${formatMoney(amount, currency, { withSymbol: true })}`;
 
   return (
     <BottomSheet
       open={open}
       onClose={closeAddSheet}
-      title={strings.add.title}
+      title={isEditing ? 'Edit entry' : strings.add.title}
       footer={
         <div className="flex items-center gap-2">
+          {isEditing && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleDeleteExisting()}
+              aria-label="Delete entry"
+              className="min-h-[48px] min-w-[48px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
           {step > 1 && (
             <button
               type="button"
               onClick={() => setStep((step - 1) as 1 | 2)}
-              className="min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
+              className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
             >
               Back
             </button>
@@ -358,9 +456,32 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         <div className="text-xs text-slate-500 dark:text-slate-400">
           {currency} · Step {step} of 3
         </div>
-        <div className="mt-1 font-money text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+        <button
+          type="button"
+          onClick={() => setStep(1)}
+          className="mt-1 font-money text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100 hover:text-[#0D7A5F] transition-colors"
+        >
           {formatMoney(amount, currency)}
-        </div>
+        </button>
+        {isEditing && (
+          <div className="mt-1.5 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => setStep(1)}
+              className="text-[11px] font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline"
+            >
+              Edit amount
+            </button>
+            <span className="text-slate-300 dark:text-slate-600">·</span>
+            <button
+              type="button"
+              onClick={() => setStep(2)}
+              className="text-[11px] font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline"
+            >
+              Type: {strings.add.types[type]}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Step 1: Big Numeric Keypad */}
@@ -378,32 +499,32 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               </button>
             ))}
           </div>
-          <div className="mt-3 flex items-center justify-center gap-2">
+          <div className="mt-3 grid grid-cols-4 gap-2">
             {[1000, 5000, 10000, 50000].map((q) => (
               <button
                 key={q}
                 type="button"
                 onClick={() => setAmountStr(String(amount + q))}
-                className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-money text-slate-600 dark:text-slate-300"
+                className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-money text-slate-600 dark:text-slate-300"
               >
                 +{formatMoney(q, currency, { compact: true })}
               </button>
             ))}
           </div>
 
-          {activeRecurringTemplates.length > 0 && (
+          {!isEditing && activeRecurringTemplates.length > 0 && (
             <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800">
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-2 flex items-center gap-1.5">
                 <Repeat className="w-3.5 h-3.5 text-[#0D7A5F]" />
                 Scheduled presets
               </div>
-              <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
                 {activeRecurringTemplates.map((rec) => (
                   <button
                     key={rec.id}
                     type="button"
                     onClick={() => applyRecurringPreset(rec)}
-                    className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+                    className="min-h-[36px] px-3 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
                   >
                     {rec.title} · <span className="font-money">{formatMoney(rec.amount, currency, { compact: true })}</span>
                   </button>
@@ -720,9 +841,11 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             )}
           </div>
 
-          {type === 'transfer' && repeatEnabled && (
+          {type === 'transfer' && (repeatEnabled || isEditing) && (
             <div>
-              <label className="block text-[11px] text-slate-500 mb-1">Start / due date</label>
+              <label className="block text-[11px] text-slate-500 mb-1">
+                {repeatEnabled ? 'Start / due date' : 'Date'}
+              </label>
               <input
                 type="date"
                 value={date}
@@ -748,7 +871,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             >
               <option value="">No task link</option>
               {tasks
-                .filter((t) => t.status !== 'done')
+                .filter((t) => t.status !== 'done' || t.id === taskId)
                 .map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.title}
@@ -758,89 +881,91 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           </div>
 
           {/* Recurring Schedule Toggle & Options */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Repeat className="w-4 h-4 text-[#0D7A5F]" />
-                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Repeat schedule
-                </span>
+          {!isEditing && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Repeat className="w-4 h-4 text-[#0D7A5F]" />
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Repeat schedule
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={repeatEnabled}
+                  onClick={() => setRepeatEnabled((v) => !v)}
+                  className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                    repeatEnabled
+                      ? 'bg-[#0D7A5F] text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {repeatEnabled ? 'On' : 'Off'}
+                </button>
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={repeatEnabled}
-                onClick={() => setRepeatEnabled((v) => !v)}
-                className={`min-h-[32px] px-3 rounded-lg text-xs font-semibold transition-colors ${
-                  repeatEnabled
-                    ? 'bg-[#0D7A5F] text-white'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                {repeatEnabled ? 'On' : 'Off'}
-              </button>
-            </div>
 
-            {repeatEnabled && (
-              <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-                <input
-                  type="text"
-                  value={repeatTitle}
-                  onChange={(e) => setRepeatTitle(e.target.value)}
-                  placeholder="Schedule name (e.g. Monthly rent, Spotify)"
-                  className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
-                />
+              {repeatEnabled && (
+                <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <input
+                    type="text"
+                    value={repeatTitle}
+                    onChange={(e) => setRepeatTitle(e.target.value)}
+                    placeholder="Schedule name (e.g. Monthly rent, Spotify)"
+                    className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+                  />
 
-                <div className="grid grid-cols-4 gap-1.5">
-                  {FREQUENCIES.map((f) => (
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {FREQUENCIES.map((f) => (
+                      <button
+                        key={f.value}
+                        type="button"
+                        onClick={() => setRepeatFrequency(f.value)}
+                        className={`min-h-[36px] rounded-lg border text-xs font-medium ${
+                          repeatFrequency === f.value
+                            ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
                     <button
-                      key={f.value}
                       type="button"
-                      onClick={() => setRepeatFrequency(f.value)}
+                      onClick={() => setRepeatAutoPost(true)}
                       className={`min-h-[36px] rounded-lg border text-xs font-medium ${
-                        repeatFrequency === f.value
+                        repeatAutoPost
                           ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
                           : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                       }`}
                     >
-                      {f.label}
+                      Auto-post on due date
                     </button>
-                  ))}
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => setRepeatAutoPost(false)}
+                      className={`min-h-[36px] rounded-lg border text-xs font-medium ${
+                        !repeatAutoPost
+                          ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Prompt on Home
+                    </button>
+                  </div>
 
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setRepeatAutoPost(true)}
-                    className={`min-h-[36px] rounded-lg border text-xs font-medium ${
-                      repeatAutoPost
-                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Auto-post on due date
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRepeatAutoPost(false)}
-                    className={`min-h-[36px] rounded-lg border text-xs font-medium ${
-                      !repeatAutoPost
-                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Prompt on Home
-                  </button>
+                  {isFutureSchedule && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Starts {date}. Wallet updates on the due date.
+                    </p>
+                  )}
                 </div>
-
-                {isFutureSchedule && (
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Starts {date}. Wallet updates on the due date.
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </BottomSheet>

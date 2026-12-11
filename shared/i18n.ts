@@ -61,6 +61,7 @@ export const strings = {
   },
   tasks: {
     filters: {
+      active: 'Active',
       today: 'Today',
       upcoming: 'Upcoming',
       priority: 'Priority',
@@ -77,6 +78,7 @@ export const strings = {
     businesses: 'Businesses',
     incomeStreams: 'Income streams',
     scheduled: 'Scheduled',
+    logs: 'Activity log',
     reports: 'Email reports',
     notifications: 'Alerts & push',
     referral: 'Invite friends',

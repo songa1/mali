@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { getMonthKey } from '@shared/finance';
-import type { TransactionType } from '@shared/schemas';
+import type { Transaction, TransactionType } from '@shared/schemas';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
@@ -29,7 +29,9 @@ interface UiState {
   setTheme: (theme: ThemePreference) => void;
   addSheetOpen: boolean;
   addSheetPreset: AddSheetPreset | null;
+  editingTransaction: Transaction | null;
   openAddSheet: (preset?: AddSheetPreset) => void;
+  openEditTransaction: (tx: Transaction) => void;
   closeAddSheet: () => void;
   toasts: ToastItem[];
   pushToast: (toast: Omit<ToastItem, 'id'>) => void;
@@ -61,8 +63,10 @@ export const useUiStore = create<UiState>((set) => ({
   },
   addSheetOpen: false,
   addSheetPreset: null,
-  openAddSheet: (preset) => set({ addSheetOpen: true, addSheetPreset: preset ?? null }),
-  closeAddSheet: () => set({ addSheetOpen: false, addSheetPreset: null }),
+  editingTransaction: null,
+  openAddSheet: (preset) => set({ addSheetOpen: true, addSheetPreset: preset ?? null, editingTransaction: null }),
+  openEditTransaction: (tx) => set({ addSheetOpen: true, addSheetPreset: null, editingTransaction: tx }),
+  closeAddSheet: () => set({ addSheetOpen: false, addSheetPreset: null, editingTransaction: null }),
   toasts: [],
   pushToast: (toast) => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
