@@ -1,0 +1,725 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Circle,
+  Flag,
+  Layers,
+  Plus,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import { computeTaskProgress, formatMoney, getDateKey } from '@shared/finance';
+import { strings } from '@shared/i18n';
+import type { Subtask, Task, TaskPriority, TaskStatus } from '@shared/schemas';
+import { BottomSheet } from '../components/BottomSheet';
+import { useMaliUser } from '../hooks/useMaliUser';
+import { attachSpendToTask, deleteTask, makeId, saveTask } from '../lib/maliData';
+import { useUiStore } from '../store/uiStore';
+
+type TaskFilter = 'today' | 'upcoming' | 'priority' | 'association' | 'done';
+
+const PRIORITY_META: Record<TaskPriority, { label: string; cls: string }> = {
+  urgent: { label: 'Urgent', cls: 'text-red-600 dark:text-red-400' },
+  high: { label: 'High', cls: 'text-amber-600 dark:text-amber-400' },
+  med: { label: 'Medium', cls: 'text-slate-600 dark:text-slate-400' },
+  low: { label: 'Low', cls: 'text-slate-400 dark:text-slate-500' },
+};
+
+const PRIORITY_RANK: Record<TaskPriority, number> = {
+  urgent: 0,
+  high: 1,
+  med: 2,
+  low: 3,
+};
+
+export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
+  const { user, profile, tasks, people, businesses, transactions, transactionGroups } = data;
+  const openAddSheet = useUiStore((s) => s.openAddSheet);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const currency = profile?.currency || 'RWF';
+  const today = getDateKey();
+
+  const [filter, setFilter] = useState<TaskFilter>('today');
+  const [search, setSearch] = useState('');
+  const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+
+  // Create form state
+  const [newTitle, setNewTitle] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [newPriority, setNewPriority] = useState<TaskPriority>('med');
+  const [newDue, setNewDue] = useState(today);
+  const [newAssocType, setNewAssocType] = useState<Task['associationType']>('none');
+  const [newAssocId, setNewAssocId] = useState('');
+  const [newAssocLabel, setNewAssocLabel] = useState('');
+  const [newCollabs, setNewCollabs] = useState<string[]>([]);
+
+  // Detail & Spend Prompt state
+  const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
+  const [spendPromptTask, setSpendPromptTask] = useState<Task | null>(null);
+  const [attachTxIds, setAttachTxIds] = useState<string[]>([]);
+  const [attachGroupIds, setAttachGroupIds] = useState<string[]>([]);
+
+  const filteredTasks = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = tasks.filter((t) => {
+      if (q && !t.title.toLowerCase().includes(q) && !(t.associationLabel || '').toLowerCase().includes(q)) {
+        return false;
+      }
+      if (filter === 'done') return t.status === 'done';
+      if (t.status === 'done') return false;
+      if (filter === 'today') return !t.dueDate || t.dueDate <= today;
+      return true;
+    });
+
+    if (filter === 'priority') {
+      return [...list].sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
+    }
+    if (filter === 'upcoming') {
+      return [...list].sort((a, b) => (a.dueDate || '9999-12-31').localeCompare(b.dueDate || '9999-12-31'));
+    }
+    return list;
+  }, [tasks, filter, search, today]);
+
+  const groupedByAssoc = useMemo(() => {
+    const groups = new Map<string, Task[]>();
+    for (const t of filteredTasks) {
+      const key = t.associationLabel || (t.associationType === 'none' ? 'Personal' : t.associationType);
+      const arr = groups.get(key) || [];
+      arr.push(t);
+      groups.set(key, arr);
+    }
+    return Array.from(groups.entries());
+  }, [filteredTasks]);
+
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !newTitle.trim()) return;
+    let label = newAssocLabel.trim();
+    if (newAssocType === 'business' && newAssocId) {
+      label = businesses.find((b) => b.id === newAssocId)?.name || label;
+    } else if (newAssocType === 'person' && newAssocId) {
+      label = people.find((p) => p.id === newAssocId)?.name || label;
+    }
+
+    await saveTask(user.uid, {
+      title: newTitle.trim(),
+      description: newDesc.trim() || undefined,
+      status: 'todo',
+      progress: 0,
+      priority: newPriority,
+      dueDate: newDue || undefined,
+      associationType: newAssocType,
+      associationId: newAssocId || undefined,
+      associationLabel: label || undefined,
+      collaborators: newCollabs,
+      subtasks: [],
+      linkedTransactionIds: [],
+      linkedGroupIds: [],
+      totalSpent: 0,
+    });
+    setNewTitle('');
+    setNewDesc('');
+    setNewCollabs([]);
+    setCreateOpen(false);
+    pushToast({ message: 'Task added', tone: 'success' });
+  };
+
+  const toggleSubtask = async (task: Task, subId: string) => {
+    if (!user) return;
+    const nextSubs: Subtask[] = task.subtasks.map((s) => (s.id === subId ? { ...s, done: !s.done } : s));
+    const nextProgress = computeTaskProgress(nextSubs, task.progress);
+    const updated: Task = { ...task, subtasks: nextSubs, progress: nextProgress };
+    setSelectedTask(updated);
+    await saveTask(user.uid, updated);
+  };
+
+  const addSubtask = async () => {
+    if (!user || !selectedTask || !newSubtaskTitle.trim()) return;
+    const nextSubs: Subtask[] = [
+      ...selectedTask.subtasks,
+      { id: makeId('sub'), title: newSubtaskTitle.trim().slice(0, 120), done: false },
+    ];
+    const nextProgress = computeTaskProgress(nextSubs, selectedTask.progress);
+    const updated: Task = { ...selectedTask, subtasks: nextSubs, progress: nextProgress };
+    setSelectedTask(updated);
+    setNewSubtaskTitle('');
+    await saveTask(user.uid, updated);
+  };
+
+  const handleOpenMarkDone = (task: Task) => {
+    setSelectedTask(null);
+    setAttachTxIds([]);
+    setAttachGroupIds([]);
+    setSpendPromptTask(task);
+  };
+
+  const handleFinishMarkDone = async () => {
+    if (!user || !spendPromptTask) return;
+    const txObjs = transactions.filter((t) => attachTxIds.includes(t.id));
+    const grpObjs = transactionGroups.filter((g) => attachGroupIds.includes(g.id));
+    await attachSpendToTask(user.uid, spendPromptTask, {
+      transactionsToAdd: txObjs,
+      groupsToAdd: grpObjs,
+      markDone: true,
+    });
+    setSpendPromptTask(null);
+    pushToast({ message: 'Task completed', tone: 'success' });
+  };
+
+  const renderTaskCard = (task: Task) => {
+    const pMeta = PRIORITY_META[task.priority];
+    const collabNames = task.collaborators
+      .map((pid) => people.find((p) => p.id === pid)?.name)
+      .filter(Boolean) as string[];
+
+    return (
+      <div
+        key={task.id}
+        className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-4 flex items-start gap-3"
+      >
+        <button
+          type="button"
+          aria-label={task.status === 'done' ? 'Completed' : 'Mark done'}
+          onClick={() => {
+            if (task.status !== 'done') handleOpenMarkDone(task);
+          }}
+          className="mt-0.5 min-h-[32px] min-w-[32px] flex items-center justify-center text-slate-400 hover:text-[#0D7A5F]"
+        >
+          {task.status === 'done' ? (
+            <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+          ) : (
+            <Circle className="w-5 h-5" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSelectedTask(task)}
+          className="flex-1 min-w-0 text-left"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <span
+              className={`text-sm font-semibold ${
+                task.status === 'done'
+                  ? 'line-through text-slate-400'
+                  : 'text-slate-900 dark:text-slate-100'
+              }`}
+            >
+              {task.title}
+            </span>
+            {task.totalSpent > 0 && (
+              <span className="font-money text-xs font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                {formatMoney(task.totalSpent, currency, { compact: true })}
+              </span>
+            )}
+          </div>
+
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+            <span className={`inline-flex items-center gap-1 font-medium ${pMeta.cls}`}>
+              <Flag className="w-3 h-3" />
+              {pMeta.label}
+            </span>
+            {task.dueDate && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{task.dueDate}</span>
+              </>
+            )}
+            {task.associationLabel && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{task.associationLabel}</span>
+              </>
+            )}
+            {collabNames.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>with: {collabNames.join(', ')}</span>
+              </>
+            )}
+          </div>
+
+          {(task.subtasks.length > 0 || task.progress > 0) && (
+            <div className="mt-2.5 flex items-center gap-2">
+              <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div className="h-full bg-[#0D7A5F]" style={{ width: `${task.progress}%` }} />
+              </div>
+              <span className="text-[11px] font-money text-slate-500">{task.progress}%</span>
+            </div>
+          )}
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Header + Search + New Task */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search tasks..."
+            className="w-full min-h-[44px] rounded-xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 pl-9 pr-3 text-sm"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => setCreateOpen(true)}
+          className="min-h-[44px] px-4 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        >
+          <Plus className="w-4 h-4" />
+          {strings.tasks.newTask}
+        </button>
+      </div>
+
+      {/* Filter Tabs */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {(Object.keys(strings.tasks.filters) as TaskFilter[]).map((f) => (
+          <button
+            key={f}
+            type="button"
+            onClick={() => setFilter(f)}
+            className={`min-h-[38px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 ${
+              filter === f
+                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                : 'bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {strings.tasks.filters[f]}
+          </button>
+        ))}
+      </div>
+
+      {/* Tasks List */}
+      {filteredTasks.length === 0 ? (
+        <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
+          <p className="text-sm text-slate-500 dark:text-slate-400">No tasks in this view.</p>
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="mt-3 min-h-[44px] px-5 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium"
+          >
+            {strings.tasks.newTask}
+          </button>
+        </div>
+      ) : filter === 'association' ? (
+        <div className="space-y-5">
+          {groupedByAssoc.map(([label, list]) => (
+            <div key={label} className="space-y-2.5">
+              <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400 px-1">
+                {label} · {list.length}
+              </h3>
+              {list.map(renderTaskCard)}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="space-y-2.5">{filteredTasks.map(renderTaskCard)}</div>
+      )}
+
+      {/* New Task Sheet */}
+      <BottomSheet open={createOpen} onClose={() => setCreateOpen(false)} title={strings.tasks.newTask}>
+        <form onSubmit={handleCreateTask} className="space-y-4">
+          <input
+            type="text"
+            required
+            value={newTitle}
+            onChange={(e) => setNewTitle(e.target.value)}
+            placeholder="Task title"
+            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+          />
+          <textarea
+            rows={2}
+            value={newDesc}
+            onChange={(e) => setNewDesc(e.target.value)}
+            placeholder="Notes (optional)"
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent p-3 text-sm"
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Priority</label>
+              <select
+                value={newPriority}
+                onChange={(e) => setNewPriority(e.target.value as TaskPriority)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="low">Low</option>
+                <option value="med">Medium</option>
+                <option value="high">High</option>
+                <option value="urgent">Urgent</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Due date</label>
+              <input
+                type="date"
+                value={newDue}
+                onChange={(e) => setNewDue(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Association</label>
+              <select
+                value={newAssocType}
+                onChange={(e) => {
+                  setNewAssocType(e.target.value as Task['associationType']);
+                  setNewAssocId('');
+                  setNewAssocLabel('');
+                }}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="none">Personal</option>
+                <option value="business">Business</option>
+                <option value="project">Project</option>
+                <option value="person">Person</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-500 mb-1">Target</label>
+              {newAssocType === 'business' ? (
+                <select
+                  value={newAssocId}
+                  onChange={(e) => setNewAssocId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  <option value="">Select business</option>
+                  {businesses.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              ) : newAssocType === 'person' ? (
+                <select
+                  value={newAssocId}
+                  onChange={(e) => setNewAssocId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  <option value="">Select person</option>
+                  {people.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={newAssocLabel}
+                  onChange={(e) => setNewAssocLabel(e.target.value)}
+                  placeholder="Label (optional)"
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                />
+              )}
+            </div>
+          </div>
+
+          {people.length > 0 && (
+            <div>
+              <div className="text-xs text-slate-500 mb-1.5">With (collaborators)</div>
+              <div className="flex flex-wrap gap-1.5">
+                {people.map((p) => {
+                  const active = newCollabs.includes(p.id);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() =>
+                        setNewCollabs((prev) =>
+                          prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id],
+                        )
+                      }
+                      className={`min-h-[34px] px-2.5 rounded-lg border text-xs ${
+                        active
+                          ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                          : 'border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {p.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+          >
+            Save task
+          </button>
+        </form>
+      </BottomSheet>
+
+      {/* Task Detail Sheet */}
+      <BottomSheet
+        open={!!selectedTask}
+        onClose={() => setSelectedTask(null)}
+        title={selectedTask?.title || ''}
+        footer={
+          selectedTask && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!user) return;
+                  await deleteTask(user.uid, selectedTask.id);
+                  setSelectedTask(null);
+                  pushToast({ message: 'Task deleted', tone: 'neutral' });
+                }}
+                aria-label="Delete task"
+                className="min-h-[46px] min-w-[46px] flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const t = selectedTask;
+                  setSelectedTask(null);
+                  openAddSheet({
+                    type: 'expense',
+                    taskId: t.id,
+                    businessId: t.associationType === 'business' ? t.associationId : undefined,
+                  });
+                }}
+                className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+              >
+                + Spend
+              </button>
+              {selectedTask.status !== 'done' && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenMarkDone(selectedTask)}
+                  className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+                >
+                  Mark done
+                </button>
+              )}
+            </div>
+          )
+        }
+      >
+        {selectedTask && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <select
+                value={selectedTask.status}
+                onChange={async (e) => {
+                  if (!user) return;
+                  const nextStatus = e.target.value as TaskStatus;
+                  const updated = { ...selectedTask, status: nextStatus };
+                  setSelectedTask(updated);
+                  await saveTask(user.uid, updated);
+                }}
+                className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs font-medium"
+              >
+                <option value="todo">To do</option>
+                <option value="doing">Doing</option>
+                <option value="done">Done</option>
+              </select>
+              <span className="font-money font-semibold text-slate-800 dark:text-slate-200">
+                Total spent: {formatMoney(selectedTask.totalSpent, currency, { withSymbol: true })}
+              </span>
+            </div>
+
+            {selectedTask.description && (
+              <p className="text-sm text-slate-600 dark:text-slate-300">{selectedTask.description}</p>
+            )}
+
+            {/* Subtasks */}
+            <div>
+              <div className="text-xs font-semibold text-slate-500 mb-2">
+                Subtasks ({selectedTask.subtasks.filter((s) => s.done).length}/{selectedTask.subtasks.length})
+              </div>
+              <div className="space-y-1.5">
+                {selectedTask.subtasks.map((sub) => (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => void toggleSubtask(selectedTask, sub.id)}
+                    className="w-full flex items-center gap-2.5 py-2 text-left text-sm"
+                  >
+                    <span
+                      className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                        sub.done
+                          ? 'bg-[#0D7A5F] border-[#0D7A5F] text-white'
+                          : 'border-slate-300 dark:border-slate-600'
+                      }`}
+                    >
+                      {sub.done && <Check className="w-3.5 h-3.5" />}
+                    </span>
+                    <span className={sub.done ? 'line-through text-slate-400' : ''}>{sub.title}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 flex gap-2">
+                <input
+                  type="text"
+                  value={newSubtaskTitle}
+                  onChange={(e) => setNewSubtaskTitle(e.target.value)}
+                  placeholder="Add subtask..."
+                  className="flex-1 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => void addSubtask()}
+                  className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium"
+                >
+                  Add
+                </button>
+              </div>
+            </div>
+
+            {/* Linked Spending */}
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+              <div className="text-xs font-semibold text-slate-500">Linked spending</div>
+              {selectedTask.linkedGroupIds.map((gid) => {
+                const grp = transactionGroups.find((g) => g.id === gid);
+                if (!grp) return null;
+                return (
+                  <div
+                    key={gid}
+                    className="flex items-center justify-between text-xs p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <Layers className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                      {grp.name} ({grp.transactionIds.length})
+                    </span>
+                    <span className="font-money font-semibold">{formatMoney(grp.totalAmount, currency)}</span>
+                  </div>
+                );
+              })}
+              {selectedTask.linkedTransactionIds.map((tid) => {
+                const tx = transactions.find((t) => t.id === tid);
+                if (!tx) return null;
+                return (
+                  <div key={tid} className="flex items-center justify-between text-xs py-1">
+                    <span className="text-slate-600 dark:text-slate-400">
+                      {tx.date} · {tx.note || strings.add.types[tx.type]}
+                    </span>
+                    <span className="font-money">{formatMoney(tx.amount, currency)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </BottomSheet>
+
+      {/* Mark Done + "Any spending?" Prompt */}
+      <BottomSheet
+        open={!!spendPromptTask}
+        onClose={() => setSpendPromptTask(null)}
+        title={strings.tasks.markDonePrompt}
+        footer={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!spendPromptTask) return;
+                const t = spendPromptTask;
+                setSpendPromptTask(null);
+                openAddSheet({
+                  type: 'expense',
+                  taskId: t.id,
+                  businessId: t.associationType === 'business' ? t.associationId : undefined,
+                });
+              }}
+              className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+            >
+              New spend
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleFinishMarkDone()}
+              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+            >
+              Complete task
+            </button>
+          </div>
+        }
+      >
+        {spendPromptTask && (
+          <div className="space-y-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Attach any transaction groups or entries for <strong>{spendPromptTask.title}</strong>, or finish directly.
+              {spendPromptTask.associationType === 'business' && (
+                <span className="block mt-1 text-[#0D7A5F] dark:text-emerald-400">
+                  <AlertCircle className="w-3.5 h-3.5 inline mr-1" />
+                  Attached spends count toward {spendPromptTask.associationLabel}.
+                </span>
+              )}
+            </p>
+
+            {transactionGroups.length > 0 && (
+              <div>
+                <div className="text-xs font-medium text-slate-500 mb-1.5">Transaction groups</div>
+                <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                  {transactionGroups.map((g) => {
+                    const checked = attachGroupIds.includes(g.id);
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() =>
+                          setAttachGroupIds((prev) =>
+                            prev.includes(g.id) ? prev.filter((id) => id !== g.id) : [...prev, g.id],
+                          )
+                        }
+                        className={`w-full flex items-center justify-between px-3 py-2 rounded-xl border text-xs ${
+                          checked ? 'border-[#0D7A5F] bg-[#0D7A5F]/10' : 'border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        <span>{g.name}</span>
+                        <span className="font-money font-semibold">{formatMoney(g.totalAmount, currency)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <div className="text-xs font-medium text-slate-500 mb-1.5">Recent entries</div>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {transactions.slice(0, 12).map((tx) => {
+                  const checked = attachTxIds.includes(tx.id);
+                  return (
+                    <button
+                      key={tx.id}
+                      type="button"
+                      onClick={() =>
+                        setAttachTxIds((prev) =>
+                          prev.includes(tx.id) ? prev.filter((id) => id !== tx.id) : [...prev, tx.id],
+                        )
+                      }
+                      className={`w-full flex items-center justify-between px-3 py-2 rounded-xl border text-xs ${
+                        checked ? 'border-[#0D7A5F] bg-[#0D7A5F]/10' : 'border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      <span className="truncate">{tx.date} · {tx.note || strings.add.types[tx.type]}</span>
+                      <span className="font-money font-semibold shrink-0 ml-2">{formatMoney(tx.amount, currency)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+      </BottomSheet>
+    </div>
+  );
+};

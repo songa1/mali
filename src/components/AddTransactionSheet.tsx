@@ -1,0 +1,594 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDownLeft,
+  ArrowLeftRight,
+  ArrowUpRight,
+  Briefcase,
+  Building2,
+  Check,
+  Delete,
+  HandCoins,
+  Plus,
+  Receipt,
+  TrendingUp,
+} from 'lucide-react';
+import { computeBudgetProgress, formatMoney, getDateKey } from '@shared/finance';
+import { strings } from '@shared/i18n';
+import type { TransactionType } from '@shared/schemas';
+import { useMaliUser } from '../hooks/useMaliUser';
+import { deleteTransaction, recordTransaction, savePerson } from '../lib/maliData';
+import { useUiStore } from '../store/uiStore';
+import { BottomSheet } from './BottomSheet';
+
+const TX_TYPES: Array<{
+  type: TransactionType;
+  label: string;
+  icon: React.FC<{ className?: string }>;
+}> = [
+  { type: 'expense', label: strings.add.types.expense, icon: Receipt },
+  { type: 'income', label: strings.add.types.income, icon: TrendingUp },
+  { type: 'debt_borrowed', label: strings.add.types.debt_borrowed, icon: ArrowDownLeft },
+  { type: 'debt_payment', label: strings.add.types.debt_payment, icon: ArrowUpRight },
+  { type: 'lent', label: strings.add.types.lent, icon: HandCoins },
+  { type: 'lent_repayment', label: strings.add.types.lent_repayment, icon: Check },
+  { type: 'business_investment', label: strings.add.types.business_investment, icon: Briefcase },
+  { type: 'business_draw', label: strings.add.types.business_draw, icon: Building2 },
+  { type: 'transfer', label: strings.add.types.transfer, icon: ArrowLeftRight },
+];
+
+export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
+  const { user, profile, accounts, budgetItems, people, businesses, incomeStreams, incomeSources, debts, tasks, transactions } = data;
+  const open = useUiStore((s) => s.addSheetOpen);
+  const preset = useUiStore((s) => s.addSheetPreset);
+  const closeAddSheet = useUiStore((s) => s.closeAddSheet);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  const currency = profile?.currency || 'RWF';
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [amountStr, setAmountStr] = useState('');
+  const [type, setType] = useState<TransactionType>('expense');
+  const [accountId, setAccountId] = useState('');
+  const [toAccountId, setToAccountId] = useState('');
+  const [budgetItemId, setBudgetItemId] = useState('');
+  const [personId, setPersonId] = useState('');
+  const [businessId, setBusinessId] = useState('');
+  const [businessDrawKind, setBusinessDrawKind] = useState<'income' | 'loan'>('income');
+  const [streamId, setStreamId] = useState('');
+  const [sourceId, setSourceId] = useState('');
+  const [taskId, setTaskId] = useState('');
+  const [date, setDate] = useState(getDateKey());
+  const [note, setNote] = useState('');
+  const [search, setSearch] = useState('');
+  const [newPersonName, setNewPersonName] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setAmountStr('');
+    setStep(1);
+    setType(preset?.type || 'expense');
+    setAccountId(accounts[0]?.id || '');
+    setToAccountId(accounts[1]?.id || accounts[0]?.id || '');
+    setBudgetItemId(preset?.budgetItemId || '');
+    setPersonId(preset?.personId || '');
+    setBusinessId(preset?.businessId || '');
+    setTaskId(preset?.taskId || '');
+    setNote(preset?.note || '');
+    setDate(getDateKey());
+    setSearch('');
+    setStreamId(incomeStreams[0]?.id || '');
+    setSourceId('');
+  }, [open, preset, accounts, incomeStreams]);
+
+  const amount = parseInt(amountStr || '0', 10) || 0;
+
+  const recentBudgetItems = useMemo(() => {
+    const recentOrder = new Map<string, number>();
+    transactions.forEach((tx, idx) => {
+      if (tx.budgetItemId && !recentOrder.has(tx.budgetItemId)) recentOrder.set(tx.budgetItemId, idx);
+    });
+    return [...budgetItems]
+      .filter((b) =>
+        type === 'business_investment'
+          ? b.category === 'investments'
+          : b.category !== 'debts' && b.category !== 'receivables',
+      )
+      .filter((b) => b.title.toLowerCase().includes(search.toLowerCase()))
+      .sort((a, b) => (recentOrder.get(a.id) ?? 999) - (recentOrder.get(b.id) ?? 999));
+  }, [budgetItems, transactions, search, type]);
+
+  const selectedBudget = budgetItems.find((b) => b.id === budgetItemId);
+  const overspendInfo = useMemo(() => {
+    if (!selectedBudget || amount <= 0) return null;
+    const prog = computeBudgetProgress(selectedBudget.plannedAmount, selectedBudget.spentAmount + amount);
+    if (prog.overBy > 0) {
+      return { title: selectedBudget.title, overBy: prog.overBy };
+    }
+    return null;
+  }, [selectedBudget, amount]);
+
+  const pressKey = (k: string) => {
+    if (k === 'back') {
+      setAmountStr((s) => s.slice(0, -1));
+      return;
+    }
+    if (amountStr.length >= 10) return;
+    if (amountStr === '' && (k === '0' || k === '000')) return;
+    setAmountStr((s) => s + k);
+  };
+
+  const handleQuickAddPerson = async () => {
+    if (!user || !newPersonName.trim()) return;
+    const p = await savePerson(user.uid, { name: newPersonName.trim() });
+    setPersonId(p.id);
+    setNewPersonName('');
+  };
+
+  const handleSave = async () => {
+    if (!user || amount <= 0 || !accountId) return;
+    setSaving(true);
+    try {
+      const selectedPerson = people.find((p) => p.id === personId);
+      const selectedBusiness = businesses.find((b) => b.id === businessId);
+      const selectedSource = incomeSources.find((s) => s.id === sourceId);
+
+      const res = await recordTransaction(
+        user.uid,
+        {
+          type,
+          amount,
+          accountId,
+          toAccountId: type === 'transfer' ? toAccountId : undefined,
+          date,
+          budgetItemId: budgetItemId || undefined,
+          personId: personId || undefined,
+          personName: selectedPerson?.name,
+          businessId: businessId || selectedSource?.businessId || undefined,
+          businessName: selectedBusiness?.name,
+          businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
+          taskId: taskId || undefined,
+          incomeStreamId: type === 'income' ? streamId || undefined : undefined,
+          incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+          note: note.trim() || undefined,
+          currency,
+          notificationPrefs: profile?.notificationPrefs,
+        },
+        debts,
+        tasks,
+      );
+
+      closeAddSheet();
+      const msg =
+        res.budgetTitle && res.budgetRemaining !== undefined
+          ? res.budgetRemaining >= 0
+            ? `${res.budgetTitle}: ${formatMoney(res.budgetRemaining, currency)} left`
+            : `${res.budgetTitle}: ${formatMoney(Math.abs(res.budgetRemaining), currency)} over`
+          : `Saved ${formatMoney(amount, currency, { withSymbol: true })}`;
+
+      pushToast({
+        message: msg,
+        tone: res.overspentBy && res.overspentBy > 0 ? 'warning' : 'success',
+        undoLabel: 'Undo',
+        onUndo: async () => {
+          await deleteTransaction(user.uid, res.transaction);
+          pushToast({ message: 'Entry removed', tone: 'neutral' });
+        },
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <BottomSheet
+      open={open}
+      onClose={closeAddSheet}
+      title={strings.add.title}
+      footer={
+        <div className="flex items-center gap-2">
+          {step > 1 && (
+            <button
+              type="button"
+              onClick={() => setStep((step - 1) as 1 | 2)}
+              className="min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
+            >
+              Back
+            </button>
+          )}
+          {step < 3 ? (
+            <button
+              type="button"
+              disabled={step === 1 && amount <= 0}
+              onClick={() => setStep((step + 1) as 2 | 3)}
+              className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold transition-colors"
+            >
+              Continue
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={saving || amount <= 0 || !accountId}
+              onClick={handleSave}
+              className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold transition-colors"
+            >
+              {saving ? 'Saving...' : `${strings.add.save} ${formatMoney(amount, currency, { withSymbol: true })}`}
+            </button>
+          )}
+        </div>
+      }
+    >
+      {/* Amount Display */}
+      <div className="text-center pb-4 border-b border-slate-100 dark:border-slate-800">
+        <div className="text-xs text-slate-500 dark:text-slate-400">
+          {currency} · Step {step} of 3
+        </div>
+        <div className="mt-1 font-money text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+          {formatMoney(amount, currency)}
+        </div>
+      </div>
+
+      {/* Step 1: Big Numeric Keypad */}
+      {step === 1 && (
+        <div className="mt-4">
+          <div className="grid grid-cols-3 gap-2">
+            {['1', '2', '3', '4', '5', '6', '7', '8', '9', '000', '0', 'back'].map((k) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => pressKey(k)}
+                className="min-h-[54px] rounded-xl bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 active:scale-[0.97] text-lg font-semibold font-money text-slate-900 dark:text-slate-100 flex items-center justify-center transition-transform"
+              >
+                {k === 'back' ? <Delete className="w-5 h-5" /> : k}
+              </button>
+            ))}
+          </div>
+          <div className="mt-3 flex items-center justify-center gap-2">
+            {[1000, 5000, 10000, 50000].map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => setAmountStr(String(amount + q))}
+                className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-money text-slate-600 dark:text-slate-300"
+              >
+                +{formatMoney(q, currency, { compact: true })}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Step 2: Transaction Type Grid */}
+      {step === 2 && (
+        <div className="mt-4 grid grid-cols-3 gap-2">
+          {TX_TYPES.map((item) => {
+            const Icon = item.icon;
+            const active = type === item.type;
+            return (
+              <button
+                key={item.type}
+                type="button"
+                onClick={() => {
+                  setType(item.type);
+                  setStep(3);
+                }}
+                className={`min-h-[72px] rounded-xl border p-2.5 flex flex-col items-center justify-center gap-1.5 text-center transition-colors ${
+                  active
+                    ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                }`}
+              >
+                <Icon className="w-5 h-5" />
+                <span className="text-xs font-medium whitespace-nowrap">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Step 3: Target & Account */}
+      {step === 3 && (
+        <div className="mt-4 space-y-4">
+          {/* Expense / Investment budget target */}
+          {(type === 'expense' || type === 'business_investment') && (
+            <div>
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search budget item..."
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm mb-2.5"
+              />
+              <div className="flex flex-wrap gap-2 max-h-36 overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => setBudgetItemId('')}
+                  className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
+                    budgetItemId === ''
+                      ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Unbudgeted
+                </button>
+                {recentBudgetItems.map((bi) => (
+                  <button
+                    key={bi.id}
+                    type="button"
+                    onClick={() => {
+                      setBudgetItemId(bi.id);
+                      if (bi.businessId) setBusinessId(bi.businessId);
+                    }}
+                    className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
+                      budgetItemId === bi.id
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {bi.title}
+                  </button>
+                ))}
+              </div>
+              {overspendInfo && (
+                <div className="mt-2.5 flex items-center gap-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {overspendInfo.title} goes over by {formatMoney(overspendInfo.overBy, currency)}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Income stream & source */}
+          {type === 'income' && (
+            <div className="space-y-3">
+              <div>
+                <div className="text-xs font-medium text-slate-500 mb-1.5">Income stream</div>
+                <div className="flex flex-wrap gap-2">
+                  {incomeStreams.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        setStreamId(s.id);
+                        setSourceId('');
+                      }}
+                      className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
+                        streamId === s.id
+                          ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                          : 'border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {s.name}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStreamId('');
+                      setSourceId('');
+                    }}
+                    className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
+                      streamId === ''
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    Other
+                  </button>
+                </div>
+              </div>
+              {streamId && incomeSources.some((src) => src.streamId === streamId) && (
+                <div>
+                  <div className="text-xs font-medium text-slate-500 mb-1.5">Source</div>
+                  <div className="flex flex-wrap gap-2">
+                    {incomeSources
+                      .filter((src) => src.streamId === streamId)
+                      .map((src) => (
+                        <button
+                          key={src.id}
+                          type="button"
+                          onClick={() => setSourceId(src.id)}
+                          className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
+                            sourceId === src.id
+                              ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                              : 'border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {src.name}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Debt / Receivable person */}
+          {(type === 'debt_borrowed' ||
+            type === 'debt_payment' ||
+            type === 'lent' ||
+            type === 'lent_repayment') && (
+            <div className="space-y-2.5">
+              <div className="text-xs font-medium text-slate-500">Person</div>
+              <div className="flex flex-wrap gap-2">
+                {people.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setPersonId(p.id)}
+                    className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
+                      personId === p.id
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={newPersonName}
+                  onChange={(e) => setNewPersonName(e.target.value)}
+                  placeholder="New person name"
+                  className="flex-1 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={handleQuickAddPerson}
+                  className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add
+                </button>
+              </div>
+              {/* Open business loans selectable during debt_payment */}
+              {type === 'debt_payment' &&
+                debts
+                  .filter((d) => d.direction === 'iOwe' && d.status === 'open' && d.businessId)
+                  .map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => {
+                        setBusinessId(d.businessId || '');
+                        setPersonId('');
+                      }}
+                      className={`w-full text-left px-3 py-2 rounded-xl border text-xs ${
+                        businessId === d.businessId
+                          ? 'border-[#0D7A5F] bg-[#0D7A5F]/10'
+                          : 'border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {d.personName} · {formatMoney(d.remainingBalance, currency)} left
+                    </button>
+                  ))}
+            </div>
+          )}
+
+          {/* Business selector for biz in / out */}
+          {(type === 'business_investment' || type === 'business_draw') && (
+            <div className="space-y-3">
+              <div className="text-xs font-medium text-slate-500">Business</div>
+              <div className="flex flex-wrap gap-2">
+                {businesses.map((b) => (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => setBusinessId(b.id)}
+                    className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
+                      businessId === b.id
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {b.name}
+                  </button>
+                ))}
+              </div>
+              {type === 'business_draw' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBusinessDrawKind('income')}
+                    className={`min-h-[42px] rounded-xl border text-xs font-medium ${
+                      businessDrawKind === 'income'
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    Profit / Income
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBusinessDrawKind('loan')}
+                    className={`min-h-[42px] rounded-xl border text-xs font-medium ${
+                      businessDrawKind === 'loan'
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    Loan to me
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Account & Date */}
+          <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div>
+              <label className="block text-[11px] text-slate-500 mb-1">
+                {type === 'transfer' ? 'From wallet' : 'Wallet'}
+              </label>
+              <select
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                {accounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} ({formatMoney(a.currentBalance, currency, { compact: true })})
+                  </option>
+                ))}
+              </select>
+            </div>
+            {type === 'transfer' ? (
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">To wallet</label>
+                <select
+                  value={toAccountId}
+                  onChange={(e) => setToAccountId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-[11px] text-slate-500 mb-1">Date</label>
+                <input
+                  type="date"
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Note & Optional Task */}
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Note (optional)"
+              className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+            />
+            <select
+              value={taskId}
+              onChange={(e) => setTaskId(e.target.value)}
+              className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+            >
+              <option value="">No task link</option>
+              {tasks
+                .filter((t) => t.status !== 'done')
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.title}
+                  </option>
+                ))}
+            </select>
+          </div>
+        </div>
+      )}
+    </BottomSheet>
+  );
+};

@@ -1,0 +1,412 @@
+import React, { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowDownRight, ArrowUpRight, Download, Mail } from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  Cell,
+  Line,
+  LineChart,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  computeBusinessPosition,
+  formatMoney,
+  formatMonthLabel,
+  getMonthKey,
+  shiftMonth,
+} from '@shared/finance';
+import { useMaliUser } from '../hooks/useMaliUser';
+import { auth } from '../lib/firebase';
+import { useUiStore } from '../store/uiStore';
+
+const PIE_COLORS = ['#0D7A5F', '#0284C7', '#D97706', '#7C3AED', '#DC2626', '#64748B'];
+
+export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
+  const {
+    profile,
+    transactions,
+    budgetItems,
+    incomeStreams,
+    debts,
+    businesses,
+    tasks,
+    transactionGroups,
+  } = data;
+
+  const activeMonth = useUiStore((s) => s.activeMonth);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const currency = profile?.currency || 'RWF';
+
+  const [scope, setScope] = useState<'month' | 'year'>('month');
+  const [sendingReport, setSendingReport] = useState(false);
+
+  const selectedYear = activeMonth.slice(0, 4);
+  const prevMonth = shiftMonth(activeMonth, -1);
+
+  const periodTxs = useMemo(() => {
+    return transactions.filter((t) =>
+      scope === 'month' ? t.month === activeMonth : t.month.startsWith(selectedYear),
+    );
+  }, [transactions, scope, activeMonth, selectedYear]);
+
+  const prevPeriodTxs = useMemo(() => {
+    const prevYear = String(Number(selectedYear) - 1);
+    return transactions.filter((t) =>
+      scope === 'month' ? t.month === prevMonth : t.month.startsWith(prevYear),
+    );
+  }, [transactions, scope, prevMonth, selectedYear]);
+
+  const headlines = useMemo(() => {
+    const calc = (list: typeof transactions) => {
+      const earned = list
+        .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
+        .reduce((a, t) => a + t.amount, 0);
+      const spent = list
+        .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+        .reduce((a, t) => a + t.amount, 0);
+      return { earned, spent, net: earned - spent };
+    };
+    const curr = calc(periodTxs);
+    const prev = calc(prevPeriodTxs);
+    return {
+      curr,
+      deltaEarned: curr.earned - prev.earned,
+      deltaSpent: curr.spent - prev.spent,
+      deltaNet: curr.net - prev.net,
+    };
+  }, [periodTxs, prevPeriodTxs]);
+
+  const incomeChart = useMemo(() => {
+    const mult = scope === 'year' ? 12 : 1;
+    return incomeStreams.map((s) => {
+      const actual = periodTxs
+        .filter((t) => t.type === 'income' && t.incomeStreamId === s.id)
+        .reduce((a, t) => a + t.amount, 0);
+      return {
+        name: s.name,
+        planned: s.expectedAmount * mult,
+        actual,
+        shortfall: Math.max(0, s.expectedAmount * mult - actual),
+      };
+    });
+  }, [incomeStreams, periodTxs, scope]);
+
+  const categoryBreakdown = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const tx of periodTxs) {
+      if (tx.type !== 'expense' && tx.type !== 'business_investment') continue;
+      const bi = budgetItems.find((b) => b.id === tx.budgetItemId);
+      const label = bi ? bi.category : tx.type === 'business_investment' ? 'investments' : 'other';
+      map.set(label, (map.get(label) || 0) + tx.amount);
+    }
+    return Array.from(map.entries()).map(([name, value]) => ({ name, value }));
+  }, [periodTxs, budgetItems]);
+
+  const cashFlowTrend = useMemo(() => {
+    const months = [-4, -3, -2, -1, 0].map((d) => shiftMonth(getMonthKey(), d));
+    return months.map((m) => {
+      const mTxs = transactions.filter((t) => t.month === m);
+      const inAmt = mTxs.filter((t) => t.type === 'income').reduce((a, t) => a + t.amount, 0);
+      const outAmt = mTxs
+        .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+        .reduce((a, t) => a + t.amount, 0);
+      return { month: formatMonthLabel(m), earned: inAmt, spent: outAmt };
+    });
+  }, [transactions]);
+
+  const debtSummary = useMemo(() => {
+    const iOwe = debts.filter((d) => d.direction === 'iOwe').reduce((a, d) => a + d.remainingBalance, 0);
+    const theyOwe = debts.filter((d) => d.direction === 'theyOwe').reduce((a, d) => a + d.remainingBalance, 0);
+    const paid = periodTxs.filter((t) => t.type === 'debt_payment').reduce((a, t) => a + t.amount, 0);
+    return { iOwe, theyOwe, paid };
+  }, [debts, periodTxs]);
+
+  const exportCsv = () => {
+    const header = 'date,type,amount,accountId,note,businessId,taskId\n';
+    const rows = periodTxs
+      .map((t) =>
+        [t.date, t.type, t.amount, t.accountId, JSON.stringify(t.note || ''), t.businessId || '', t.taskId || ''].join(','),
+      )
+      .join('\n');
+    const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mali-${scope === 'month' ? activeMonth : selectedYear}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSendEmailReport = async () => {
+    const workerUrl = import.meta.env.VITE_WORKER_URL;
+    setSendingReport(true);
+    try {
+      if (!workerUrl) {
+        pushToast({
+          message: 'Worker URL not configured — downloaded CSV instead',
+          tone: 'neutral',
+        });
+        exportCsv();
+        return;
+      }
+      const token = await auth.currentUser?.getIdToken();
+      const overBudgetItems = budgetItems
+        .map((b) => ({ title: b.title, overBy: Math.max(0, b.spentAmount - b.plannedAmount) }))
+        .filter((b) => b.overBy > 0)
+        .map((b) => ({ title: b.title, overBy: formatMoney(b.overBy, currency, { withSymbol: true }) }));
+
+      const missedIncome = incomeChart
+        .filter((i) => i.shortfall > 0)
+        .map((i) => ({ streamName: i.name, expected: formatMoney(i.shortfall, currency, { withSymbol: true }) }));
+
+      const outstandingDebts = debts
+        .filter((d) => d.status === 'open' && d.direction === 'iOwe')
+        .slice(0, 10)
+        .map((d) => ({ personName: d.personName, remaining: formatMoney(d.remainingBalance, currency, { withSymbol: true }) }));
+
+      const res = await fetch(`${workerUrl}/api/reports/send-now`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          month: activeMonth,
+          name: profile?.name,
+          currency,
+          earned: formatMoney(headlines.curr.earned, currency, { withSymbol: true }),
+          spent: formatMoney(headlines.curr.spent, currency, { withSymbol: true }),
+          net: formatMoney(headlines.curr.net, currency, { withSymbol: true, signed: true }),
+          overBudgetItems,
+          missedIncome,
+          outstandingDebts,
+        }),
+      });
+      if (!res.ok) throw new Error('Failed to queue email report');
+      pushToast({ message: 'Report email queued', tone: 'success' });
+    } catch {
+      pushToast({ message: 'Could not reach report worker', tone: 'error' });
+    } finally {
+      setSendingReport(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Reports</h1>
+          <p className="text-xs text-slate-500">
+            {scope === 'month' ? formatMonthLabel(activeMonth) : selectedYear}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="inline-flex rounded-xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-1">
+            {(['month', 'year'] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setScope(s)}
+                className={`min-h-[34px] px-3 rounded-lg text-xs font-medium capitalize ${
+                  scope === s ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900' : 'text-slate-500'
+                }`}
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={exportCsv}
+            className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5" /> CSV
+          </button>
+          <button
+            type="button"
+            disabled={sendingReport}
+            onClick={() => void handleSendEmailReport()}
+            className="min-h-[40px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center gap-1.5"
+          >
+            <Mail className="w-3.5 h-3.5" /> Email me
+          </button>
+        </div>
+      </div>
+
+      {/* Three Headline Numbers */}
+      <div className="grid grid-cols-3 gap-3">
+        {[
+          { label: 'Earned', val: headlines.curr.earned, delta: headlines.deltaEarned, goodUp: true },
+          { label: 'Spent', val: headlines.curr.spent, delta: headlines.deltaSpent, goodUp: false },
+          { label: 'Net', val: headlines.curr.net, delta: headlines.deltaNet, goodUp: true },
+        ].map((h) => {
+          const isGood = h.goodUp ? h.delta >= 0 : h.delta <= 0;
+          return (
+            <div
+              key={h.label}
+              className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-4"
+            >
+              <div className="text-xs text-slate-500">{h.label}</div>
+              <div className="mt-1 font-money text-lg md:text-2xl font-bold text-slate-900 dark:text-slate-100">
+                {formatMoney(h.val, currency, { compact: true })}
+              </div>
+              <div
+                className={`mt-1 inline-flex items-center gap-0.5 text-[11px] font-money ${
+                  isGood ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {h.delta >= 0 ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                {formatMoney(Math.abs(h.delta), currency, { compact: true })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Income Planned vs Actual + Category Donut */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+          <h2 className="text-sm font-semibold mb-3">Income: planned vs actual</h2>
+          <div className="h-52">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={incomeChart}>
+                <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                <YAxis tick={{ fontSize: 11 }} width={48} />
+                <Tooltip formatter={(v) => formatMoney(Number(v ?? 0), currency)} />
+                <Bar dataKey="planned" fill="#CBD5E1" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="actual" fill="#0D7A5F" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+          {incomeChart.some((i) => i.shortfall > 0) && (
+            <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1 text-xs">
+              {incomeChart
+                .filter((i) => i.shortfall > 0)
+                .map((i) => (
+                  <div key={i.name} className="flex justify-between text-red-600 dark:text-red-400">
+                    <span>{i.name} shortfall</span>
+                    <span className="font-money font-semibold">{formatMoney(i.shortfall, currency)}</span>
+                  </div>
+                ))}
+            </div>
+          )}
+        </section>
+
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+          <h2 className="text-sm font-semibold mb-3">Spending by category</h2>
+          {categoryBreakdown.length === 0 ? (
+            <div className="h-52 flex items-center justify-center text-xs text-slate-400">No spending yet.</div>
+          ) : (
+            <div className="grid grid-cols-2 items-center gap-3">
+              <div className="h-48">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie data={categoryBreakdown} dataKey="value" nameKey="name" innerRadius={42} outerRadius={72}>
+                      {categoryBreakdown.map((_, idx) => (
+                        <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip formatter={(v) => formatMoney(Number(v ?? 0), currency)} />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="space-y-2 text-xs">
+                {categoryBreakdown.map((c, idx) => (
+                  <div key={c.name} className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 capitalize truncate">
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm shrink-0"
+                        style={{ backgroundColor: PIE_COLORS[idx % PIE_COLORS.length] }}
+                      />
+                      {c.name}
+                    </span>
+                    <span className="font-money font-medium">{formatMoney(c.value, currency, { compact: true })}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* Cash Flow Trend */}
+      <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+        <h2 className="text-sm font-semibold mb-3">Cash flow trend</h2>
+        <div className="h-52">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={cashFlowTrend}>
+              <XAxis dataKey="month" tick={{ fontSize: 11 }} />
+              <YAxis tick={{ fontSize: 11 }} width={48} />
+              <Tooltip formatter={(v) => formatMoney(Number(v ?? 0), currency)} />
+              <Line type="monotone" dataKey="earned" stroke="#0D7A5F" strokeWidth={2} dot={{ r: 3 }} />
+              <Line type="monotone" dataKey="spent" stroke="#DC2626" strokeWidth={2} dot={{ r: 3 }} />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      </section>
+
+      {/* Debts, Businesses & Task Costs */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-2">
+          <h2 className="text-sm font-semibold">Debts</h2>
+          <div className="flex justify-between text-xs">
+            <span className="text-slate-500">I owe</span>
+            <span className="font-money font-semibold text-red-600">{formatMoney(debtSummary.iOwe, currency)}</span>
+          </div>
+          <div className="flex justify-between text-xs">
+            <span className="text-slate-500">Owed to me</span>
+            <span className="font-money font-semibold text-emerald-600">{formatMoney(debtSummary.theyOwe, currency)}</span>
+          </div>
+          <div className="flex justify-between text-xs">
+            <span className="text-slate-500">Paid this period</span>
+            <span className="font-money font-semibold">{formatMoney(debtSummary.paid, currency)}</span>
+          </div>
+        </section>
+
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-2">
+          <h2 className="text-sm font-semibold">Businesses</h2>
+          {businesses.length === 0 ? (
+            <p className="text-xs text-slate-400">No businesses yet.</p>
+          ) : (
+            businesses.map((b) => {
+              const pos = computeBusinessPosition(b.id, transactions, debts);
+              return (
+                <Link key={b.id} to={`/business/${b.id}`} className="flex justify-between text-xs hover:underline">
+                  <span className="font-medium">{b.name}</span>
+                  <span className={`font-money font-semibold ${pos.inProfit ? 'text-emerald-600' : 'text-slate-600 dark:text-slate-300'}`}>
+                    {formatMoney(pos.netPosition, currency, { compact: true, signed: true })}
+                  </span>
+                </Link>
+              );
+            })
+          )}
+        </section>
+
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-2">
+          <h2 className="text-sm font-semibold">Task & group spend</h2>
+          {transactionGroups.slice(0, 4).map((g) => (
+            <div key={g.id} className="flex justify-between text-xs">
+              <span className="truncate">{g.name}</span>
+              <span className="font-money font-semibold">{formatMoney(g.totalAmount, currency, { compact: true })}</span>
+            </div>
+          ))}
+          {tasks
+            .filter((t) => t.totalSpent > 0)
+            .slice(0, 3)
+            .map((t) => (
+              <div key={t.id} className="flex justify-between text-xs text-slate-500">
+                <span className="truncate">{t.title}</span>
+                <span className="font-money">{formatMoney(t.totalSpent, currency, { compact: true })}</span>
+              </div>
+            ))}
+        </section>
+      </div>
+    </div>
+  );
+};

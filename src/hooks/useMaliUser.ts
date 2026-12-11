@@ -1,0 +1,217 @@
+import { useEffect, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getCountFromServer,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  where,
+} from 'firebase/firestore';
+import type {
+  Account,
+  BudgetItem,
+  Business,
+  Debt,
+  ExpectedIncomeEvent,
+  IncomeSource,
+  IncomeStream,
+  NotificationItem,
+  Person,
+  Task,
+  Transaction,
+  TransactionGroup,
+  UserProfile,
+} from '@shared/schemas';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { ensureUserProfile, syncDueIncomeEvents } from '../lib/maliData';
+import { useUiStore } from '../store/uiStore';
+
+export interface MaliUserData {
+  authReady: boolean;
+  user: User | null;
+  profile: UserProfile | null;
+  profileLoading: boolean;
+  accounts: Account[];
+  people: Person[];
+  businesses: Business[];
+  incomeStreams: IncomeStream[];
+  incomeSources: IncomeSource[];
+  budgetItems: BudgetItem[];
+  debts: Debt[];
+  transactions: Transaction[];
+  transactionGroups: TransactionGroup[];
+  tasks: Task[];
+  expectedIncomeEvents: ExpectedIncomeEvent[];
+  notifications: NotificationItem[];
+  referralCount: number;
+}
+
+export function useMaliUser(): MaliUserData {
+  const activeMonth = useUiStore((s) => s.activeMonth);
+  const capturedReferral = useUiStore((s) => s.capturedReferral);
+  const setCapturedReferral = useUiStore((s) => s.setCapturedReferral);
+
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [people, setPeople] = useState<Person[]>([]);
+  const [businesses, setBusinesses] = useState<Business[]>([]);
+  const [incomeStreams, setIncomeStreams] = useState<IncomeStream[]>([]);
+  const [incomeSources, setIncomeSources] = useState<IncomeSource[]>([]);
+  const [budgetItems, setBudgetItems] = useState<BudgetItem[]>([]);
+  const [debts, setDebts] = useState<Debt[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [transactionGroups, setTransactionGroups] = useState<TransactionGroup[]>([]);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [expectedIncomeEvents, setExpectedIncomeEvents] = useState<ExpectedIncomeEvent[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [referralCount, setReferralCount] = useState(0);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (nextUser) {
+        setProfileLoading(true);
+        try {
+          await ensureUserProfile({
+            uid: nextUser.uid,
+            name: nextUser.displayName || 'Mali User',
+            email: nextUser.email || '',
+            referredBy: capturedReferral,
+          });
+          if (capturedReferral) setCapturedReferral(null);
+        } finally {
+          setProfileLoading(false);
+        }
+      } else {
+        setProfile(null);
+        setAccounts([]);
+        setPeople([]);
+        setBusinesses([]);
+        setIncomeStreams([]);
+        setIncomeSources([]);
+        setBudgetItems([]);
+        setDebts([]);
+        setTransactions([]);
+        setTransactionGroups([]);
+        setTasks([]);
+        setExpectedIncomeEvents([]);
+        setNotifications([]);
+        setReferralCount(0);
+      }
+    });
+    return unsub;
+  }, [capturedReferral, setCapturedReferral]);
+
+  const uid = user?.uid;
+
+  useEffect(() => {
+    if (!authReady || !uid) return;
+
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      onSnapshot(
+        doc(db, 'users', uid),
+        (snap) => {
+          if (snap.exists()) setProfile(snap.data() as UserProfile);
+        },
+        (err) => handleFirestoreError(err, OperationType.GET, `users/${uid}`),
+      ),
+    );
+
+    const watchCollection = <T,>(
+      colName: string,
+      setter: (items: T[]) => void,
+      max = 200,
+      extraOrder?: string,
+    ) => {
+      const path = `users/${uid}/${colName}`;
+      const q = extraOrder
+        ? query(collection(db, 'users', uid, colName), where('ownerId', '==', uid), orderBy(extraOrder, 'desc'), limit(max))
+        : query(collection(db, 'users', uid, colName), where('ownerId', '==', uid), limit(max));
+      unsubs.push(
+        onSnapshot(
+          q,
+          (snap) => setter(snap.docs.map((d) => d.data() as T)),
+          (err) => handleFirestoreError(err, OperationType.LIST, path),
+        ),
+      );
+    };
+
+    watchCollection<Account>('accounts', setAccounts, 30);
+    watchCollection<Person>('people', setPeople, 150);
+    watchCollection<Business>('businesses', setBusinesses, 50);
+    watchCollection<IncomeStream>('incomeStreams', setIncomeStreams, 50);
+    watchCollection<IncomeSource>('incomeSources', setIncomeSources, 100);
+    watchCollection<Debt>('debts', setDebts, 150);
+    watchCollection<Transaction>('transactions', setTransactions, 250, 'date');
+    watchCollection<TransactionGroup>('transactionGroups', setTransactionGroups, 100);
+    watchCollection<Task>('tasks', setTasks, 150);
+    watchCollection<ExpectedIncomeEvent>('expectedIncomeEvents', setExpectedIncomeEvents, 50);
+    watchCollection<NotificationItem>('notifications', setNotifications, 50);
+
+    // One-time referral count (zero PII)
+    getCountFromServer(collection(db, 'users', uid, 'referralEvents'))
+      .then((snap) => setReferralCount(snap.data().count))
+      .catch(() => setReferralCount(0));
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [authReady, uid]);
+
+  // Active month budget items subscription
+  useEffect(() => {
+    if (!authReady || !uid || !activeMonth) return;
+    const path = `users/${uid}/months/${activeMonth}/budgetItems`;
+    const q = query(
+      collection(db, 'users', uid, 'months', activeMonth, 'budgetItems'),
+      where('ownerId', '==', uid),
+      limit(150),
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as BudgetItem);
+        list.sort((a, b) => a.sortOrder - b.sortOrder);
+        setBudgetItems(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, path),
+    );
+    return unsub;
+  }, [authReady, uid, activeMonth]);
+
+  // Sync expected income events when streams load
+  useEffect(() => {
+    if (!uid || !profile?.onboardingDone || incomeStreams.length === 0) return;
+    void syncDueIncomeEvents(uid, incomeStreams, expectedIncomeEvents);
+  }, [uid, profile?.onboardingDone, incomeStreams, expectedIncomeEvents.length]);
+
+  return {
+    authReady,
+    user,
+    profile,
+    profileLoading,
+    accounts,
+    people,
+    businesses,
+    incomeStreams,
+    incomeSources,
+    budgetItems,
+    debts,
+    transactions,
+    transactionGroups,
+    tasks,
+    expectedIncomeEvents,
+    notifications,
+    referralCount,
+  };
+}

@@ -1,0 +1,669 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Primitives ===
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMonth(m) {
+      return m is string && m.size() == 7 && m.matches('^\\d{4}-(0[1-9]|1[0-2])$');
+    }
+
+    function isValidDate(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function immutableBasics(userId) {
+      return incoming().ownerId == existing().ownerId
+        && incoming().ownerId == userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        || existsAfter(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // === Entity Validation Blueprints ===
+
+    function isValidProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'email', 'currency', 'timezone',
+          'reportFrequency', 'reportDay', 'notificationPrefs',
+          'referralCode', 'onboardingDone', 'resetPending',
+          'recurringTemplate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'email', 'currency', 'timezone',
+          'reportFrequency', 'reportDay', 'notificationPrefs',
+          'referralCode', 'referredBy', 'onboardingDone', 'resetPending',
+          'recurringTemplate', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.currency in ['RWF', 'USD', 'EUR', 'KES', 'UGX', 'GBP']
+        && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 80
+        && data.reportFrequency in ['off', 'weekly', 'monthly']
+        && data.reportDay is int && data.reportDay >= 0 && data.reportDay <= 28
+        && data.notificationPrefs is map
+        && data.notificationPrefs.keys().hasAll([
+          'overspend', 'nearLimit', 'notEarning', 'notEarningDays',
+          'incomeDue', 'debtReminders', 'monthStart', 'quietStart', 'quietEnd', 'pushEnabled'
+        ])
+        && data.notificationPrefs.keys().hasOnly([
+          'overspend', 'nearLimit', 'notEarning', 'notEarningDays',
+          'incomeDue', 'debtReminders', 'monthStart', 'quietStart', 'quietEnd', 'pushEnabled'
+        ])
+        && data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 32
+        && data.referralCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && (!('referredBy' in data) || data.referredBy == null || (data.referredBy is string && data.referredBy.size() <= 32))
+        && data.onboardingDone is bool
+        && data.resetPending is bool
+        && data.recurringTemplate is list && data.recurringTemplate.size() <= 50
+        && (data.recurringTemplate.size() == 0 || (
+          data.recurringTemplate[0] is map
+          && data.recurringTemplate[0].title is string
+          && data.recurringTemplate[0].category in ['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings']
+          && data.recurringTemplate[0].plannedAmount is int
+        ))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccount(data, userId, accountId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'type', 'openingBalance', 'currentBalance', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'type', 'openingBalance', 'currentBalance', 'createdAt', 'updatedAt'])
+        && data.id == accountId
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
+        && data.type in ['cash', 'mobile_money', 'bank', 'other']
+        && data.openingBalance is int
+        && data.currentBalance is int
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPerson(data, userId, personId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'phone', 'note', 'createdAt', 'updatedAt'])
+        && data.id == personId
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBusiness(data, userId, businessId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'note', 'createdAt', 'updatedAt'])
+        && data.id == businessId
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('note' in data) || (data.note is string && data.note.size() <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIncomeStream(data, userId, streamId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'expectedAmount', 'frequency', 'nextDueDate', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'expectedAmount', 'frequency', 'nextDueDate', 'active', 'createdAt', 'updatedAt'])
+        && data.id == streamId
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.expectedAmount is int && data.expectedAmount >= 0
+        && data.frequency in ['weekly', 'biweekly', 'monthly', 'yearly', 'one_off']
+        && isValidDate(data.nextDueDate)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIncomeSource(data, userId, sourceId) {
+      return data.keys().hasAll(['id', 'ownerId', 'streamId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'streamId', 'name', 'businessId', 'expectedAmount', 'createdAt', 'updatedAt'])
+        && data.id == sourceId
+        && data.ownerId == userId
+        && isValidId(data.streamId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('businessId' in data) || isValidId(data.businessId))
+        && (!('expectedAmount' in data) || (data.expectedAmount is int && data.expectedAmount >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonthContainer(data, userId, monthId) {
+      return data.keys().hasAll(['id', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.id == monthId
+        && isValidMonth(monthId)
+        && data.ownerId == userId
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBudgetItem(data, userId, monthId, itemId) {
+      return data.keys().hasAll(['id', 'ownerId', 'month', 'category', 'title', 'plannedAmount', 'spentAmount', 'status', 'sortOrder', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'month', 'category', 'title', 'plannedAmount', 'spentAmount', 'personId', 'businessId', 'debtId', 'status', 'carriedFromMonth', 'sortOrder', 'createdAt', 'updatedAt'])
+        && data.id == itemId
+        && data.ownerId == userId
+        && data.month == monthId
+        && isValidMonth(data.month)
+        && data.category in ['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.plannedAmount is int && data.plannedAmount >= 0
+        && data.spentAmount is int && data.spentAmount >= 0
+        && (!('personId' in data) || isValidId(data.personId))
+        && (!('businessId' in data) || isValidId(data.businessId))
+        && (!('debtId' in data) || isValidId(data.debtId))
+        && data.status in ['planned', 'partial', 'done', 'carried']
+        && (!('carriedFromMonth' in data) || isValidMonth(data.carriedFromMonth))
+        && data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDebt(data, userId, debtId) {
+      return data.keys().hasAll(['id', 'ownerId', 'personName', 'direction', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'originMonth', 'lastActivityMonth', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'personId', 'personName', 'direction', 'businessId', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'originMonth', 'lastActivityMonth', 'carriedFromMonth', 'dueDate', 'createdAt', 'updatedAt'])
+        && data.id == debtId
+        && data.ownerId == userId
+        && (!('personId' in data) || isValidId(data.personId))
+        && data.personName is string && data.personName.size() >= 1 && data.personName.size() <= 100
+        && data.direction in ['iOwe', 'theyOwe']
+        && (!('businessId' in data) || isValidId(data.businessId))
+        && data.principalTotal is int && data.principalTotal >= 0
+        && data.paidTotal is int && data.paidTotal >= 0
+        && data.remainingBalance is int && data.remainingBalance >= 0
+        && data.status in ['open', 'settled']
+        && isValidMonth(data.originMonth)
+        && isValidMonth(data.lastActivityMonth)
+        && (!('carriedFromMonth' in data) || isValidMonth(data.carriedFromMonth))
+        && (!('dueDate' in data) || isValidDate(data.dueDate))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, userId, txId) {
+      return data.keys().hasAll(['id', 'ownerId', 'month', 'date', 'type', 'amount', 'accountId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
+          'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId', 'businessId',
+          'businessDrawKind', 'taskId', 'groupId', 'incomeStreamId', 'incomeSourceId',
+          'expectedIncomeEventId', 'createdAt', 'updatedAt'
+        ])
+        && data.id == txId
+        && data.ownerId == userId
+        && isValidMonth(data.month)
+        && isValidDate(data.date)
+        && data.type in ['expense', 'income', 'debt_borrowed', 'debt_payment', 'lent', 'lent_repayment', 'business_investment', 'business_draw', 'transfer']
+        && data.amount is int && data.amount > 0
+        && isValidId(data.accountId)
+        && (!('toAccountId' in data) || isValidId(data.toAccountId))
+        && (!('budgetItemId' in data) || isValidId(data.budgetItemId))
+        && (!('freeCategory' in data) || (data.freeCategory is string && data.freeCategory.size() <= 60))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && (!('personId' in data) || isValidId(data.personId))
+        && (!('debtId' in data) || isValidId(data.debtId))
+        && (!('businessId' in data) || isValidId(data.businessId))
+        && (!('businessDrawKind' in data) || data.businessDrawKind in ['income', 'loan'])
+        && (!('taskId' in data) || isValidId(data.taskId))
+        && (!('groupId' in data) || isValidId(data.groupId))
+        && (!('incomeStreamId' in data) || isValidId(data.incomeStreamId))
+        && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
+        && (!('expectedIncomeEventId' in data) || isValidId(data.expectedIncomeEventId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransactionGroup(data, userId, groupId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'transactionIds', 'totalAmount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'taskId', 'businessId', 'transactionIds', 'totalAmount', 'createdAt', 'updatedAt'])
+        && data.id == groupId
+        && data.ownerId == userId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('taskId' in data) || isValidId(data.taskId))
+        && (!('businessId' in data) || isValidId(data.businessId))
+        && data.transactionIds is list && data.transactionIds.size() >= 1 && data.transactionIds.size() <= 100
+        && isValidId(data.transactionIds[0])
+        && data.totalAmount is int && data.totalAmount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data, userId, taskId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'status', 'progress', 'priority', 'associationType', 'collaborators', 'subtasks', 'linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'description', 'status', 'progress', 'priority', 'dueDate', 'associationType', 'associationId', 'associationLabel', 'collaborators', 'subtasks', 'linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'createdAt', 'updatedAt'])
+        && data.id == taskId
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!('description' in data) || (data.description is string && data.description.size() <= 500))
+        && data.status in ['todo', 'doing', 'done']
+        && data.progress is int && data.progress >= 0 && data.progress <= 100
+        && data.priority in ['low', 'med', 'high', 'urgent']
+        && (!('dueDate' in data) || isValidDate(data.dueDate))
+        && data.associationType in ['none', 'business', 'project', 'person']
+        && (!('associationId' in data) || (data.associationId is string && data.associationId.size() <= 128))
+        && (!('associationLabel' in data) || (data.associationLabel is string && data.associationLabel.size() <= 100))
+        && data.collaborators is list && data.collaborators.size() <= 20
+        && (data.collaborators.size() == 0 || isValidId(data.collaborators[0]))
+        && data.subtasks is list && data.subtasks.size() <= 50
+        && (data.subtasks.size() == 0 || (
+          data.subtasks[0] is map
+          && data.subtasks[0].title is string
+          && data.subtasks[0].done is bool
+        ))
+        && data.linkedTransactionIds is list && data.linkedTransactionIds.size() <= 100
+        && (data.linkedTransactionIds.size() == 0 || isValidId(data.linkedTransactionIds[0]))
+        && data.linkedGroupIds is list && data.linkedGroupIds.size() <= 50
+        && (data.linkedGroupIds.size() == 0 || isValidId(data.linkedGroupIds[0]))
+        && data.totalSpent is int && data.totalSpent >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExpectedIncomeEvent(data, userId, eventId) {
+      return data.keys().hasAll(['id', 'ownerId', 'streamId', 'streamName', 'dueDate', 'month', 'expectedAmount', 'actualAmount', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'streamId', 'streamName', 'dueDate', 'month', 'expectedAmount', 'actualAmount', 'status', 'sourceId', 'accountId', 'transactionId', 'createdAt', 'updatedAt'])
+        && data.id == eventId
+        && data.ownerId == userId
+        && isValidId(data.streamId)
+        && data.streamName is string && data.streamName.size() >= 1 && data.streamName.size() <= 80
+        && isValidDate(data.dueDate)
+        && isValidMonth(data.month)
+        && data.expectedAmount is int && data.expectedAmount >= 0
+        && data.actualAmount is int && data.actualAmount >= 0
+        && data.status in ['pending', 'received', 'partial', 'missed']
+        && (!('sourceId' in data) || isValidId(data.sourceId))
+        && (!('accountId' in data) || isValidId(data.accountId))
+        && (!('transactionId' in data) || isValidId(data.transactionId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data, userId, notifId) {
+      return data.keys().hasAll(['id', 'ownerId', 'type', 'title', 'body', 'read', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'type', 'title', 'body', 'read', 'actionRoute', 'dedupeKey', 'createdAt'])
+        && data.id == notifId
+        && data.ownerId == userId
+        && data.type in ['overspend', 'near_limit', 'not_earning', 'income_due', 'debt_reminder', 'month_start', 'system']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 400
+        && data.read is bool
+        && (!('actionRoute' in data) || (data.actionRoute is string && data.actionRoute.size() <= 120))
+        && (!('dedupeKey' in data) || (data.dedupeKey is string && data.dedupeKey.size() <= 160))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPushSub(data, userId, subId) {
+      return data.keys().hasAll(['id', 'ownerId', 'endpoint', 'p256dh', 'auth', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'endpoint', 'p256dh', 'auth', 'createdAt'])
+        && data.id == subId
+        && data.ownerId == userId
+        && data.endpoint is string && data.endpoint.size() >= 10 && data.endpoint.size() <= 500
+        && data.p256dh is string && data.p256dh.size() >= 10 && data.p256dh.size() <= 300
+        && data.auth is string && data.auth.size() >= 6 && data.auth.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidResetRequest(data, userId, reqId) {
+      return data.keys().hasAll(['id', 'ownerId', 'action', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'action', 'createdAt'])
+        && data.id == reqId
+        && data.ownerId == userId
+        && data.action in ['requested', 'confirmed', 'restored', 'purged']
+        && data.createdAt is timestamp;
+    }
+
+    // === User Root & Subcollections ===
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidProfile(incoming(), userId)
+        && immutableBasics(userId)
+        && incoming().referralCode == existing().referralCode
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'currency', 'timezone', 'reportFrequency', 'reportDay',
+            'notificationPrefs', 'onboardingDone', 'resetPending', 'recurringTemplate', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /accounts/{accountId} {
+        allow get: if isValidId(userId) && isValidId(accountId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(accountId)
+          && isOwner(userId)
+          && isValidAccount(incoming(), userId, accountId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(accountId)
+          && isOwner(userId)
+          && isValidAccount(incoming(), userId, accountId)
+          && immutableBasics(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['currentBalance', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'openingBalance', 'currentBalance', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(accountId) && isOwner(userId);
+      }
+
+      match /people/{personId} {
+        allow get: if isValidId(userId) && isValidId(personId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(personId)
+          && isOwner(userId)
+          && isValidPerson(incoming(), userId, personId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(personId)
+          && isOwner(userId)
+          && isValidPerson(incoming(), userId, personId)
+          && immutableBasics(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'note', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(personId) && isOwner(userId);
+      }
+
+      match /businesses/{businessId} {
+        allow get: if isValidId(userId) && isValidId(businessId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(businessId)
+          && isOwner(userId)
+          && isValidBusiness(incoming(), userId, businessId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(businessId)
+          && isOwner(userId)
+          && isValidBusiness(incoming(), userId, businessId)
+          && immutableBasics(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'note', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(businessId) && isOwner(userId);
+      }
+
+      match /incomeStreams/{streamId} {
+        allow get: if isValidId(userId) && isValidId(streamId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(streamId)
+          && isOwner(userId)
+          && isValidIncomeStream(incoming(), userId, streamId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(streamId)
+          && isOwner(userId)
+          && isValidIncomeStream(incoming(), userId, streamId)
+          && immutableBasics(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['nextDueDate', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'expectedAmount', 'frequency', 'nextDueDate', 'active', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(streamId) && isOwner(userId);
+      }
+
+      match /incomeSources/{sourceId} {
+        allow get: if isValidId(userId) && isValidId(sourceId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(sourceId)
+          && isOwner(userId)
+          && isValidIncomeSource(incoming(), userId, sourceId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(sourceId)
+          && isOwner(userId)
+          && isValidIncomeSource(incoming(), userId, sourceId)
+          && immutableBasics(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['streamId', 'name', 'businessId', 'expectedAmount', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(sourceId) && isOwner(userId);
+      }
+
+      match /months/{monthId} {
+        allow get: if isValidId(userId) && isValidMonth(monthId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidMonth(monthId)
+          && isOwner(userId)
+          && isValidMonthContainer(incoming(), userId, monthId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidMonth(monthId)
+          && isOwner(userId)
+          && isValidMonthContainer(incoming(), userId, monthId)
+          && immutableBasics(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']);
+        allow delete: if isValidId(userId) && isValidMonth(monthId) && isOwner(userId);
+
+        match /budgetItems/{itemId} {
+          allow get: if isValidId(userId) && isValidMonth(monthId) && isValidId(itemId) && isOwner(userId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+          allow create: if isValidId(userId) && isValidMonth(monthId) && isValidId(itemId)
+            && isOwner(userId)
+            && isValidBudgetItem(incoming(), userId, monthId, itemId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && (
+              exists(/databases/$(database)/documents/users/$(userId)/months/$(monthId))
+              || existsAfter(/databases/$(database)/documents/users/$(userId)/months/$(monthId))
+            );
+          allow update: if isValidId(userId) && isValidMonth(monthId) && isValidId(itemId)
+            && isOwner(userId)
+            && isValidBudgetItem(incoming(), userId, monthId, itemId)
+            && immutableBasics(userId)
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['spentAmount', 'status', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'plannedAmount', 'spentAmount', 'personId', 'businessId', 'debtId', 'status', 'sortOrder', 'updatedAt'])
+            );
+          allow delete: if isValidId(userId) && isValidMonth(monthId) && isValidId(itemId) && isOwner(userId);
+        }
+      }
+
+      match /debts/{debtId} {
+        allow get: if isValidId(userId) && isValidId(debtId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(debtId)
+          && isOwner(userId)
+          && isValidDebt(incoming(), userId, debtId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(debtId)
+          && isOwner(userId)
+          && isValidDebt(incoming(), userId, debtId)
+          && immutableBasics(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['personName', 'dueDate', 'status', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(debtId) && isOwner(userId);
+      }
+
+      match /transactions/{txId} {
+        allow get: if isValidId(userId) && isValidId(txId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(txId)
+          && isOwner(userId)
+          && isValidTransaction(incoming(), userId, txId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(txId)
+          && isOwner(userId)
+          && isValidTransaction(incoming(), userId, txId)
+          && immutableBasics(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['note', 'taskId', 'groupId', 'businessId', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(txId) && isOwner(userId);
+      }
+
+      match /transactionGroups/{groupId} {
+        allow get: if isValidId(userId) && isValidId(groupId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(groupId)
+          && isOwner(userId)
+          && isValidTransactionGroup(incoming(), userId, groupId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(groupId)
+          && isOwner(userId)
+          && isValidTransactionGroup(incoming(), userId, groupId)
+          && immutableBasics(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'taskId', 'businessId', 'transactionIds', 'totalAmount', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(groupId) && isOwner(userId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isValidId(userId) && isValidId(taskId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(taskId)
+          && isOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(taskId)
+          && isOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && immutableBasics(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'subtasks', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'status', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'status', 'progress', 'priority', 'dueDate', 'associationType', 'associationId', 'associationLabel', 'collaborators', 'subtasks', 'linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(taskId) && isOwner(userId);
+      }
+
+      match /expectedIncomeEvents/{eventId} {
+        allow get: if isValidId(userId) && isValidId(eventId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(eventId)
+          && isOwner(userId)
+          && isValidExpectedIncomeEvent(incoming(), userId, eventId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(eventId)
+          && isOwner(userId)
+          && isValidExpectedIncomeEvent(incoming(), userId, eventId)
+          && immutableBasics(userId)
+          // Terminal state lock: once resolved ('received', 'partial', 'missed'), cannot be mutated again
+          && existing().status == 'pending'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['actualAmount', 'status', 'sourceId', 'accountId', 'transactionId', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(eventId) && isOwner(userId);
+      }
+
+      match /notifications/{notifId} {
+        allow get: if isValidId(userId) && isValidId(notifId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(notifId)
+          && isOwner(userId)
+          && isValidNotification(incoming(), userId, notifId)
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if isValidId(userId) && isValidId(notifId)
+          && isOwner(userId)
+          && isValidNotification(incoming(), userId, notifId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        allow delete: if isValidId(userId) && isValidId(notifId) && isOwner(userId);
+      }
+
+      match /pushSubscriptions/{subId} {
+        allow get: if isValidId(userId) && isValidId(subId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(subId)
+          && isOwner(userId)
+          && isValidPushSub(incoming(), userId, subId)
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(subId) && isOwner(userId);
+      }
+
+      match /resetRequests/{reqId} {
+        allow get: if isValidId(userId) && isValidId(reqId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(reqId)
+          && isOwner(userId)
+          && isValidResetRequest(incoming(), userId, reqId)
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update, delete: if false;
+      }
+
+      // Zero-PII referral join counter: invitee writes their own uid doc once; referrer reads/counts.
+      match /referralEvents/{referredUid} {
+        allow get: if isValidId(userId) && isValidId(referredUid) && (isOwner(userId) || (isVerified() && request.auth.uid == referredUid));
+        allow list: if isOwner(userId) && existing().code is string;
+        allow create: if isValidId(userId) && isValidId(referredUid)
+          && isVerified()
+          && request.auth.uid == referredUid
+          && referredUid != userId
+          && incoming().keys().hasAll(['code', 'createdAt'])
+          && incoming().keys().hasOnly(['code', 'createdAt'])
+          && incoming().code is string && incoming().code.size() >= 4 && incoming().code.size() <= 32
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/referralCodes/$(incoming().code))
+          && get(/databases/$(database)/documents/referralCodes/$(incoming().code)).data.ownerId == userId;
+        allow update, delete: if false;
+      }
+    }
+
+    // Zero-PII referral code lookup
+    match /referralCodes/{code} {
+      allow get: if isValidId(code) && isVerified();
+      allow list: if false;
+      allow create: if isValidId(code)
+        && isVerified()
+        && incoming().keys().hasAll(['code', 'ownerId', 'createdAt'])
+        && incoming().keys().hasOnly(['code', 'ownerId', 'createdAt'])
+        && incoming().code == code
+        && incoming().code.size() >= 4 && incoming().code.size() <= 32
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

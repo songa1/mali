@@ -1,0 +1,6 @@
+{
+  "name": "Mali",
+  "description": "Calm, mobile-first personal finance and tasks PWA with budgets, debts, business tracking, and offline sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1542 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  advanceDueDate,
+  applyDebtMutation,
+  buildNextMonthBudgetDraft,
+  computeBudgetProgress,
+  computeTaskProgress,
+  formatMoney,
+  getAccountDeltas,
+  getDateKey,
+  getMonthKey,
+  shiftMonth,
+} from '@shared/finance';
+import {
+  AccountSchema,
+  BudgetItemSchema,
+  BusinessSchema,
+  IncomeSourceSchema,
+  IncomeStreamSchema,
+  PersonSchema,
+  TaskSchema,
+  TransactionGroupSchema,
+  TransactionSchema,
+  type Account,
+  type BudgetCategory,
+  type BudgetItem,
+  type Business,
+  type CurrencyCode,
+  type Debt,
+  type ExpectedIncomeEvent,
+  type IncomeSource,
+  type IncomeStream,
+  type NotificationItem,
+  type NotificationPrefs,
+  type Person,
+  type Task,
+  type Transaction,
+  type TransactionGroup,
+  type TransactionType,
+  type UserProfile,
+} from '@shared/schemas';
+import { db, handleFirestoreError, OperationType } from './firebase';
+
+export function makeId(prefix = 'id'): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+
+export function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      out[k] = v;
+    }
+  }
+  return out as T;
+}
+
+export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
+  overspend: true,
+  nearLimit: true,
+  notEarning: true,
+  notEarningDays: 7,
+  incomeDue: true,
+  debtReminders: true,
+  monthStart: true,
+  quietStart: '22:00',
+  quietEnd: '07:00',
+  pushEnabled: false,
+};
+
+export function generateReferralCode(name: string, uid: string): string {
+  const clean = (name || 'mali').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4) || 'MALI';
+  const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-4) || '2026';
+  return `${clean}${suffix}`;
+}
+
+export async function ensureUserProfile(params: {
+  uid: string;
+  name: string;
+  email: string;
+  referredBy?: string | null;
+}): Promise<UserProfile> {
+  const { uid, name, email, referredBy } = params;
+  const userRef = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(userRef);
+    if (snap.exists()) {
+      return snap.data() as UserProfile;
+    }
+
+    const referralCode = generateReferralCode(name, uid);
+    const profilePayload: Omit<UserProfile, 'createdAt' | 'updatedAt'> = {
+      ownerId: uid,
+      name: (name || 'Mali User').slice(0, 120),
+      email: email.slice(0, 200),
+      currency: 'RWF',
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Kigali',
+      reportFrequency: 'weekly',
+      reportDay: 1,
+      notificationPrefs: DEFAULT_NOTIFICATION_PREFS,
+      referralCode,
+      referredBy: referredBy ? referredBy.slice(0, 32) : null,
+      onboardingDone: false,
+      resetPending: false,
+      recurringTemplate: [
+        { title: 'Rent', category: 'necessities', plannedAmount: 50000 },
+        { title: 'Power', category: 'necessities', plannedAmount: 4000 },
+        { title: 'Water', category: 'necessities', plannedAmount: 8000 },
+        { title: 'Internet', category: 'necessities', plannedAmount: 9000 },
+        { title: 'Food', category: 'necessities', plannedAmount: 45000 },
+        { title: 'Transport', category: 'necessities', plannedAmount: 30000 },
+      ],
+    };
+
+    await setDoc(userRef, {
+      ...profilePayload,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    // Register non-PII referral code mapping (best-effort)
+    try {
+      const codeRef = doc(db, 'referralCodes', referralCode);
+      const existingCode = await getDoc(codeRef);
+      if (!existingCode.exists()) {
+        await setDoc(codeRef, {
+          code: referralCode,
+          ownerId: uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (referredBy) {
+        const inviterCodeSnap = await getDoc(doc(db, 'referralCodes', referredBy));
+        if (inviterCodeSnap.exists()) {
+          const referrerUid = (inviterCodeSnap.data() as { ownerId: string }).ownerId;
+          if (referrerUid && referrerUid !== uid) {
+            await setDoc(doc(db, 'users', referrerUid, 'referralEvents', uid), {
+              code: referredBy,
+              createdAt: serverTimestamp(),
+            });
+          }
+        }
+      }
+    } catch {
+      // Non-blocking referral registration
+    }
+
+    return profilePayload;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+export async function updateUserProfile(
+  uid: string,
+  patch: Partial<
+    Pick<
+      UserProfile,
+      | 'name'
+      | 'currency'
+      | 'timezone'
+      | 'reportFrequency'
+      | 'reportDay'
+      | 'notificationPrefs'
+      | 'onboardingDone'
+      | 'resetPending'
+      | 'recurringTemplate'
+    >
+  >,
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      ...stripUndefined(patch as Record<string, unknown>),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function createOrUpdateAccount(
+  uid: string,
+  input: { id?: string; name: string; type: Account['type']; openingBalance: number; currentBalance?: number },
+): Promise<Account> {
+  const id = input.id || makeId('acc');
+  const parsed = AccountSchema.parse({
+    id,
+    ownerId: uid,
+    name: input.name.trim().slice(0, 60),
+    type: input.type,
+    openingBalance: Math.round(input.openingBalance),
+    currentBalance: Math.round(input.currentBalance ?? input.openingBalance),
+  });
+  const ref = doc(db, 'users', uid, 'accounts', id);
+  try {
+    if (input.id) {
+      await updateDoc(ref, {
+        name: parsed.name,
+        type: parsed.type,
+        openingBalance: parsed.openingBalance,
+        currentBalance: parsed.currentBalance,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...parsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/accounts/${id}`);
+  }
+}
+
+export async function deleteAccount(uid: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'accounts', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/accounts/${id}`);
+  }
+}
+
+export async function savePerson(
+  uid: string,
+  input: { id?: string; name: string; phone?: string; note?: string },
+): Promise<Person> {
+  const id = input.id || makeId('per');
+  const parsed = PersonSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      name: input.name.trim().slice(0, 80),
+      phone: input.phone?.trim() ? input.phone.trim().slice(0, 40) : undefined,
+      note: input.note?.trim() ? input.note.trim().slice(0, 200) : undefined,
+    }),
+  );
+  const ref = doc(db, 'users', uid, 'people', id);
+  try {
+    if (input.id) {
+      await updateDoc(ref, {
+        name: parsed.name,
+        ...(parsed.phone !== undefined ? { phone: parsed.phone } : {}),
+        ...(parsed.note !== undefined ? { note: parsed.note } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, { ...parsed, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/people/${id}`);
+  }
+}
+
+export async function deletePerson(uid: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'people', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/people/${id}`);
+  }
+}
+
+export async function saveBusiness(
+  uid: string,
+  input: { id?: string; name: string; note?: string },
+): Promise<Business> {
+  const id = input.id || makeId('biz');
+  const parsed = BusinessSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      name: input.name.trim().slice(0, 80),
+      note: input.note?.trim() ? input.note.trim().slice(0, 200) : undefined,
+    }),
+  );
+  const ref = doc(db, 'users', uid, 'businesses', id);
+  try {
+    if (input.id) {
+      await updateDoc(ref, {
+        name: parsed.name,
+        ...(parsed.note !== undefined ? { note: parsed.note } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, { ...parsed, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/businesses/${id}`);
+  }
+}
+
+export async function deleteBusiness(uid: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'businesses', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/businesses/${id}`);
+  }
+}
+
+export async function saveIncomeStream(
+  uid: string,
+  input: {
+    id?: string;
+    name: string;
+    expectedAmount: number;
+    frequency: IncomeStream['frequency'];
+    nextDueDate: string;
+    active?: boolean;
+  },
+): Promise<IncomeStream> {
+  const id = input.id || makeId('str');
+  const parsed = IncomeStreamSchema.parse({
+    id,
+    ownerId: uid,
+    name: input.name.trim().slice(0, 80),
+    expectedAmount: Math.max(0, Math.round(input.expectedAmount)),
+    frequency: input.frequency,
+    nextDueDate: input.nextDueDate,
+    active: input.active ?? true,
+  });
+  const ref = doc(db, 'users', uid, 'incomeStreams', id);
+  try {
+    if (input.id) {
+      await updateDoc(ref, {
+        name: parsed.name,
+        expectedAmount: parsed.expectedAmount,
+        frequency: parsed.frequency,
+        nextDueDate: parsed.nextDueDate,
+        active: parsed.active,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, { ...parsed, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/incomeStreams/${id}`);
+  }
+}
+
+export async function saveIncomeSource(
+  uid: string,
+  input: { id?: string; streamId: string; name: string; businessId?: string; expectedAmount?: number },
+): Promise<IncomeSource> {
+  const id = input.id || makeId('src');
+  const parsed = IncomeSourceSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      streamId: input.streamId,
+      name: input.name.trim().slice(0, 80),
+      businessId: input.businessId || undefined,
+      expectedAmount: input.expectedAmount !== undefined ? Math.max(0, Math.round(input.expectedAmount)) : undefined,
+    }),
+  );
+  const ref = doc(db, 'users', uid, 'incomeSources', id);
+  try {
+    if (input.id) {
+      await updateDoc(ref, {
+        streamId: parsed.streamId,
+        name: parsed.name,
+        ...(parsed.businessId ? { businessId: parsed.businessId } : {}),
+        ...(parsed.expectedAmount !== undefined ? { expectedAmount: parsed.expectedAmount } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, { ...parsed, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/incomeSources/${id}`);
+  }
+}
+
+export async function ensureMonthContainer(uid: string, month: string): Promise<void> {
+  const monthRef = doc(db, 'users', uid, 'months', month);
+  try {
+    const snap = await getDoc(monthRef);
+    if (!snap.exists()) {
+      await setDoc(monthRef, {
+        id: month,
+        ownerId: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/months/${month}`);
+  }
+}
+
+export async function saveBudgetItem(
+  uid: string,
+  input: {
+    id?: string;
+    month: string;
+    category: BudgetCategory;
+    title: string;
+    plannedAmount: number;
+    spentAmount?: number;
+    personId?: string;
+    businessId?: string;
+    debtId?: string;
+    status?: BudgetItem['status'];
+    carriedFromMonth?: string;
+    sortOrder?: number;
+  },
+): Promise<BudgetItem> {
+  const id = input.id || makeId('bi');
+  await ensureMonthContainer(uid, input.month);
+  const spent = Math.max(0, Math.round(input.spentAmount ?? 0));
+  const planned = Math.max(0, Math.round(input.plannedAmount));
+  const prog = computeBudgetProgress(planned, spent, input.status === 'carried');
+  const parsed = BudgetItemSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      month: input.month,
+      category: input.category,
+      title: input.title.trim().slice(0, 100),
+      plannedAmount: planned,
+      spentAmount: spent,
+      personId: input.personId || undefined,
+      businessId: input.businessId || undefined,
+      debtId: input.debtId || undefined,
+      status: input.status ?? prog.status,
+      carriedFromMonth: input.carriedFromMonth || undefined,
+      sortOrder: input.sortOrder ?? 0,
+    }),
+  );
+
+  const ref = doc(db, 'users', uid, 'months', input.month, 'budgetItems', id);
+  try {
+    if (input.id) {
+      await updateDoc(ref, {
+        title: parsed.title,
+        category: parsed.category,
+        plannedAmount: parsed.plannedAmount,
+        spentAmount: parsed.spentAmount,
+        status: parsed.status,
+        sortOrder: parsed.sortOrder,
+        ...(parsed.personId ? { personId: parsed.personId } : {}),
+        ...(parsed.businessId ? { businessId: parsed.businessId } : {}),
+        ...(parsed.debtId ? { debtId: parsed.debtId } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...parsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      input.id ? OperationType.UPDATE : OperationType.CREATE,
+      `users/${uid}/months/${input.month}/budgetItems/${id}`,
+    );
+  }
+}
+
+export async function deleteBudgetItem(uid: string, month: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'months', month, 'budgetItems', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/months/${month}/budgetItems/${id}`);
+  }
+}
+
+export async function commitMonthBudgetDraft(
+  uid: string,
+  toMonth: string,
+  items: Array<Omit<BudgetItem, 'createdAt' | 'updatedAt'>>,
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    const monthRef = doc(db, 'users', uid, 'months', toMonth);
+    batch.set(monthRef, {
+      id: toMonth,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const item of items) {
+      const parsed = BudgetItemSchema.parse(stripUndefined({ ...item, ownerId: uid, month: toMonth }));
+      const ref = doc(db, 'users', uid, 'months', toMonth, 'budgetItems', parsed.id);
+      batch.set(ref, {
+        ...parsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const notifId = `month_start_${toMonth}`;
+    batch.set(doc(db, 'users', uid, 'notifications', notifId), {
+      id: notifId,
+      ownerId: uid,
+      type: 'month_start',
+      title: 'New month ready',
+      body: `Budget for ${toMonth} created with recurring items and carried debts.`,
+      read: false,
+      actionRoute: '/budget',
+      dedupeKey: notifId,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/months/${toMonth}`);
+  }
+}
+
+export async function createNotification(
+  uid: string,
+  input: Omit<NotificationItem, 'id' | 'ownerId' | 'read' | 'createdAt'> & { id?: string },
+): Promise<void> {
+  const id = input.id || makeId('ntf');
+  try {
+    await setDoc(
+      doc(db, 'users', uid, 'notifications', id),
+      stripUndefined({
+        id,
+        ownerId: uid,
+        type: input.type,
+        title: input.title.slice(0, 120),
+        body: input.body.slice(0, 400),
+        read: false,
+        actionRoute: input.actionRoute,
+        dedupeKey: input.dedupeKey,
+        createdAt: serverTimestamp(),
+      }),
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${uid}/notifications/${id}`);
+  }
+}
+
+export async function markNotificationRead(uid: string, notifId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'notifications', notifId), { read: true });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/notifications/${notifId}`);
+  }
+}
+
+export interface RecordTransactionInput {
+  type: TransactionType;
+  amount: number;
+  accountId: string;
+  toAccountId?: string;
+  date?: string;
+  budgetItemId?: string;
+  freeCategory?: string;
+  note?: string;
+  personId?: string;
+  personName?: string;
+  debtId?: string;
+  businessId?: string;
+  businessName?: string;
+  businessDrawKind?: 'income' | 'loan';
+  taskId?: string;
+  incomeStreamId?: string;
+  incomeSourceId?: string;
+  expectedIncomeEventId?: string;
+  currency?: CurrencyCode;
+  notificationPrefs?: NotificationPrefs;
+}
+
+/**
+ * Atomic transaction recorder:
+ * - Updates account balance(s)
+ * - Updates linked budget item spentAmount + status
+ * - Applies Rule B (top-up) / Rule C (partial payment) on debts/receivables and business loan draws
+ * - Links task spend and tags businessId if task belongs to a business
+ * - Emits overspend / near-limit notification (max 1 per item per day)
+ */
+export async function recordTransaction(
+  uid: string,
+  input: RecordTransactionInput,
+  existingDebts: Debt[] = [],
+  tasksList: Task[] = [],
+): Promise<{
+  transaction: Transaction;
+  budgetRemaining?: number;
+  budgetTitle?: string;
+  overspentBy?: number;
+}> {
+  const txId = makeId('tx');
+  const date = input.date || getDateKey();
+  const month = getMonthKey(date);
+  const amount = Math.round(input.amount);
+  if (amount <= 0) throw new Error('Amount must be greater than 0');
+
+  let resolvedBusinessId = input.businessId;
+  const linkedTask = input.taskId ? tasksList.find((t) => t.id === input.taskId) : undefined;
+  if (linkedTask && linkedTask.associationType === 'business' && linkedTask.associationId && !resolvedBusinessId) {
+    resolvedBusinessId = linkedTask.associationId;
+  }
+
+  // Determine if this transaction creates/updates a Debt ledger row
+  let debtKind: 'increase' | 'repayment' | null = null;
+  let debtDirection: 'iOwe' | 'theyOwe' | null = null;
+  if (input.type === 'debt_borrowed') {
+    debtKind = 'increase';
+    debtDirection = 'iOwe';
+  } else if (input.type === 'debt_payment') {
+    debtKind = 'repayment';
+    debtDirection = 'iOwe';
+  } else if (input.type === 'lent') {
+    debtKind = 'increase';
+    debtDirection = 'theyOwe';
+  } else if (input.type === 'lent_repayment') {
+    debtKind = 'repayment';
+    debtDirection = 'theyOwe';
+  } else if (input.type === 'business_draw' && input.businessDrawKind === 'loan' && resolvedBusinessId) {
+    debtKind = 'increase';
+    debtDirection = 'iOwe';
+  }
+
+  // Match open debt for (personId/businessId, direction) — Rule B: never create duplicate open row
+  let matchedDebt: Debt | undefined;
+  if (debtKind && debtDirection) {
+    if (input.debtId) {
+      matchedDebt = existingDebts.find((d) => d.id === input.debtId);
+    }
+    if (!matchedDebt) {
+      matchedDebt = existingDebts.find((d) => {
+        if (d.direction !== debtDirection || d.status !== 'open') return false;
+        if (resolvedBusinessId && d.businessId === resolvedBusinessId) return true;
+        if (input.personId && d.personId === input.personId) return true;
+        return false;
+      });
+    }
+  }
+
+  const targetDebtId = matchedDebt?.id ?? input.debtId ?? (debtKind ? makeId('debt') : undefined);
+
+  const txParsed = TransactionSchema.parse(
+    stripUndefined({
+      id: txId,
+      ownerId: uid,
+      month,
+      date,
+      type: input.type,
+      amount,
+      accountId: input.accountId,
+      toAccountId: input.toAccountId || undefined,
+      budgetItemId: input.budgetItemId || undefined,
+      freeCategory: input.freeCategory?.trim() ? input.freeCategory.trim().slice(0, 60) : undefined,
+      note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
+      personId: input.personId || undefined,
+      debtId: targetDebtId || undefined,
+      businessId: resolvedBusinessId || undefined,
+      businessDrawKind: input.businessDrawKind || undefined,
+      taskId: input.taskId || undefined,
+      incomeStreamId: input.incomeStreamId || undefined,
+      incomeSourceId: input.incomeSourceId || undefined,
+      expectedIncomeEventId: input.expectedIncomeEventId || undefined,
+    }),
+  );
+
+  // Ensure month doc exists before transaction
+  await ensureMonthContainer(uid, month);
+
+  let budgetRemaining: number | undefined;
+  let budgetTitle: string | undefined;
+  let overspentBy = 0;
+  let budgetPct = 0;
+
+  try {
+    await runTransaction(db, async (trx) => {
+      const accRef = doc(db, 'users', uid, 'accounts', txParsed.accountId);
+      const accSnap = await trx.get(accRef);
+      if (!accSnap.exists()) throw new Error('Account not found');
+
+      let toAccSnap: Awaited<ReturnType<typeof trx.get>> | null = null;
+      const toAccRef = txParsed.toAccountId ? doc(db, 'users', uid, 'accounts', txParsed.toAccountId) : null;
+      if (toAccRef) {
+        toAccSnap = await trx.get(toAccRef);
+      }
+
+      let budgetSnap: Awaited<ReturnType<typeof trx.get>> | null = null;
+      const budgetRef = txParsed.budgetItemId
+        ? doc(db, 'users', uid, 'months', month, 'budgetItems', txParsed.budgetItemId)
+        : null;
+      if (budgetRef) {
+        budgetSnap = await trx.get(budgetRef);
+      }
+
+      let debtSnap: Awaited<ReturnType<typeof trx.get>> | null = null;
+      const debtRef = targetDebtId ? doc(db, 'users', uid, 'debts', targetDebtId) : null;
+      if (debtRef) {
+        debtSnap = await trx.get(debtRef);
+      }
+
+      let taskSnap: Awaited<ReturnType<typeof trx.get>> | null = null;
+      const taskRef = txParsed.taskId ? doc(db, 'users', uid, 'tasks', txParsed.taskId) : null;
+      if (taskRef) {
+        taskSnap = await trx.get(taskRef);
+      }
+
+      // 1. Account balance deltas
+      const deltas = getAccountDeltas(txParsed);
+      const accData = accSnap.data() as Account;
+      trx.update(accRef, {
+        currentBalance: accData.currentBalance + (deltas[txParsed.accountId] ?? 0),
+        updatedAt: serverTimestamp(),
+      });
+
+      if (toAccRef && toAccSnap?.exists()) {
+        const toData = toAccSnap.data() as Account;
+        trx.update(toAccRef, {
+          currentBalance: toData.currentBalance + (deltas[txParsed.toAccountId!] ?? 0),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // 2. Budget item update
+      if (budgetRef && budgetSnap?.exists()) {
+        const bi = budgetSnap.data() as BudgetItem;
+        const newSpent = bi.spentAmount + amount;
+        const prog = computeBudgetProgress(bi.plannedAmount, newSpent, bi.status === 'carried');
+        budgetRemaining = prog.remaining;
+        budgetTitle = bi.title;
+        overspentBy = prog.overBy;
+        budgetPct = prog.pct;
+        trx.update(budgetRef, {
+          spentAmount: newSpent,
+          status: prog.status,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // 3. Debt ledger update (Rule B / Rule C / Business Loan)
+      if (debtRef && debtKind && debtDirection) {
+        const currentDebt = debtSnap?.exists() ? (debtSnap.data() as Debt) : null;
+        const labelName =
+          currentDebt?.personName ||
+          input.personName ||
+          (resolvedBusinessId ? `${input.businessName || 'Business'} (Loan)` : 'Contact');
+
+        const nextDebt = applyDebtMutation({
+          existingDebt: currentDebt,
+          ownerId: uid,
+          idIfNew: targetDebtId!,
+          personId: input.personId,
+          personName: labelName.slice(0, 100),
+          businessId: resolvedBusinessId,
+          direction: debtDirection,
+          kind: debtKind,
+          amount,
+          month,
+        });
+
+        if (debtSnap?.exists()) {
+          trx.update(debtRef, {
+            principalTotal: nextDebt.principalTotal,
+            paidTotal: nextDebt.paidTotal,
+            remainingBalance: nextDebt.remainingBalance,
+            status: nextDebt.status,
+            lastActivityMonth: month,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          trx.set(debtRef, {
+            ...stripUndefined(nextDebt as unknown as Record<string, unknown>),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      // 4. Task spend link
+      if (taskRef && taskSnap?.exists()) {
+        const t = taskSnap.data() as Task;
+        const nextLinked = t.linkedTransactionIds.includes(txId)
+          ? t.linkedTransactionIds
+          : [...t.linkedTransactionIds, txId].slice(0, 100);
+        trx.update(taskRef, {
+          linkedTransactionIds: nextLinked,
+          totalSpent: t.totalSpent + amount,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // 5. Write transaction doc
+      trx.set(doc(db, 'users', uid, 'transactions', txId), {
+        ...txParsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    // Overspend / near-limit alert (at most once per item per day via deterministic ID)
+    const prefs = input.notificationPrefs;
+    const currency = input.currency || 'RWF';
+    if (budgetTitle && overspentBy > 0 && (prefs?.overspend ?? true)) {
+      const dedupeId = `overspend_${txParsed.budgetItemId}_${date}`;
+      await createNotification(uid, {
+        id: dedupeId,
+        type: 'overspend',
+        title: `${budgetTitle} over budget`,
+        body: `Over by ${formatMoney(overspentBy, currency, { withSymbol: true })} this month.`,
+        actionRoute: '/budget',
+        dedupeKey: dedupeId,
+      });
+    } else if (budgetTitle && budgetPct >= 80 && budgetPct < 100 && (prefs?.nearLimit ?? true)) {
+      const dedupeId = `near_${txParsed.budgetItemId}_${date}`;
+      await createNotification(uid, {
+        id: dedupeId,
+        type: 'near_limit',
+        title: `${budgetTitle} at ${budgetPct}%`,
+        body: `${formatMoney(budgetRemaining ?? 0, currency, { withSymbol: true })} left for the month.`,
+        actionRoute: '/budget',
+        dedupeKey: dedupeId,
+      });
+    }
+
+    return {
+      transaction: txParsed,
+      budgetRemaining,
+      budgetTitle,
+      overspentBy,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}/transactions/${txId}`);
+  }
+}
+
+export async function deleteTransaction(uid: string, tx: Transaction): Promise<void> {
+  try {
+    await runTransaction(db, async (trx) => {
+      const accRef = doc(db, 'users', uid, 'accounts', tx.accountId);
+      const accSnap = await trx.get(accRef);
+      const deltas = getAccountDeltas(tx);
+
+      const toAccRef = tx.toAccountId ? doc(db, 'users', uid, 'accounts', tx.toAccountId) : null;
+      const toAccSnap = toAccRef ? await trx.get(toAccRef) : null;
+
+      const budgetRef = tx.budgetItemId
+        ? doc(db, 'users', uid, 'months', tx.month, 'budgetItems', tx.budgetItemId)
+        : null;
+      const budgetSnap = budgetRef ? await trx.get(budgetRef) : null;
+
+      const debtRef = tx.debtId ? doc(db, 'users', uid, 'debts', tx.debtId) : null;
+      const debtSnap = debtRef ? await trx.get(debtRef) : null;
+
+      if (accSnap.exists()) {
+        const acc = accSnap.data() as Account;
+        trx.update(accRef, {
+          currentBalance: acc.currentBalance - (deltas[tx.accountId] ?? 0),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (toAccRef && toAccSnap?.exists()) {
+        const toAcc = toAccSnap.data() as Account;
+        trx.update(toAccRef, {
+          currentBalance: toAcc.currentBalance - (deltas[tx.toAccountId!] ?? 0),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (budgetRef && budgetSnap?.exists()) {
+        const bi = budgetSnap.data() as BudgetItem;
+        const nextSpent = Math.max(0, bi.spentAmount - tx.amount);
+        const prog = computeBudgetProgress(bi.plannedAmount, nextSpent, bi.status === 'carried');
+        trx.update(budgetRef, {
+          spentAmount: nextSpent,
+          status: prog.status,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (debtRef && debtSnap?.exists()) {
+        const d = debtSnap.data() as Debt;
+        const isIncrease = tx.type === 'debt_borrowed' || tx.type === 'lent' || (tx.type === 'business_draw' && tx.businessDrawKind === 'loan');
+        const nextPrincipal = isIncrease ? Math.max(0, d.principalTotal - tx.amount) : d.principalTotal;
+        const nextPaid = !isIncrease ? Math.max(0, d.paidTotal - tx.amount) : d.paidTotal;
+        const nextRemaining = Math.max(0, nextPrincipal - nextPaid);
+        trx.update(debtRef, {
+          principalTotal: nextPrincipal,
+          paidTotal: nextPaid,
+          remainingBalance: nextRemaining,
+          status: nextRemaining === 0 ? 'settled' : 'open',
+          lastActivityMonth: d.lastActivityMonth,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      trx.delete(doc(db, 'users', uid, 'transactions', tx.id));
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/transactions/${tx.id}`);
+  }
+}
+
+export async function createTransactionGroup(
+  uid: string,
+  input: { name: string; transactions: Transaction[]; taskId?: string; businessId?: string },
+): Promise<TransactionGroup> {
+  const id = makeId('grp');
+  const totalAmount = input.transactions.reduce((acc, t) => acc + t.amount, 0);
+  const parsed = TransactionGroupSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      name: input.name.trim().slice(0, 100),
+      taskId: input.taskId || undefined,
+      businessId: input.businessId || undefined,
+      transactionIds: input.transactions.map((t) => t.id).slice(0, 100),
+      totalAmount,
+    }),
+  );
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'users', uid, 'transactionGroups', id), {
+      ...parsed,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    for (const tx of input.transactions) {
+      batch.update(doc(db, 'users', uid, 'transactions', tx.id), {
+        groupId: id,
+        ...(input.taskId ? { taskId: input.taskId } : {}),
+        ...(input.businessId ? { businessId: input.businessId } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${uid}/transactionGroups/${id}`);
+  }
+}
+
+export async function saveTask(
+  uid: string,
+  input: Omit<Task, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> & { id?: string },
+): Promise<Task> {
+  const id = input.id || makeId('tsk');
+  const progress = computeTaskProgress(input.subtasks ?? [], input.progress ?? 0);
+  const parsed = TaskSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      title: input.title.trim().slice(0, 160),
+      description: input.description?.trim() ? input.description.trim().slice(0, 500) : undefined,
+      status: input.status,
+      progress,
+      priority: input.priority,
+      dueDate: input.dueDate || undefined,
+      associationType: input.associationType,
+      associationId: input.associationId || undefined,
+      associationLabel: input.associationLabel || undefined,
+      collaborators: (input.collaborators ?? []).slice(0, 20),
+      subtasks: (input.subtasks ?? []).slice(0, 50),
+      linkedTransactionIds: (input.linkedTransactionIds ?? []).slice(0, 100),
+      linkedGroupIds: (input.linkedGroupIds ?? []).slice(0, 50),
+      totalSpent: Math.max(0, Math.round(input.totalSpent ?? 0)),
+    }),
+  );
+
+  const ref = doc(db, 'users', uid, 'tasks', id);
+  try {
+    if (input.id) {
+      await updateDoc(ref, {
+        title: parsed.title,
+        ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+        status: parsed.status,
+        progress: parsed.progress,
+        priority: parsed.priority,
+        ...(parsed.dueDate !== undefined ? { dueDate: parsed.dueDate } : {}),
+        associationType: parsed.associationType,
+        ...(parsed.associationId !== undefined ? { associationId: parsed.associationId } : {}),
+        ...(parsed.associationLabel !== undefined ? { associationLabel: parsed.associationLabel } : {}),
+        collaborators: parsed.collaborators,
+        subtasks: parsed.subtasks,
+        linkedTransactionIds: parsed.linkedTransactionIds,
+        linkedGroupIds: parsed.linkedGroupIds,
+        totalSpent: parsed.totalSpent,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...parsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/tasks/${id}`);
+  }
+}
+
+export async function deleteTask(uid: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'tasks', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/tasks/${id}`);
+  }
+}
+
+export async function attachSpendToTask(
+  uid: string,
+  task: Task,
+  options: {
+    transactionsToAdd: Transaction[];
+    groupsToAdd: TransactionGroup[];
+    markDone?: boolean;
+  },
+): Promise<void> {
+  const newTxIds = Array.from(
+    new Set([...task.linkedTransactionIds, ...options.transactionsToAdd.map((t) => t.id)]),
+  ).slice(0, 100);
+  const newGroupIds = Array.from(
+    new Set([...task.linkedGroupIds, ...options.groupsToAdd.map((g) => g.id)]),
+  ).slice(0, 50);
+
+  const addedTxSpend = options.transactionsToAdd
+    .filter((t) => !task.linkedTransactionIds.includes(t.id))
+    .reduce((acc, t) => acc + t.amount, 0);
+  const addedGroupSpend = options.groupsToAdd
+    .filter((g) => !task.linkedGroupIds.includes(g.id))
+    .reduce((acc, g) => acc + g.totalAmount, 0);
+
+  const totalSpent = task.totalSpent + addedTxSpend + addedGroupSpend;
+  const bizId = task.associationType === 'business' ? task.associationId : undefined;
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', uid, 'tasks', task.id), {
+      linkedTransactionIds: newTxIds,
+      linkedGroupIds: newGroupIds,
+      totalSpent,
+      ...(options.markDone ? { status: 'done', progress: 100 } : {}),
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const tx of options.transactionsToAdd) {
+      batch.update(doc(db, 'users', uid, 'transactions', tx.id), {
+        taskId: task.id,
+        ...(bizId ? { businessId: bizId } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    for (const grp of options.groupsToAdd) {
+      batch.update(doc(db, 'users', uid, 'transactionGroups', grp.id), {
+        taskId: task.id,
+        ...(bizId ? { businessId: bizId } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/tasks/${task.id}`);
+  }
+}
+
+export async function syncDueIncomeEvents(
+  uid: string,
+  streams: IncomeStream[],
+  existingEvents: ExpectedIncomeEvent[],
+): Promise<void> {
+  const today = getDateKey();
+  const existingKeys = new Set(existingEvents.map((e) => `${e.streamId}_${e.dueDate}`));
+  for (const s of streams) {
+    if (!s.active) continue;
+    if (s.nextDueDate <= today) {
+      const key = `${s.id}_${s.nextDueDate}`;
+      if (!existingKeys.has(key)) {
+        const id = `inc_${s.id}_${s.nextDueDate}`;
+        try {
+          await setDoc(doc(db, 'users', uid, 'expectedIncomeEvents', id), {
+            id,
+            ownerId: uid,
+            streamId: s.id,
+            streamName: s.name,
+            dueDate: s.nextDueDate,
+            month: getMonthKey(s.nextDueDate),
+            expectedAmount: s.expectedAmount,
+            actualAmount: 0,
+            status: 'pending',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          await createNotification(uid, {
+            id: `notif_${id}`,
+            type: 'income_due',
+            title: `Did ${s.name} arrive?`,
+            body: `Expected on ${s.nextDueDate}. Tap to confirm received, partial, or missed.`,
+            actionRoute: '/',
+            dedupeKey: `notif_${id}`,
+          });
+        } catch {
+          // ignore offline duplicate
+        }
+      }
+    }
+  }
+}
+
+export async function resolveExpectedIncomeEvent(
+  uid: string,
+  event: ExpectedIncomeEvent,
+  stream: IncomeStream | undefined,
+  resolution: {
+    outcome: 'received' | 'partial' | 'missed';
+    actualAmount: number;
+    accountId?: string;
+    sourceId?: string;
+    businessId?: string;
+  },
+): Promise<void> {
+  let txId: string | undefined;
+  if (resolution.outcome !== 'missed' && resolution.actualAmount > 0 && resolution.accountId) {
+    const res = await recordTransaction(uid, {
+      type: 'income',
+      amount: resolution.actualAmount,
+      accountId: resolution.accountId,
+      date: getDateKey(),
+      incomeStreamId: event.streamId,
+      incomeSourceId: resolution.sourceId,
+      businessId: resolution.businessId,
+      expectedIncomeEventId: event.id,
+      note: `${event.streamName} (${resolution.outcome})`,
+    });
+    txId = res.transaction.id;
+  }
+
+  try {
+    await updateDoc(
+      doc(db, 'users', uid, 'expectedIncomeEvents', event.id),
+      stripUndefined({
+        actualAmount: resolution.outcome === 'missed' ? 0 : Math.round(resolution.actualAmount),
+        status: resolution.outcome,
+        sourceId: resolution.sourceId,
+        accountId: resolution.accountId,
+        transactionId: txId,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+
+    if (stream) {
+      const nextDate = advanceDueDate(stream.nextDueDate, stream.frequency);
+      if (nextDate) {
+        await updateDoc(doc(db, 'users', uid, 'incomeStreams', stream.id), {
+          nextDueDate: nextDate,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/expectedIncomeEvents/${event.id}`);
+  }
+}
+
+export async function loadDemoData(uid: string): Promise<void> {
+  const nowMonth = getMonthKey();
+  const prevMonth1 = shiftMonth(nowMonth, -1);
+  const prevMonth2 = shiftMonth(nowMonth, -2);
+  const today = getDateKey();
+
+  const batch = writeBatch(db);
+
+  // Accounts
+  const accounts = [
+    { id: 'acc_momo', name: 'Mobile Money', type: 'mobile_money', openingBalance: 85000, currentBalance: 85000 },
+    { id: 'acc_equity', name: 'Equity Bank', type: 'bank', openingBalance: 240000, currentBalance: 240000 },
+    { id: 'acc_cash', name: 'Cash', type: 'cash', openingBalance: 25000, currentBalance: 25000 },
+  ] as const;
+
+  for (const a of accounts) {
+    batch.set(doc(db, 'users', uid, 'accounts', a.id), {
+      ...a,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // People
+  const people = [
+    { id: 'per_mom', name: 'Mom', phone: '+250788000001' },
+    { id: 'per_equity', name: 'Equity Bank', note: 'Credit line' },
+    { id: 'per_kwizera', name: 'Kwizera', phone: '+250788000002' },
+    { id: 'per_aline', name: 'Aline', note: 'Designer' },
+  ];
+  for (const p of people) {
+    batch.set(doc(db, 'users', uid, 'people', p.id), {
+      ...p,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // Business
+  batch.set(doc(db, 'users', uid, 'businesses', 'biz_roast'), {
+    id: 'biz_roast',
+    ownerId: uid,
+    name: 'Kigali Roast Co',
+    note: 'Specialty coffee & merch',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  // Income Streams & Sources
+  const streams = [
+    { id: 'str_salary', name: 'Salary', expectedAmount: 350000, frequency: 'monthly', nextDueDate: today, active: true },
+    { id: 'str_gigs', name: 'Gigs', expectedAmount: 80000, frequency: 'biweekly', nextDueDate: today, active: true },
+    { id: 'str_content', name: 'Content', expectedAmount: 45000, frequency: 'monthly', nextDueDate: `${nowMonth}-25`, active: true },
+  ];
+  for (const s of streams) {
+    batch.set(doc(db, 'users', uid, 'incomeStreams', s.id), {
+      ...s,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  const sources = [
+    { id: 'src_comp_a', streamId: 'str_salary', name: 'Company A', expectedAmount: 250000 },
+    { id: 'src_own_biz', streamId: 'str_salary', name: 'Kigali Roast Co', businessId: 'biz_roast', expectedAmount: 100000 },
+    { id: 'src_youtube', streamId: 'str_content', name: 'YouTube', expectedAmount: 30000 },
+    { id: 'src_ig', streamId: 'str_content', name: 'Instagram', expectedAmount: 15000 },
+  ];
+  for (const src of sources) {
+    batch.set(doc(db, 'users', uid, 'incomeSources', src.id), {
+      ...src,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // Months (3-month span)
+  for (const m of [prevMonth2, prevMonth1, nowMonth]) {
+    batch.set(doc(db, 'users', uid, 'months', m), {
+      id: m,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  const demoBudget = [
+    { id: 'bi_rent', category: 'necessities', title: 'Rent', plannedAmount: 50000, spentAmount: 50000, status: 'done', sortOrder: 0 },
+    { id: 'bi_power', category: 'necessities', title: 'Power', plannedAmount: 4000, spentAmount: 4000, status: 'done', sortOrder: 1 },
+    { id: 'bi_water', category: 'necessities', title: 'Water', plannedAmount: 8000, spentAmount: 6500, status: 'partial', sortOrder: 2 },
+    { id: 'bi_net', category: 'necessities', title: 'Internet', plannedAmount: 9000, spentAmount: 9000, status: 'done', sortOrder: 3 },
+    { id: 'bi_food', category: 'necessities', title: 'Food', plannedAmount: 45000, spentAmount: 26500, status: 'partial', sortOrder: 4 },
+    { id: 'bi_trans', category: 'necessities', title: 'Transport', plannedAmount: 30000, spentAmount: 12000, status: 'partial', sortOrder: 5 },
+    { id: 'bi_host', category: 'necessities', title: 'Hosting', plannedAmount: 20000, spentAmount: 20000, status: 'done', sortOrder: 6 },
+    { id: 'bi_debt_mom', category: 'debts', title: 'Mom', plannedAmount: 23000, spentAmount: 0, personId: 'per_mom', debtId: 'debt_mom', status: 'carried', carriedFromMonth: prevMonth1, sortOrder: 7 },
+    { id: 'bi_debt_eq', category: 'debts', title: 'Equity Bank', plannedAmount: 60000, spentAmount: 20000, personId: 'per_equity', debtId: 'debt_equity', status: 'partial', carriedFromMonth: prevMonth1, sortOrder: 8 },
+    { id: 'bi_rec_kwi', category: 'receivables', title: 'Kwizera', plannedAmount: 15000, spentAmount: 0, personId: 'per_kwizera', debtId: 'debt_kwizera', status: 'carried', carriedFromMonth: prevMonth1, sortOrder: 9 },
+    { id: 'bi_inv_roast', category: 'investments', title: 'Kigali Roast Co', plannedAmount: 80000, spentAmount: 50000, businessId: 'biz_roast', status: 'partial', sortOrder: 10 },
+    { id: 'bi_sav_emg', category: 'savings', title: 'Emergency fund', plannedAmount: 40000, spentAmount: 40000, status: 'done', sortOrder: 11 },
+  ];
+  for (const bi of demoBudget) {
+    batch.set(doc(db, 'users', uid, 'months', nowMonth, 'budgetItems', bi.id), {
+      ...bi,
+      ownerId: uid,
+      month: nowMonth,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // Debts across 3 months
+  const debts = [
+    {
+      id: 'debt_mom',
+      personId: 'per_mom',
+      personName: 'Mom',
+      direction: 'iOwe',
+      principalTotal: 33000,
+      paidTotal: 10000,
+      remainingBalance: 23000,
+      status: 'open',
+      originMonth: prevMonth2,
+      lastActivityMonth: prevMonth1,
+      carriedFromMonth: prevMonth1,
+    },
+    {
+      id: 'debt_equity',
+      personId: 'per_equity',
+      personName: 'Equity Bank',
+      direction: 'iOwe',
+      principalTotal: 100000,
+      paidTotal: 40000,
+      remainingBalance: 60000,
+      status: 'open',
+      originMonth: prevMonth2,
+      lastActivityMonth: nowMonth,
+      carriedFromMonth: prevMonth1,
+    },
+    {
+      id: 'debt_kwizera',
+      personId: 'per_kwizera',
+      personName: 'Kwizera',
+      direction: 'theyOwe',
+      principalTotal: 25000,
+      paidTotal: 10000,
+      remainingBalance: 15000,
+      status: 'open',
+      originMonth: prevMonth1,
+      lastActivityMonth: prevMonth1,
+      carriedFromMonth: prevMonth1,
+    },
+    {
+      id: 'debt_biz_loan',
+      personName: 'Kigali Roast Co (Loan)',
+      direction: 'iOwe',
+      businessId: 'biz_roast',
+      principalTotal: 20000,
+      paidTotal: 0,
+      remainingBalance: 20000,
+      status: 'open',
+      originMonth: nowMonth,
+      lastActivityMonth: nowMonth,
+    },
+  ];
+  for (const d of debts) {
+    batch.set(doc(db, 'users', uid, 'debts', d.id), {
+      ...d,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // Transactions including 4 transactions grouped into "Kigali Coffee Event"
+  const demoTxs = [
+    { id: 'tx_d1', month: prevMonth1, date: `${prevMonth1}-15`, type: 'income', amount: 350000, accountId: 'acc_equity', incomeStreamId: 'str_salary', incomeSourceId: 'src_comp_a', note: 'Salary' },
+    { id: 'tx_d2', month: prevMonth1, date: `${prevMonth1}-18`, type: 'debt_payment', amount: 10000, accountId: 'acc_momo', personId: 'per_mom', debtId: 'debt_mom', note: 'Paid Mom 10k' },
+    { id: 'tx_d3', month: nowMonth, date: `${nowMonth}-02`, type: 'expense', amount: 50000, accountId: 'acc_equity', budgetItemId: 'bi_rent', note: 'Monthly rent' },
+    { id: 'tx_d4', month: nowMonth, date: `${nowMonth}-03`, type: 'business_investment', amount: 50000, accountId: 'acc_equity', budgetItemId: 'bi_inv_roast', businessId: 'biz_roast', note: 'Roaster maintenance' },
+    { id: 'tx_d5', month: nowMonth, date: `${nowMonth}-05`, type: 'business_draw', amount: 20000, accountId: 'acc_momo', businessId: 'biz_roast', businessDrawKind: 'loan', debtId: 'debt_biz_loan', note: 'Short-term draw loan' },
+    { id: 'tx_d6', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 1500, accountId: 'acc_cash', budgetItemId: 'bi_trans', groupId: 'grp_event', taskId: 'tsk_event', note: 'Moto to event' },
+    { id: 'tx_d7', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 1500, accountId: 'acc_cash', budgetItemId: 'bi_trans', groupId: 'grp_event', taskId: 'tsk_event', note: 'Moto back' },
+    { id: 'tx_d8', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 6500, accountId: 'acc_momo', budgetItemId: 'bi_food', groupId: 'grp_event', taskId: 'tsk_event', note: 'Lunch at event' },
+    { id: 'tx_d9', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 12000, accountId: 'acc_momo', budgetItemId: 'bi_food', groupId: 'grp_event', taskId: 'tsk_event', note: 'Business book' },
+    { id: 'tx_d10', month: nowMonth, date: `${nowMonth}-09`, type: 'income', amount: 250000, accountId: 'acc_equity', incomeStreamId: 'str_salary', incomeSourceId: 'src_comp_a', note: 'Salary advance' },
+  ];
+  for (const tx of demoTxs) {
+    batch.set(doc(db, 'users', uid, 'transactions', tx.id), {
+      ...tx,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  batch.set(doc(db, 'users', uid, 'transactionGroups', 'grp_event'), {
+    id: 'grp_event',
+    ownerId: uid,
+    name: 'Kigali Coffee Event',
+    taskId: 'tsk_event',
+    businessId: 'biz_roast',
+    transactionIds: ['tx_d6', 'tx_d7', 'tx_d8', 'tx_d9'],
+    totalAmount: 21500,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  // 5 Tasks
+  const tasks = [
+    {
+      id: 'tsk_event',
+      title: 'Attend Kigali Coffee Event',
+      description: 'Meet wholesale buyers and pick up sample packaging.',
+      status: 'done',
+      progress: 100,
+      priority: 'high',
+      dueDate: `${nowMonth}-07`,
+      associationType: 'business',
+      associationId: 'biz_roast',
+      associationLabel: 'Kigali Roast Co',
+      collaborators: ['per_aline'],
+      subtasks: [
+        { id: 'st1', title: 'Print flyers', done: true },
+        { id: 'st2', title: 'Collect tasting feedback', done: true },
+      ],
+      linkedTransactionIds: ['tx_d6', 'tx_d7', 'tx_d8', 'tx_d9'],
+      linkedGroupIds: ['grp_event'],
+      totalSpent: 21500,
+    },
+    {
+      id: 'tsk_tax',
+      title: 'File monthly RRA declaration',
+      status: 'doing',
+      progress: 50,
+      priority: 'urgent',
+      dueDate: today,
+      associationType: 'business',
+      associationId: 'biz_roast',
+      associationLabel: 'Kigali Roast Co',
+      collaborators: [],
+      subtasks: [
+        { id: 'st3', title: 'Export invoices', done: true },
+        { id: 'st4', title: 'Submit on EBM portal', done: false },
+      ],
+      linkedTransactionIds: [],
+      linkedGroupIds: [],
+      totalSpent: 0,
+    },
+    {
+      id: 'tsk_kwizera',
+      title: 'Follow up Kwizera repayment',
+      status: 'todo',
+      progress: 0,
+      priority: 'med',
+      dueDate: today,
+      associationType: 'person',
+      associationId: 'per_kwizera',
+      associationLabel: 'Kwizera',
+      collaborators: ['per_kwizera'],
+      subtasks: [],
+      linkedTransactionIds: [],
+      linkedGroupIds: [],
+      totalSpent: 0,
+    },
+    {
+      id: 'tsk_pack',
+      title: 'Order kraft coffee bags',
+      status: 'todo',
+      progress: 0,
+      priority: 'high',
+      dueDate: `${nowMonth}-20`,
+      associationType: 'business',
+      associationId: 'biz_roast',
+      associationLabel: 'Kigali Roast Co',
+      collaborators: ['per_aline'],
+      subtasks: [
+        { id: 'st5', title: 'Approve dieline', done: false },
+      ],
+      linkedTransactionIds: [],
+      linkedGroupIds: [],
+      totalSpent: 0,
+    },
+    {
+      id: 'tsk_gym',
+      title: 'Renew gym pass',
+      status: 'todo',
+      progress: 0,
+      priority: 'low',
+      dueDate: `${nowMonth}-28`,
+      associationType: 'project',
+      associationLabel: 'Health',
+      collaborators: [],
+      subtasks: [],
+      linkedTransactionIds: [],
+      linkedGroupIds: [],
+      totalSpent: 0,
+    },
+  ];
+  for (const t of tasks) {
+    batch.set(doc(db, 'users', uid, 'tasks', t.id), {
+      ...t,
+      ownerId: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // Mark onboarding complete
+  batch.update(doc(db, 'users', uid), {
+    onboardingDone: true,
+    updatedAt: serverTimestamp(),
+  });
+
+  await batch.commit();
+}
+
+export async function wipeUserDataForReset(uid: string): Promise<void> {
+  const collectionsToClear = [
+    'accounts',
+    'people',
+    'businesses',
+    'incomeStreams',
+    'incomeSources',
+    'debts',
+    'transactions',
+    'transactionGroups',
+    'tasks',
+    'expectedIncomeEvents',
+    'notifications',
+  ];
+
+  // Clear months & nested budgetItems
+  const monthsSnap = await getDocs(query(collection(db, 'users', uid, 'months'), where('ownerId', '==', uid), limit(100)));
+  for (const mDoc of monthsSnap.docs) {
+    const itemsSnap = await getDocs(
+      query(collection(db, 'users', uid, 'months', mDoc.id, 'budgetItems'), where('ownerId', '==', uid), limit(200)),
+    );
+    const b = writeBatch(db);
+    itemsSnap.docs.forEach((d) => b.delete(d.ref));
+    b.delete(mDoc.ref);
+    await b.commit();
+  }
+
+  for (const colName of collectionsToClear) {
+    const snap = await getDocs(query(collection(db, 'users', uid, colName), where('ownerId', '==', uid), limit(300)));
+    if (!snap.empty) {
+      const b = writeBatch(db);
+      snap.docs.forEach((d) => b.delete(d.ref));
+      await b.commit();
+    }
+  }
+
+  await updateDoc(doc(db, 'users', uid), {
+    onboardingDone: false,
+    resetPending: false,
+    updatedAt: serverTimestamp(),
+  });
+}

@@ -1,0 +1,313 @@
+import { z } from 'zod';
+
+export const ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+export const MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
+export const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+export const CurrencyCodeSchema = z.enum(['RWF', 'USD', 'EUR', 'KES', 'UGX', 'GBP']);
+export type CurrencyCode = z.infer<typeof CurrencyCodeSchema>;
+
+export const CURRENCY_META: Record<CurrencyCode, { symbol: string; decimals: number; label: string }> = {
+  RWF: { symbol: 'RWF', decimals: 0, label: 'Rwandan Franc (RWF)' },
+  USD: { symbol: '$', decimals: 2, label: 'US Dollar (USD)' },
+  EUR: { symbol: '€', decimals: 2, label: 'Euro (EUR)' },
+  KES: { symbol: 'KES', decimals: 0, label: 'Kenyan Shilling (KES)' },
+  UGX: { symbol: 'UGX', decimals: 0, label: 'Ugandan Shilling (UGX)' },
+  GBP: { symbol: '£', decimals: 2, label: 'British Pound (GBP)' },
+};
+
+export const BudgetCategorySchema = z.enum([
+  'necessities',
+  'debts',
+  'receivables',
+  'purchases',
+  'investments',
+  'savings',
+]);
+export type BudgetCategory = z.infer<typeof BudgetCategorySchema>;
+
+export const BudgetItemStatusSchema = z.enum(['planned', 'partial', 'done', 'carried']);
+export type BudgetItemStatus = z.infer<typeof BudgetItemStatusSchema>;
+
+export const TransactionTypeSchema = z.enum([
+  'expense',
+  'income',
+  'debt_borrowed',
+  'debt_payment',
+  'lent',
+  'lent_repayment',
+  'business_investment',
+  'business_draw',
+  'transfer',
+]);
+export type TransactionType = z.infer<typeof TransactionTypeSchema>;
+
+export const IncomeFrequencySchema = z.enum(['weekly', 'biweekly', 'monthly', 'yearly', 'one_off']);
+export type IncomeFrequency = z.infer<typeof IncomeFrequencySchema>;
+
+export const TaskStatusSchema = z.enum(['todo', 'doing', 'done']);
+export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+
+export const TaskPrioritySchema = z.enum(['low', 'med', 'high', 'urgent']);
+export type TaskPriority = z.infer<typeof TaskPrioritySchema>;
+
+export const NotificationPrefsSchema = z.object({
+  overspend: z.boolean().default(true),
+  nearLimit: z.boolean().default(true),
+  notEarning: z.boolean().default(true),
+  notEarningDays: z.number().int().min(1).max(60).default(7),
+  incomeDue: z.boolean().default(true),
+  debtReminders: z.boolean().default(true),
+  monthStart: z.boolean().default(true),
+  quietStart: z.string().regex(/^\d{2}:\d{2}$/).default('22:00'),
+  quietEnd: z.string().regex(/^\d{2}:\d{2}$/).default('07:00'),
+  pushEnabled: z.boolean().default(false),
+});
+export type NotificationPrefs = z.infer<typeof NotificationPrefsSchema>;
+
+export const UserProfileSchema = z.object({
+  ownerId: z.string().regex(ID_REGEX),
+  name: z.string().min(1).max(120),
+  email: z.string().email().max(200),
+  currency: CurrencyCodeSchema.default('RWF'),
+  timezone: z.string().min(1).max(80).default('Africa/Kigali'),
+  reportFrequency: z.enum(['off', 'weekly', 'monthly']).default('weekly'),
+  reportDay: z.number().int().min(0).max(28).default(1),
+  notificationPrefs: NotificationPrefsSchema,
+  referralCode: z.string().min(4).max(32),
+  referredBy: z.string().max(32).nullable().optional(),
+  onboardingDone: z.boolean().default(false),
+  resetPending: z.boolean().default(false),
+  recurringTemplate: z
+    .array(
+      z.object({
+        title: z.string().min(1).max(80),
+        category: BudgetCategorySchema,
+        plannedAmount: z.number().int().min(0),
+      }),
+    )
+    .max(50)
+    .default([]),
+});
+export type UserProfile = z.infer<typeof UserProfileSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const AccountSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  name: z.string().min(1).max(60),
+  type: z.enum(['cash', 'mobile_money', 'bank', 'other']),
+  openingBalance: z.number().int(),
+  currentBalance: z.number().int(),
+});
+export type Account = z.infer<typeof AccountSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const PersonSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  name: z.string().min(1).max(80),
+  phone: z.string().max(40).optional(),
+  note: z.string().max(200).optional(),
+});
+export type Person = z.infer<typeof PersonSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const BusinessSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  name: z.string().min(1).max(80),
+  note: z.string().max(200).optional(),
+});
+export type Business = z.infer<typeof BusinessSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const IncomeStreamSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  name: z.string().min(1).max(80),
+  expectedAmount: z.number().int().min(0),
+  frequency: IncomeFrequencySchema,
+  nextDueDate: z.string().regex(DATE_REGEX),
+  active: z.boolean().default(true),
+});
+export type IncomeStream = z.infer<typeof IncomeStreamSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const IncomeSourceSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  streamId: z.string().regex(ID_REGEX),
+  name: z.string().min(1).max(80),
+  businessId: z.string().regex(ID_REGEX).optional(),
+  expectedAmount: z.number().int().min(0).optional(),
+});
+export type IncomeSource = z.infer<typeof IncomeSourceSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const BudgetItemSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  month: z.string().regex(MONTH_REGEX),
+  category: BudgetCategorySchema,
+  title: z.string().min(1).max(100),
+  plannedAmount: z.number().int().min(0),
+  spentAmount: z.number().int().min(0).default(0),
+  personId: z.string().regex(ID_REGEX).optional(),
+  businessId: z.string().regex(ID_REGEX).optional(),
+  debtId: z.string().regex(ID_REGEX).optional(),
+  status: BudgetItemStatusSchema.default('planned'),
+  carriedFromMonth: z.string().regex(MONTH_REGEX).optional(),
+  sortOrder: z.number().int().min(0).max(10000).default(0),
+});
+export type BudgetItem = z.infer<typeof BudgetItemSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const DebtSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  personId: z.string().regex(ID_REGEX).optional(),
+  personName: z.string().min(1).max(100),
+  direction: z.enum(['iOwe', 'theyOwe']),
+  businessId: z.string().regex(ID_REGEX).optional(),
+  principalTotal: z.number().int().min(0),
+  paidTotal: z.number().int().min(0),
+  remainingBalance: z.number().int().min(0),
+  status: z.enum(['open', 'settled']),
+  originMonth: z.string().regex(MONTH_REGEX),
+  lastActivityMonth: z.string().regex(MONTH_REGEX),
+  carriedFromMonth: z.string().regex(MONTH_REGEX).optional(),
+  dueDate: z.string().regex(DATE_REGEX).optional(),
+});
+export type Debt = z.infer<typeof DebtSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const TransactionSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  month: z.string().regex(MONTH_REGEX),
+  date: z.string().regex(DATE_REGEX),
+  type: TransactionTypeSchema,
+  amount: z.number().int().positive(),
+  accountId: z.string().regex(ID_REGEX),
+  toAccountId: z.string().regex(ID_REGEX).optional(),
+  budgetItemId: z.string().regex(ID_REGEX).optional(),
+  freeCategory: z.string().max(60).optional(),
+  note: z.string().max(240).optional(),
+  personId: z.string().regex(ID_REGEX).optional(),
+  debtId: z.string().regex(ID_REGEX).optional(),
+  businessId: z.string().regex(ID_REGEX).optional(),
+  businessDrawKind: z.enum(['income', 'loan']).optional(),
+  taskId: z.string().regex(ID_REGEX).optional(),
+  groupId: z.string().regex(ID_REGEX).optional(),
+  incomeStreamId: z.string().regex(ID_REGEX).optional(),
+  incomeSourceId: z.string().regex(ID_REGEX).optional(),
+  expectedIncomeEventId: z.string().regex(ID_REGEX).optional(),
+});
+export type Transaction = z.infer<typeof TransactionSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const TransactionGroupSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  name: z.string().min(1).max(100),
+  taskId: z.string().regex(ID_REGEX).optional(),
+  businessId: z.string().regex(ID_REGEX).optional(),
+  transactionIds: z.array(z.string().regex(ID_REGEX)).min(1).max(100),
+  totalAmount: z.number().int().min(0),
+});
+export type TransactionGroup = z.infer<typeof TransactionGroupSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const SubtaskSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  title: z.string().min(1).max(120),
+  done: z.boolean(),
+  dueDate: z.string().regex(DATE_REGEX).optional(),
+});
+export type Subtask = z.infer<typeof SubtaskSchema>;
+
+export const TaskSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  title: z.string().min(1).max(160),
+  description: z.string().max(500).optional(),
+  status: TaskStatusSchema.default('todo'),
+  progress: z.number().int().min(0).max(100).default(0),
+  priority: TaskPrioritySchema.default('med'),
+  dueDate: z.string().regex(DATE_REGEX).optional(),
+  associationType: z.enum(['none', 'business', 'project', 'person']).default('none'),
+  associationId: z.string().max(128).optional(),
+  associationLabel: z.string().max(100).optional(),
+  collaborators: z.array(z.string().regex(ID_REGEX)).max(20).default([]),
+  subtasks: z.array(SubtaskSchema).max(50).default([]),
+  linkedTransactionIds: z.array(z.string().regex(ID_REGEX)).max(100).default([]),
+  linkedGroupIds: z.array(z.string().regex(ID_REGEX)).max(50).default([]),
+  totalSpent: z.number().int().min(0).default(0),
+});
+export type Task = z.infer<typeof TaskSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const ExpectedIncomeEventSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  streamId: z.string().regex(ID_REGEX),
+  streamName: z.string().min(1).max(80),
+  dueDate: z.string().regex(DATE_REGEX),
+  month: z.string().regex(MONTH_REGEX),
+  expectedAmount: z.number().int().min(0),
+  actualAmount: z.number().int().min(0).default(0),
+  status: z.enum(['pending', 'received', 'partial', 'missed']).default('pending'),
+  sourceId: z.string().regex(ID_REGEX).optional(),
+  accountId: z.string().regex(ID_REGEX).optional(),
+  transactionId: z.string().regex(ID_REGEX).optional(),
+});
+export type ExpectedIncomeEvent = z.infer<typeof ExpectedIncomeEventSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
+export const NotificationItemSchema = z.object({
+  id: z.string().regex(ID_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  type: z.enum(['overspend', 'near_limit', 'not_earning', 'income_due', 'debt_reminder', 'month_start', 'system']),
+  title: z.string().min(1).max(120),
+  body: z.string().min(1).max(400),
+  read: z.boolean().default(false),
+  actionRoute: z.string().max(120).optional(),
+  dedupeKey: z.string().max(160).optional(),
+});
+export type NotificationItem = z.infer<typeof NotificationItemSchema> & {
+  createdAt?: unknown;
+};
+
+export const PushSubscriptionSchema = z.object({
+  endpoint: z.string().url().max(500),
+  keys: z.object({
+    p256dh: z.string().min(10).max(300),
+    auth: z.string().min(6).max(100),
+  }),
+});
+export type PushSubscriptionInput = z.infer<typeof PushSubscriptionSchema>;

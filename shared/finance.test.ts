@@ -1,0 +1,265 @@
+import { describe, expect, it } from 'vitest';
+import {
+  advanceDueDate,
+  applyDebtMutation,
+  buildNextMonthBudgetDraft,
+  computeBudgetProgress,
+  computeBusinessPosition,
+  computeTaskProgress,
+  formatMoney,
+  generateDueIncomeEvents,
+  getAccountDeltas,
+  sumTransactionsByIds,
+} from './finance';
+import type { BudgetItem, Debt, IncomeStream, Transaction } from './schemas';
+
+describe('Mali Financial Engine (integer math & rules)', () => {
+  it('formats RWF and compact k shorthand accurately', () => {
+    expect(formatMoney(150000, 'RWF')).toBe('150,000');
+    expect(formatMoney(150000, 'RWF', { compact: true })).toBe('150k');
+    expect(formatMoney(33500, 'RWF', { compact: true })).toBe('33.5k');
+    expect(formatMoney(150000, 'USD', { withSymbol: true })).toBe('$1,500.00');
+  });
+
+  it('computes exact account balance deltas for expenses, income, and transfers', () => {
+    expect(getAccountDeltas({ type: 'expense', amount: 1000, accountId: 'acc1' })).toEqual({ acc1: -1000 });
+    expect(getAccountDeltas({ type: 'income', amount: 80000, accountId: 'acc1' })).toEqual({ acc1: 80000 });
+    expect(getAccountDeltas({ type: 'transfer', amount: 5000, accountId: 'acc1', toAccountId: 'acc2' })).toEqual({
+      acc1: -5000,
+      acc2: 5000,
+    });
+  });
+
+  it('computes budget remaining and overspend correctly', () => {
+    const ok = computeBudgetProgress(30000, 1000);
+    expect(ok.remaining).toBe(29000);
+    expect(ok.overBy).toBe(0);
+    expect(ok.status).toBe('partial');
+
+    const over = computeBudgetProgress(30000, 35000);
+    expect(over.remaining).toBe(-5000);
+    expect(over.overBy).toBe(5000);
+    expect(over.status).toBe('done');
+  });
+
+  it('enforces Rule B (top-up existing debt) and Rule C (partial payment)', () => {
+    // Initial borrow 20,000 from Mom
+    const d1 = applyDebtMutation({
+      ownerId: 'u1',
+      idIfNew: 'debt_mom',
+      personId: 'p_mom',
+      personName: 'Mom',
+      direction: 'iOwe',
+      kind: 'increase',
+      amount: 20000,
+      month: '2026-10',
+    });
+    expect(d1.remainingBalance).toBe(20000);
+
+    // Top-up another 13,000 -> same row becomes 33,000
+    const d2 = applyDebtMutation({
+      existingDebt: d1,
+      ownerId: 'u1',
+      idIfNew: 'ignored',
+      personId: 'p_mom',
+      personName: 'Mom',
+      direction: 'iOwe',
+      kind: 'increase',
+      amount: 13000,
+      month: '2026-11',
+    });
+    expect(d2.id).toBe('debt_mom');
+    expect(d2.principalTotal).toBe(33000);
+    expect(d2.remainingBalance).toBe(33000);
+
+    // Partial payment of 10,000 -> 23,000 left
+    const d3 = applyDebtMutation({
+      existingDebt: d2,
+      ownerId: 'u1',
+      idIfNew: 'ignored',
+      personId: 'p_mom',
+      personName: 'Mom',
+      direction: 'iOwe',
+      kind: 'repayment',
+      amount: 10000,
+      month: '2026-11',
+    });
+    expect(d3.paidTotal).toBe(10000);
+    expect(d3.remainingBalance).toBe(23000);
+    expect(d3.status).toBe('open');
+  });
+
+  it('enforces Rule A carry-over of unpaid debts and recurring necessities to next month', () => {
+    const prevItems: BudgetItem[] = [
+      {
+        id: 'b1',
+        ownerId: 'u1',
+        month: '2026-11',
+        category: 'necessities',
+        title: 'Rent',
+        plannedAmount: 50000,
+        spentAmount: 50000,
+        status: 'done',
+        sortOrder: 0,
+      },
+      {
+        id: 'b2',
+        ownerId: 'u1',
+        month: '2026-11',
+        category: 'purchases',
+        title: 'Headphones',
+        plannedAmount: 25000,
+        spentAmount: 0,
+        status: 'planned',
+        sortOrder: 1,
+      },
+    ];
+    const openDebts: Debt[] = [
+      {
+        id: 'debt_mom',
+        ownerId: 'u1',
+        personId: 'p_mom',
+        personName: 'Mom',
+        direction: 'iOwe',
+        principalTotal: 33000,
+        paidTotal: 10000,
+        remainingBalance: 23000,
+        status: 'open',
+        originMonth: '2026-10',
+        lastActivityMonth: '2026-11',
+      },
+      {
+        id: 'debt_settled',
+        ownerId: 'u1',
+        personId: 'p_kwizera',
+        personName: 'Kwizera',
+        direction: 'theyOwe',
+        principalTotal: 10000,
+        paidTotal: 10000,
+        remainingBalance: 0,
+        status: 'settled',
+        originMonth: '2026-10',
+        lastActivityMonth: '2026-11',
+      },
+    ];
+
+    const nextDraft = buildNextMonthBudgetDraft({
+      ownerId: 'u1',
+      fromMonth: '2026-11',
+      toMonth: '2026-12',
+      previousItems: prevItems,
+      openDebts,
+    });
+
+    // Only Rent (necessities) and Mom's open 23k debt should carry over
+    expect(nextDraft).toHaveLength(2);
+    expect(nextDraft[0].title).toBe('Rent');
+    expect(nextDraft[0].plannedAmount).toBe(50000);
+    expect(nextDraft[1].category).toBe('debts');
+    expect(nextDraft[1].plannedAmount).toBe(23000);
+    expect(nextDraft[1].status).toBe('carried');
+    expect(nextDraft[1].carriedFromMonth).toBe('2026-11');
+  });
+
+  it('computes business investment, loan draw, and net position', () => {
+    const txs: Transaction[] = [
+      {
+        id: 't1',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-01',
+        type: 'business_investment',
+        amount: 100000,
+        accountId: 'a1',
+        businessId: 'biz1',
+      },
+      {
+        id: 't2',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-05',
+        type: 'business_draw',
+        amount: 40000,
+        accountId: 'a1',
+        businessId: 'biz1',
+        businessDrawKind: 'loan',
+      },
+      {
+        id: 't3',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-10',
+        type: 'business_draw',
+        amount: 60000,
+        accountId: 'a1',
+        businessId: 'biz1',
+        businessDrawKind: 'income',
+      },
+    ];
+    const debts: Debt[] = [
+      {
+        id: 'd_biz',
+        ownerId: 'u1',
+        personName: 'Business A (Loan)',
+        direction: 'iOwe',
+        businessId: 'biz1',
+        principalTotal: 40000,
+        paidTotal: 15000,
+        remainingBalance: 25000,
+        status: 'open',
+        originMonth: '2026-12',
+        lastActivityMonth: '2026-12',
+      },
+    ];
+
+    const pos = computeBusinessPosition('biz1', txs, debts);
+    expect(pos.invested).toBe(100000);
+    expect(pos.profitTaken).toBe(60000);
+    expect(pos.loanTaken).toBe(40000);
+    expect(pos.outstandingLoan).toBe(25000);
+    expect(pos.totalTakenOut).toBe(100000);
+    expect(pos.netPosition).toBe(-65000);
+    expect(pos.inProfit).toBe(false);
+  });
+
+  it('handles income expectation scheduling and advancement', () => {
+    expect(advanceDueDate('2026-12-01', 'weekly')).toBe('2026-12-08');
+    expect(advanceDueDate('2026-12-01', 'biweekly')).toBe('2026-12-15');
+    expect(advanceDueDate('2026-12-01', 'monthly')).toBe('2027-01-01');
+    expect(advanceDueDate('2026-12-01', 'one_off')).toBeNull();
+
+    const streams: IncomeStream[] = [
+      {
+        id: 's1',
+        ownerId: 'u1',
+        name: 'Salary',
+        expectedAmount: 100000,
+        frequency: 'monthly',
+        nextDueDate: '2026-12-11',
+        active: true,
+      },
+    ];
+    const due = generateDueIncomeEvents(streams, '2026-12-11', new Set());
+    expect(due).toHaveLength(1);
+    expect(due[0].stream.name).toBe('Salary');
+  });
+
+  it('computes transaction group totals and subtask progress', () => {
+    const txs: Transaction[] = [
+      { id: 't1', ownerId: 'u1', month: '2026-12', date: '2026-12-11', type: 'expense', amount: 1500, accountId: 'a1' },
+      { id: 't2', ownerId: 'u1', month: '2026-12', date: '2026-12-11', type: 'expense', amount: 1500, accountId: 'a1' },
+      { id: 't3', ownerId: 'u1', month: '2026-12', date: '2026-12-11', type: 'expense', amount: 5000, accountId: 'a1' },
+      { id: 't4', ownerId: 'u1', month: '2026-12', date: '2026-12-11', type: 'expense', amount: 12000, accountId: 'a1' },
+    ];
+    expect(sumTransactionsByIds(txs, ['t1', 't2', 't3', 't4'])).toBe(20000);
+    expect(
+      computeTaskProgress(
+        [
+          { id: 's1', title: 'A', done: true },
+          { id: 's2', title: 'B', done: false },
+        ],
+        0,
+      ),
+    ).toBe(50);
+  });
+});

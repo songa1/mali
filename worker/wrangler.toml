@@ -1,0 +1,27 @@
+name = "mali-worker"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[vars]
+APP_URL = "https://mali.pages.dev"
+
+[[kv_namespaces]]
+binding = "MALI_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[r2_buckets]]
+binding = "MALI_ARCHIVE"
+bucket_name = "mali-reset-archives"
+
+[[queues.producers]]
+binding = "MALI_QUEUE"
+queue = "mali-notifications-and-reports"
+
+[[queues.consumers]]
+queue = "mali-notifications-and-reports"
+max_batch_size = 20
+max_batch_timeout = 10
+
+[triggers]
+# Daily at 06:00 UTC: income reminders, inactivity checks, scheduled reports, and 30-day R2 purge
+crons = ["0 6 * * *"]
