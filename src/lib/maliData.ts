@@ -29,6 +29,7 @@ import {
   AccountSchema,
   BudgetItemSchema,
   BusinessSchema,
+  CategoryLimitsSchema,
   IncomeSourceSchema,
   IncomeStreamSchema,
   PersonSchema,
@@ -39,11 +40,13 @@ import {
   type BudgetCategory,
   type BudgetItem,
   type Business,
+  type CategoryLimits,
   type CurrencyCode,
   type Debt,
   type ExpectedIncomeEvent,
   type IncomeSource,
   type IncomeStream,
+  type MonthContainer,
   type NotificationItem,
   type NotificationPrefs,
   type Person,
@@ -408,6 +411,39 @@ export async function ensureMonthContainer(uid: string, month: string): Promise<
   }
 }
 
+export async function updateCategoryLimit(
+  uid: string,
+  month: string,
+  category: BudgetCategory,
+  limitAmount: number | null,
+): Promise<void> {
+  const path = `users/${uid}/months/${month}`;
+  await ensureMonthContainer(uid, month);
+  try {
+    const monthRef = doc(db, 'users', uid, 'months', month);
+    const snap = await getDoc(monthRef);
+    const currentLimits: CategoryLimits = snap.exists()
+      ? ((snap.data() as MonthContainer).categoryLimits ?? {})
+      : {};
+    const nextLimits: Record<string, number> = {};
+    for (const [k, v] of Object.entries(currentLimits)) {
+      if (typeof v === 'number' && v >= 0 && k !== category) {
+        nextLimits[k] = Math.round(v);
+      }
+    }
+    if (limitAmount !== null && limitAmount > 0) {
+      nextLimits[category] = Math.round(limitAmount);
+    }
+    const validated = CategoryLimitsSchema.parse(nextLimits);
+    await updateDoc(monthRef, {
+      categoryLimits: validated,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
 export async function saveBudgetItem(
   uid: string,
   input: {
@@ -494,14 +530,8 @@ export async function commitMonthBudgetDraft(
   items: Array<Omit<BudgetItem, 'createdAt' | 'updatedAt'>>,
 ): Promise<void> {
   try {
+    await ensureMonthContainer(uid, toMonth);
     const batch = writeBatch(db);
-    const monthRef = doc(db, 'users', uid, 'months', toMonth);
-    batch.set(monthRef, {
-      id: toMonth,
-      ownerId: uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
 
     for (const item of items) {
       const parsed = BudgetItemSchema.parse(stripUndefined({ ...item, ownerId: uid, month: toMonth }));

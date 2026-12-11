@@ -130,6 +130,57 @@ export function computeBudgetProgress(plannedAmount: number, spentAmount: number
   return { remaining, overBy, pct, status };
 }
 
+export type CategoryLimitLevel = 'none' | 'ok' | 'warning' | 'over';
+
+/**
+ * Computes progress and warning level for a category-level monthly budget limit.
+ * - 'ok': below 80% of limit
+ * - 'warning': 80% to 100% of limit
+ * - 'over': spent strictly exceeds limit
+ * - 'none': no limit configured (limitAmount <= 0)
+ */
+export function computeCategoryLimitProgress(
+  spentAmount: number,
+  limitAmount: number | undefined | null,
+): {
+  limit: number;
+  spent: number;
+  remaining: number;
+  overBy: number;
+  pct: number;
+  rawPct: number;
+  level: CategoryLimitLevel;
+} {
+  const spent = Math.max(0, Math.round(spentAmount));
+  const limit = Math.max(0, Math.round(limitAmount ?? 0));
+
+  if (limit <= 0) {
+    return {
+      limit: 0,
+      spent,
+      remaining: 0,
+      overBy: 0,
+      pct: 0,
+      rawPct: 0,
+      level: 'none',
+    };
+  }
+
+  const rawPct = Math.round((spent / limit) * 100);
+  const pct = Math.min(100, rawPct);
+  const remaining = Math.max(0, limit - spent);
+  const overBy = spent > limit ? spent - limit : 0;
+
+  let level: CategoryLimitLevel = 'ok';
+  if (spent > limit) {
+    level = 'over';
+  } else if (rawPct >= 80) {
+    level = 'warning';
+  }
+
+  return { limit, spent, remaining, overBy, pct, rawPct, level };
+}
+
 /**
  * Applies a debt/receivable transaction to an existing Debt ledger row (Rule B top-up / Rule C partial payment)
  * or initializes a new Debt ledger row when none is open for (personId/businessId, direction).

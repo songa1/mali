@@ -4,6 +4,7 @@ import {
   applyDebtMutation,
   buildNextMonthBudgetDraft,
   computeBudgetProgress,
+  computeCategoryLimitProgress,
   computeBusinessPosition,
   computeTaskProgress,
   formatMoney,
@@ -261,5 +262,32 @@ describe('Mali Financial Engine (integer math & rules)', () => {
         0,
       ),
     ).toBe(50);
+  });
+
+  it('computes category-specific budget limit progress and warning levels', () => {
+    expect(computeCategoryLimitProgress(25000, undefined).level).toBe('none');
+
+    const ok = computeCategoryLimitProgress(50000, 100000);
+    expect(ok.level).toBe('ok');
+    expect(ok.pct).toBe(50);
+    expect(ok.remaining).toBe(50000);
+
+    const warn = computeCategoryLimitProgress(85000, 100000);
+    expect(warn.level).toBe('warning');
+    expect(warn.pct).toBe(85);
+    expect(warn.remaining).toBe(15000);
+    expect(warn.overBy).toBe(0);
+
+    const atLimit = computeCategoryLimitProgress(100000, 100000);
+    expect(atLimit.level).toBe('warning');
+    expect(atLimit.pct).toBe(100);
+    expect(atLimit.overBy).toBe(0);
+
+    const over = computeCategoryLimitProgress(120000, 100000);
+    expect(over.level).toBe('over');
+    expect(over.pct).toBe(100);
+    expect(over.rawPct).toBe(120);
+    expect(over.overBy).toBe(20000);
+    expect(over.remaining).toBe(0);
   });
 });

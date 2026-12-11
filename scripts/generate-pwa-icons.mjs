@@ -2,7 +2,7 @@
 /**
  * Generates PWA PNG icons (192x192, 512x512, maskable 512x512, apple-touch-icon 180x180)
  * from public/icon.svg. Uses sharp if installed, otherwise falls back to a built-in
- * zero-dependency anti-aliased PNG rasterizer matching the Mali "M" mark.
+ * zero-dependency anti-aliased PNG rasterizer matching the refined Mali emblem.
  *
  * Usage: node scripts/generate-pwa-icons.mjs
  */
@@ -20,17 +20,6 @@ if (!fs.existsSync(svgPath)) {
 }
 
 const svgContent = fs.readFileSync(svgPath, 'utf8');
-
-function extractPrimaryColor(svg) {
-  const fillMatch = svg.match(/<rect[^>]*fill="(#?[0-9a-fA-F]{6})"/);
-  if (!fillMatch) return [13, 122, 95];
-  const hex = fillMatch[1].replace('#', '');
-  return [
-    parseInt(hex.slice(0, 2), 16),
-    parseInt(hex.slice(2, 4), 16),
-    parseInt(hex.slice(4, 6), 16),
-  ];
-}
 
 function crc32(buf) {
   let c = 0xffffffff;
@@ -58,8 +47,8 @@ function encodePng(width, height, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
@@ -67,7 +56,7 @@ function encodePng(width, height, rgba) {
   const stride = width * 4 + 1;
   const raw = Buffer.alloc(stride * height);
   for (let y = 0; y < height; y++) {
-    raw[y * stride] = 0; // filter none
+    raw[y * stride] = 0;
     rgba.copy(raw, y * stride + 1, y * width * 4, (y + 1) * width * 4);
   }
   const compressed = zlib.deflateSync(raw, { level: 9 });
@@ -88,33 +77,79 @@ function pointInRoundedRect(x, y, size, radius) {
   return dx * dx + dy * dy <= radius * radius;
 }
 
-function pointInM(nx, ny) {
-  // Normalized [0, 1] coordinates matching the "M" path inside viewBox 512x512
-  // Left stem: x in [0.25, 0.34375], y in [0.28125, 0.71875]
-  // Right stem: x in [0.65625, 0.75], y in [0.28125, 0.71875]
-  if (ny < 0.28125 || ny > 0.71875) return false;
-  if (nx >= 0.25 && nx <= 0.34375) return true;
-  if (nx >= 0.65625 && nx <= 0.75) return true;
-
-  // Left diagonal: from (0.25..0.3515, 0.28125) down to (0.4726..0.5273, 0.6445)
-  if (nx >= 0.25 && nx <= 0.5 && ny >= 0.28125 && ny <= 0.6445) {
-    const t = (ny - 0.28125) / (0.6445 - 0.28125);
-    const center = 0.30 + t * (0.5 - 0.30);
-    if (Math.abs(nx - center) <= 0.052) return true;
+function pointInPolygon(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0];
+    const yi = poly[i][1];
+    const xj = poly[j][0];
+    const yj = poly[j][1];
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
   }
-  // Right diagonal: symmetric
-  if (nx >= 0.5 && nx <= 0.75 && ny >= 0.28125 && ny <= 0.6445) {
-    const t = (ny - 0.28125) / (0.6445 - 0.28125);
-    const center = 0.70 - t * (0.70 - 0.5);
-    if (Math.abs(nx - center) <= 0.052) return true;
-  }
-  return false;
+  return inside;
 }
 
-function renderIcon(size, { maskable = false, bgRgb }) {
+const LEFT_WING = [
+  [118, 368],
+  [118, 152],
+  [126, 144],
+  [174, 144],
+  [256, 258],
+  [256, 332],
+  [168, 208],
+  [168, 368],
+];
+
+const RIGHT_WING = [
+  [394, 368],
+  [394, 152],
+  [386, 144],
+  [338, 144],
+  [256, 258],
+  [256, 332],
+  [344, 208],
+  [344, 368],
+];
+
+const CREST_DIAMOND = [
+  [256, 122],
+  [284, 150],
+  [256, 178],
+  [228, 150],
+];
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function bgGradientColor(px, py) {
+  const t = Math.min(1, Math.max(0, (px * 0.45 + py * 0.55)));
+  const stops = [
+    { t: 0, rgb: [18, 153, 119] },   // #129977
+    { t: 0.55, rgb: [13, 122, 95] }, // #0D7A5F
+    { t: 1, rgb: [6, 78, 59] },      // #064E3B
+  ];
+  const s0 = t <= 0.55 ? stops[0] : stops[1];
+  const s1 = t <= 0.55 ? stops[1] : stops[2];
+  const localT = (t - s0.t) / (s1.t - s0.t);
+  return [
+    lerp(s0.rgb[0], s1.rgb[0], localT),
+    lerp(s0.rgb[1], s1.rgb[1], localT),
+    lerp(s0.rgb[2], s1.rgb[2], localT),
+  ];
+}
+
+function sampleForeground(vx, vy) {
+  if (pointInPolygon(vx, vy, CREST_DIAMOND)) return [110, 231, 183]; // #6EE7B7
+  if (pointInPolygon(vx, vy, LEFT_WING)) return [255, 255, 255];     // #FFFFFF
+  if (pointInPolygon(vx, vy, RIGHT_WING)) return [209, 250, 229];    // #D1FAE5
+  return null;
+}
+
+function renderIcon(size, { maskable = false }) {
   const rgba = Buffer.alloc(size * size * 4);
-  const cornerRadius = maskable ? 0 : size * (112 / 512);
-  // Maskable icons keep logo within central 72% safe zone
+  const cornerRadius = maskable ? 0 : size * (120 / 512);
   const pad = maskable ? 0.14 : 0;
 
   for (let y = 0; y < size; y++) {
@@ -129,24 +164,34 @@ function renderIcon(size, { maskable = false, bgRgb }) {
         continue;
       }
 
-      // 2x2 supersampling for crisp edges
-      let hits = 0;
+      const bg = bgGradientColor((x + 0.5) / size, (y + 0.5) / size);
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+
       for (let sy = 0; sy < 2; sy++) {
         for (let sx = 0; sx < 2; sx++) {
           const px = (x + 0.25 + sx * 0.5) / size;
           const py = (y + 0.25 + sy * 0.5) / size;
           const nx = (px - pad) / (1 - 2 * pad);
           const ny = (py - pad) / (1 - 2 * pad);
-          if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 && pointInM(nx, ny)) {
-            hits++;
+
+          const fg = nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1 ? sampleForeground(nx * 512, ny * 512) : null;
+          if (fg) {
+            rSum += fg[0];
+            gSum += fg[1];
+            bSum += fg[2];
+          } else {
+            rSum += bg[0];
+            gSum += bg[1];
+            bSum += bg[2];
           }
         }
       }
 
-      const alphaM = hits / 4;
-      rgba[idx] = Math.round(bgRgb[0] * (1 - alphaM) + 255 * alphaM);
-      rgba[idx + 1] = Math.round(bgRgb[1] * (1 - alphaM) + 255 * alphaM);
-      rgba[idx + 2] = Math.round(bgRgb[2] * (1 - alphaM) + 255 * alphaM);
+      rgba[idx] = Math.round(rSum / 4);
+      rgba[idx + 1] = Math.round(gSum / 4);
+      rgba[idx + 2] = Math.round(bSum / 4);
       rgba[idx + 3] = 255;
     }
   }
@@ -155,7 +200,6 @@ function renderIcon(size, { maskable = false, bgRgb }) {
 
 async function main() {
   fs.mkdirSync(publicDir, { recursive: true });
-  const bgRgb = extractPrimaryColor(svgContent);
 
   const targets = [
     { file: 'pwa-192x192.png', size: 192, maskable: false },
@@ -164,7 +208,6 @@ async function main() {
     { file: 'apple-touch-icon.png', size: 180, maskable: false },
   ];
 
-  // Try sharp if available (e.g. if user swaps SVG with complex paths)
   let sharp = null;
   try {
     const mod = await import('sharp');
@@ -184,7 +227,7 @@ async function main() {
             width: t.size,
             height: t.size,
             channels: 4,
-            background: { r: bgRgb[0], g: bgRgb[1], b: bgRgb[2], alpha: 1 },
+            background: { r: 13, g: 122, b: 95, alpha: 1 },
           },
         })
           .composite([{ input: logoBuf, gravity: 'center' }])
@@ -194,7 +237,7 @@ async function main() {
         await sharp(Buffer.from(svgContent)).resize(t.size, t.size).png().toFile(outPath);
       }
     } else {
-      const buf = renderIcon(t.size, { maskable: t.maskable, bgRgb });
+      const buf = renderIcon(t.size, { maskable: t.maskable });
       fs.writeFileSync(outPath, buf);
     }
     console.log(`Generated ${t.file} (${t.size}x${t.size}${t.maskable ? ', maskable' : ''})`);

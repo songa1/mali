@@ -162,12 +162,24 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCategoryLimits(limits) {
+      return limits is map
+        && limits.keys().hasOnly(['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings'])
+        && (!('necessities' in limits) || (limits.necessities is int && limits.necessities >= 0))
+        && (!('debts' in limits) || (limits.debts is int && limits.debts >= 0))
+        && (!('receivables' in limits) || (limits.receivables is int && limits.receivables >= 0))
+        && (!('purchases' in limits) || (limits.purchases is int && limits.purchases >= 0))
+        && (!('investments' in limits) || (limits.investments is int && limits.investments >= 0))
+        && (!('savings' in limits) || (limits.savings is int && limits.savings >= 0));
+    }
+
     function isValidMonthContainer(data, userId, monthId) {
       return data.keys().hasAll(['id', 'ownerId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'categoryLimits', 'createdAt', 'updatedAt'])
         && data.id == monthId
         && isValidMonth(monthId)
         && data.ownerId == userId
+        && (!('categoryLimits' in data) || isValidCategoryLimits(data.categoryLimits))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -472,7 +484,7 @@ service cloud.firestore {
           && isOwner(userId)
           && isValidMonthContainer(incoming(), userId, monthId)
           && immutableBasics(userId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['categoryLimits', 'updatedAt']);
         allow delete: if isValidId(userId) && isValidMonth(monthId) && isOwner(userId);
 
         match /budgetItems/{itemId} {

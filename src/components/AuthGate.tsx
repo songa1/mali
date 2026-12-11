@@ -53,26 +53,23 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
       {/* 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#131922]/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
         <div className="max-w-6xl mx-auto h-16 px-4 md:px-6 flex items-center justify-between gap-8">
-          {/* Zone 1: Single brand wordmark */}
           <a href="#top" className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-            <Logo size={30} />
+            <Logo size={32} />
             <span className="font-display text-lg font-bold tracking-tight">{strings.appName}</span>
           </a>
 
-          {/* Zone 2: Clean single-line nav links */}
           <nav aria-label="Landing sections" className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
             <a href="#ledger" className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0">
-              Budgets & Debts
+              Budgets
             </a>
             <a href="#tasks" className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0">
-              Tasks & Spend
+              Tasks
             </a>
             <a href="#reports" className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0">
-              Reports & PWA
+              Reports
             </a>
           </nav>
 
-          {/* Zone 3: Theme toggle + Primary action */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -97,13 +94,12 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
 
       {/* Hero Section */}
       <main id="top" className="flex-1">
-        <section className="max-w-6xl mx-auto px-4 md:px-6 pt-10 pb-14 md:py-20">
+        <section className="max-w-6xl mx-auto px-4 md:px-6 pt-10 pb-12 md:py-20">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
-            {/* Left Proposition */}
             <div className="lg:col-span-7 flex flex-col justify-center">
               {referralCode && (
                 <p className="mb-3 text-xs font-medium text-[#0D7A5F] dark:text-emerald-400">
-                  Invited with code {referralCode}
+                  Invite code · {referralCode}
                 </p>
               )}
 
@@ -111,12 +107,11 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
                 className="font-display font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-[1.08]"
                 style={{ fontSize: 'clamp(2.25rem, 4vw, 3.5rem)', textWrap: 'balance' }}
               >
-                Know every franc, debt, and task before the day starts.
+                Money, debts, and tasks in one calm view.
               </h1>
 
-              <p className="mt-5 text-base md:text-lg text-slate-600 dark:text-slate-400 max-w-xl leading-relaxed">
-                Mali replaces scattered notes and to-do lists with one calm ledger for your wallets,
-                monthly budgets, payables, businesses, and cost-linked tasks.
+              <p className="mt-4 text-base md:text-lg text-slate-600 dark:text-slate-400 max-w-md">
+                Wallets, monthly budgets, payables, and cost-linked to-dos.
               </p>
 
               {error && (
@@ -125,7 +120,7 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
                 </p>
               )}
 
-              <div className="mt-8 flex flex-wrap items-center gap-4">
+              <div className="mt-7 flex flex-wrap items-center gap-4">
                 <button
                   type="button"
                   onClick={handleSignIn}
@@ -138,19 +133,19 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
                 </button>
               </div>
 
-              <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-500 dark:text-slate-400">
+              <div className="mt-5 flex flex-wrap items-center gap-x-3.5 gap-y-2 text-xs text-slate-500 dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-[#0D7A5F] dark:text-emerald-400" />
-                  Owner-only Firestore
+                  Private
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>Works offline as a PWA</span>
+                <span>Offline PWA</span>
                 <span aria-hidden="true">·</span>
-                <span>Exact integer math</span>
+                <span>Integer math</span>
               </div>
             </div>
 
-            {/* Right Interactive Product Preview */}
+            {/* Live Ledger Preview Card */}
             <div className="lg:col-span-5 flex flex-col justify-center">
               <div className="rounded-3xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-6 space-y-5">
                 <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
@@ -165,18 +160,16 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
                   </div>
                 </div>
 
-                {/* Sample Budget Row */}
                 <div>
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-slate-900 dark:text-slate-100">Transport</span>
-                    <span className="font-money font-semibold text-slate-700 dark:text-slate-300">29,000 left</span>
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">Necessities</span>
+                    <span className="font-money font-semibold text-amber-600 dark:text-amber-400">85% limit</span>
                   </div>
-                  <div className="mt-2 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                    <div className="h-full bg-[#0D7A5F]" style={{ width: '25%' }} />
+                  <div className="mt-2 h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div className="h-full bg-amber-500 rounded-full" style={{ width: '85%' }} />
                   </div>
                 </div>
 
-                {/* Sample Carry-over Debt Row */}
                 <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
                   <div>
                     <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -189,17 +182,16 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
                   <TrendingUp className="w-4 h-4 text-slate-400 shrink-0" />
                 </div>
 
-                {/* Sample Linked Task Row */}
                 <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        Attend Kigali Coffee Event
+                        Kigali Coffee Event
                       </div>
                       <div className="text-xs text-slate-500 flex items-center gap-1.5">
                         <Layers className="w-3 h-3" />
-                        <span>4 grouped entries · Kigali Roast Co</span>
+                        <span>4 entries</span>
                       </div>
                     </div>
                   </div>
@@ -212,50 +204,46 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
           </div>
         </section>
 
-        {/* Capabilities Bento */}
+        {/* Minimal Capabilities Grid */}
         <section id="ledger" className="max-w-6xl mx-auto px-4 md:px-6 pb-16">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
-            <div className="md:col-span-7 rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-6">
-              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">01. Three-tap entry</div>
-              <h2 className="mt-2 text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Built for one-handed speed
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">01</div>
+              <h2 className="mt-2 text-base font-semibold text-slate-900 dark:text-slate-100">
+                3-tap entry
               </h2>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Enter an amount on the thumb keypad, tap Spent, Earned, Borrowed, or Transfer, and pick your
-                budget item. Every save updates your wallet balance and remaining allowance atomically.
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Instant wallet & budget sync.
               </p>
             </div>
 
-            <div className="md:col-span-5 rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-6">
-              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">02. Debt & loan rules</div>
-              <h2 className="mt-2 text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Automatic carry-over
+            <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">02</div>
+              <h2 className="mt-2 text-base font-semibold text-slate-900 dark:text-slate-100">
+                Auto carry-over
               </h2>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Unpaid payables, receivables, and business loans roll into the next month automatically.
-                New borrowings from the same person merge into their existing balance.
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Unpaid debts roll forward monthly.
               </p>
             </div>
 
-            <div id="tasks" className="md:col-span-5 rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-6">
-              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">03. Tasks & groups</div>
-              <h2 className="mt-2 text-lg font-semibold text-slate-900 dark:text-slate-100">
-                To-dos that know their cost
+            <div id="tasks" className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">03</div>
+              <h2 className="mt-2 text-base font-semibold text-slate-900 dark:text-slate-100">
+                Cost-linked tasks
               </h2>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Bundle multi-stop expenses into named groups and attach them when completing a task.
-                Business-linked task spending counts toward your venture&apos;s net position.
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Attach grouped spend to to-dos.
               </p>
             </div>
 
-            <div id="reports" className="md:col-span-7 rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-6">
-              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">04. Payday prompts & email reports</div>
-              <h2 className="mt-2 text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Confirm expected income and receive Resend digests
+            <div id="reports" className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
+              <div className="text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400">04</div>
+              <h2 className="mt-2 text-base font-semibold text-slate-900 dark:text-slate-100">
+                Paydays & digests
               </h2>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                Track weekly, biweekly, or monthly income streams with instant Received, Partial, or
-                Missed check-ins, plus weekly or monthly HTML reports sent straight to your inbox.
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Income check-ins & email reports.
               </p>
             </div>
           </div>
@@ -264,12 +252,12 @@ export const AuthGate: React.FC<{ referralCode?: string | null }> = ({ referralC
 
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131922]">
-        <div className="max-w-6xl mx-auto px-4 md:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div className="max-w-6xl mx-auto px-4 md:px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <Logo size={20} />
+            <Logo size={22} />
             <span className="font-medium text-slate-800 dark:text-slate-200">{strings.appName}</span>
             <span aria-hidden="true">·</span>
-            <span>Private personal finance & tasks</span>
+            <span>{strings.tagline}</span>
           </div>
           <button
             type="button"

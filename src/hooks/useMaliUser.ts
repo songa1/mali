@@ -18,6 +18,7 @@ import type {
   ExpectedIncomeEvent,
   IncomeSource,
   IncomeStream,
+  MonthContainer,
   NotificationItem,
   Person,
   Task,
@@ -39,6 +40,7 @@ export interface MaliUserData {
   businesses: Business[];
   incomeStreams: IncomeStream[];
   incomeSources: IncomeSource[];
+  activeMonthDoc: MonthContainer | null;
   budgetItems: BudgetItem[];
   debts: Debt[];
   transactions: Transaction[];
@@ -64,6 +66,7 @@ export function useMaliUser(): MaliUserData {
   const [businesses, setBusinesses] = useState<Business[]>([]);
   const [incomeStreams, setIncomeStreams] = useState<IncomeStream[]>([]);
   const [incomeSources, setIncomeSources] = useState<IncomeSource[]>([]);
+  const [activeMonthDoc, setActiveMonthDoc] = useState<MonthContainer | null>(null);
   const [budgetItems, setBudgetItems] = useState<BudgetItem[]>([]);
   const [debts, setDebts] = useState<Debt[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -97,6 +100,7 @@ export function useMaliUser(): MaliUserData {
         setBusinesses([]);
         setIncomeStreams([]);
         setIncomeSources([]);
+        setActiveMonthDoc(null);
         setBudgetItems([]);
         setDebts([]);
         setTransactions([]);
@@ -168,16 +172,25 @@ export function useMaliUser(): MaliUserData {
     };
   }, [authReady, uid]);
 
-  // Active month budget items subscription
+  // Active month container & budget items subscription
   useEffect(() => {
     if (!authReady || !uid || !activeMonth) return;
+    const monthPath = `users/${uid}/months/${activeMonth}`;
+    const unsubMonth = onSnapshot(
+      doc(db, 'users', uid, 'months', activeMonth),
+      (snap) => {
+        setActiveMonthDoc(snap.exists() ? (snap.data() as MonthContainer) : null);
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, monthPath),
+    );
+
     const path = `users/${uid}/months/${activeMonth}/budgetItems`;
     const q = query(
       collection(db, 'users', uid, 'months', activeMonth, 'budgetItems'),
       where('ownerId', '==', uid),
       limit(150),
     );
-    const unsub = onSnapshot(
+    const unsubItems = onSnapshot(
       q,
       (snap) => {
         const list = snap.docs.map((d) => d.data() as BudgetItem);
@@ -186,7 +199,10 @@ export function useMaliUser(): MaliUserData {
       },
       (err) => handleFirestoreError(err, OperationType.LIST, path),
     );
-    return unsub;
+    return () => {
+      unsubMonth();
+      unsubItems();
+    };
   }, [authReady, uid, activeMonth]);
 
   // Sync expected income events when streams load
@@ -205,6 +221,7 @@ export function useMaliUser(): MaliUserData {
     businesses,
     incomeStreams,
     incomeSources,
+    activeMonthDoc,
     budgetItems,
     debts,
     transactions,

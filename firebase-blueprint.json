@@ -108,6 +108,17 @@
       "properties": {
         "id": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$", "maxLength": 7 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "categoryLimits": {
+          "type": "object",
+          "properties": {
+            "necessities": { "type": "integer" },
+            "debts": { "type": "integer" },
+            "receivables": { "type": "integer" },
+            "purchases": { "type": "integer" },
+            "investments": { "type": "integer" },
+            "savings": { "type": "integer" }
+          }
+        },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

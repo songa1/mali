@@ -157,6 +157,26 @@ export type IncomeSource = z.infer<typeof IncomeSourceSchema> & {
   updatedAt?: unknown;
 };
 
+export const CategoryLimitsSchema = z.object({
+  necessities: z.number().int().min(0).optional(),
+  debts: z.number().int().min(0).optional(),
+  receivables: z.number().int().min(0).optional(),
+  purchases: z.number().int().min(0).optional(),
+  investments: z.number().int().min(0).optional(),
+  savings: z.number().int().min(0).optional(),
+});
+export type CategoryLimits = z.infer<typeof CategoryLimitsSchema>;
+
+export const MonthContainerSchema = z.object({
+  id: z.string().regex(MONTH_REGEX),
+  ownerId: z.string().regex(ID_REGEX),
+  categoryLimits: CategoryLimitsSchema.optional(),
+});
+export type MonthContainer = z.infer<typeof MonthContainerSchema> & {
+  createdAt?: unknown;
+  updatedAt?: unknown;
+};
+
 export const BudgetItemSchema = z.object({
   id: z.string().regex(ID_REGEX),
   ownerId: z.string().regex(ID_REGEX),
