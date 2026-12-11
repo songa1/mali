@@ -4,8 +4,10 @@ import { z } from 'zod';
 import { verifyFirebaseIdToken } from './auth';
 import { buildReportEmailHtml, sendResendEmail } from './email';
 
+const DEFAULT_APP_URL = 'https://mali.techinika.com';
+
 export interface Env {
-  APP_URL: string;
+  APP_URL?: string;
   EMAIL_FROM: string;
   FIREBASE_PROJECT_ID: string;
   VAPID_PUBLIC_KEY: string;
@@ -135,7 +137,8 @@ app.post('/api/account/reset-request', async (c) => {
     expirationTtl: 1800, // 30 minutes
   });
 
-  const confirmLink = `${c.env.APP_URL}/api/account/reset-confirm?token=${token}`;
+  const appUrl = (c.env.APP_URL || DEFAULT_APP_URL).replace(/\/$/, '');
+  const confirmLink = `${appUrl}/api/account/reset-confirm?token=${token}`;
   await c.env.MALI_QUEUE.send({
     kind: 'send_reset_email',
     email,
@@ -175,10 +178,11 @@ app.post('/api/account/reset-confirm', async (c) => {
     expirationTtl: 30 * 24 * 3600,
   });
 
+  const appUrl = (c.env.APP_URL || DEFAULT_APP_URL).replace(/\/$/, '');
   await c.env.MALI_QUEUE.send({
     kind: 'send_reset_email',
     email,
-    link: `${c.env.APP_URL}/restore?token=${restoreToken}`,
+    link: `${appUrl}/restore?token=${restoreToken}`,
     kindLabel: 'restore',
   });
 
@@ -222,7 +226,7 @@ export default {
             overBudgetItems: job.report.overBudgetItems,
             missedIncome: job.report.missedIncome,
             outstandingDebts: job.report.outstandingDebts,
-            appUrl: env.APP_URL,
+            appUrl: (env.APP_URL || DEFAULT_APP_URL).replace(/\/$/, ''),
           });
           await sendResendEmail({
             apiKey: env.RESEND_API_KEY,
@@ -265,7 +269,7 @@ export default {
           await env.MALI_QUEUE.send({
             kind: 'send_reset_email',
             email,
-            link: env.APP_URL,
+            link: (env.APP_URL || DEFAULT_APP_URL).replace(/\/$/, ''),
             kindLabel: 'purged',
           });
         }

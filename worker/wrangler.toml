@@ -3,7 +3,7 @@ main = "src/index.ts"
 compatibility_date = "2025-01-01"
 
 [vars]
-APP_URL = "https://mali.pages.dev"
+APP_URL = "https://mali.techinika.com"
 
 [[kv_namespaces]]
 binding = "MALI_KV"
