@@ -19,6 +19,7 @@ import {
   buildNextMonthBudgetDraft,
   computeBudgetProgress,
   computeCategoryLimitProgress,
+  computeTransactionChargesSummary,
   formatMoney,
   formatMonthLabel,
   getDateKey,
@@ -27,6 +28,7 @@ import {
 import { strings } from '@shared/i18n';
 import type { BudgetCategory, BudgetItem, Debt } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
+import { CompactAiInsights } from '../components/CompactAiInsights';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { db } from '../lib/firebase';
 import {
@@ -161,6 +163,15 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         return lvl === 'warning' || lvl === 'over';
       }).length,
     [categoryStats],
+  );
+
+  const monthChargesSummary = useMemo(
+    () =>
+      computeTransactionChargesSummary(
+        transactions.filter((t) => t.month === activeMonth),
+        transactions,
+      ),
+    [transactions, activeMonth],
   );
 
   const openLimitEditor = (cat: BudgetCategory) => {
@@ -822,6 +833,8 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
       {renderAllLimitsOverview()}
 
+      <CompactAiInsights data={data} activeMonth={activeMonth} />
+
       {/* Category Segmented Tabs (borderless, no visible scrollbar) */}
       <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-1">
         {TABS.map((t) => {
@@ -937,6 +950,23 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </button>
             );
           })}
+        </div>
+      )}
+
+      {tab === 'necessities' && monthChargesSummary.totalCharged > 0 && (
+        <div className="rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/50 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+          <div className="min-w-0">
+            <span className="font-semibold text-amber-900 dark:text-amber-200">Item charges</span>
+            <span className="text-amber-800/80 dark:text-amber-300/80 ml-1.5 font-money">
+              {formatMoney(monthChargesSummary.totalCharged, currency, { withSymbol: true })} ({monthChargesSummary.count})
+            </span>
+          </div>
+          <Link
+            to="/reports"
+            className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:underline shrink-0"
+          >
+            Report →
+          </Link>
         </div>
       )}
 

@@ -24,6 +24,7 @@ import {
   getDateKey,
   getDueRecurringTransactions,
   getMonthKey,
+  isChargeTransaction,
   isSpendTransactionType,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
@@ -94,6 +95,9 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     const spent = monthTxs
       .filter((t) => t.type === 'expense' || t.type === 'business_investment')
       .reduce((acc, t) => acc + t.amount, 0);
+    const charges = monthTxs
+      .filter((t) => isChargeTransaction(t))
+      .reduce((acc, t) => acc + t.amount, 0);
     const plannedIncome = incomeStreams
       .filter((s) => s.active)
       .reduce((acc, s) => acc + s.expectedAmount, 0);
@@ -101,7 +105,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     const leftToSpend = Math.max(0, plannedBudget - spent);
     const budgetPct = plannedBudget > 0 ? Math.min(100, Math.round((spent / plannedBudget) * 100)) : 0;
 
-    return { earned, spent, plannedIncome, plannedBudget, leftToSpend, budgetPct };
+    return { earned, spent, charges, plannedIncome, plannedBudget, leftToSpend, budgetPct };
   }, [transactions, currentMonth, incomeStreams, budgetItems]);
 
   // Actionable alerts (income due, scheduled recurring due, debt due dates, overspend, carried debts)
@@ -220,6 +224,8 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
           bizName,
           accName,
           toAccName,
+          isChargeTransaction(tx) ? 'item charges fee' : '',
+          tx.chargeAmount ? 'fee charges' : '',
           strings.add.types[tx.type],
           String(tx.amount),
         ]
@@ -341,7 +347,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         return {
           text: formatMoney(-tx.amount, txCurrency, { signed: true }),
           cls: 'text-slate-900 dark:text-slate-100',
-          tag: null,
+          tag: isChargeTransaction(tx) ? 'Item charges' : null,
         };
     }
   };
@@ -524,6 +530,11 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
               <div className="text-[11px] text-slate-400 font-money">
                 / {formatMoney(monthStats.plannedBudget, currency, { compact: true })}
               </div>
+              {monthStats.charges > 0 && (
+                <div className="text-[10px] text-amber-700 dark:text-amber-400 font-money mt-0.5">
+                  Incl. {formatMoney(monthStats.charges, currency, { compact: true })} charges
+                </div>
+              )}
             </div>
 
             <div>
@@ -966,7 +977,9 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
               const display = getEntryDisplay(tx);
               const checked = selectedIds.includes(tx.id);
               const budgetTitle = budgetItems.find((b) => b.id === tx.budgetItemId)?.title;
-              const accountName = accounts.find((a) => a.id === tx.accountId)?.name || '';
+              const accountObj = accounts.find((a) => a.id === tx.accountId);
+              const accountName = accountObj?.name || '';
+              const txCurrency = accountObj?.currency || currency;
               const toAccountName = tx.toAccountId ? accounts.find((a) => a.id === tx.toAccountId)?.name : '';
 
               return (
@@ -1031,8 +1044,15 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       </div>
                     </div>
                   </div>
-                  <div className={`font-money text-sm font-semibold shrink-0 ${display.cls}`}>
-                    {display.text}
+                  <div className="text-right shrink-0">
+                    <div className={`font-money text-sm font-semibold ${display.cls}`}>
+                      {display.text}
+                    </div>
+                    {tx.chargeAmount && tx.chargeAmount > 0 && (
+                      <div className="font-money text-[10px] text-amber-700 dark:text-amber-400">
+                        + {formatMoney(tx.chargeAmount, txCurrency, { compact: true })} fee
+                      </div>
+                    )}
                   </div>
                 </button>
               );

@@ -1,0 +1,246 @@
+import {
+  computeTransactionChargesSummary,
+  isChargeTransaction,
+  shiftMonth,
+} from '@shared/finance';
+import { strings } from '@shared/i18n';
+import type {
+  BudgetCategory,
+  BudgetItem,
+  CategoryLimits,
+  CurrencyCode,
+  Debt,
+  Transaction,
+} from '@shared/schemas';
+import { auth } from './firebase';
+
+export interface AiHabitInsight {
+  title: string;
+  detail: string;
+  tone: 'good' | 'warn' | 'tip';
+}
+
+export interface AiBudgetAdjustment {
+  targetType: 'budget_item' | 'category_limit' | 'general';
+  targetId?: string;
+  category?: BudgetCategory;
+  title: string;
+  currentAmount?: number;
+  suggestedAmount?: number;
+  reason: string;
+}
+
+export interface AiInsightsResult {
+  headline: string;
+  summary: string;
+  habits: AiHabitInsight[];
+  adjustments: AiBudgetAdjustment[];
+  generatedAt: string;
+}
+
+export interface AiInsightsPayload {
+  month: string;
+  currency: CurrencyCode;
+  earned: number;
+  spent: number;
+  totalCharges: number;
+  chargesCount: number;
+  savingsRatePct: number;
+  openIOwe: number;
+  openTheyOwe: number;
+  categoryBreakdown: Array<{
+    category: string;
+    label: string;
+    spent: number;
+    cap?: number;
+  }>;
+  budgetItems: Array<{
+    id: string;
+    title: string;
+    category: BudgetCategory;
+    plannedAmount: number;
+    actualAmount: number;
+  }>;
+  monthlyTrend: Array<{
+    month: string;
+    earned: number;
+    spent: number;
+    charges: number;
+  }>;
+}
+
+export function buildAiInsightsPayload(params: {
+  month: string;
+  currency: CurrencyCode;
+  transactions: Transaction[];
+  budgetItems: BudgetItem[];
+  categoryLimits?: CategoryLimits;
+  debts: Debt[];
+}): AiInsightsPayload {
+  const { month, currency, transactions, budgetItems, categoryLimits, debts } = params;
+  const monthTxs = transactions.filter((t) => t.month === month);
+
+  const earned = monthTxs
+    .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
+    .reduce((acc, t) => acc + t.amount, 0);
+
+  const spent = monthTxs
+    .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+    .reduce((acc, t) => acc + t.amount, 0);
+
+  const chargesSummary = computeTransactionChargesSummary(monthTxs, transactions);
+  const savingsRatePct =
+    earned > 0 ? Math.round(((earned - spent) / earned) * 100) : spent > 0 ? -100 : 0;
+
+  const openIOwe = debts
+    .filter((d) => d.direction === 'iOwe' && d.status === 'open')
+    .reduce((acc, d) => acc + d.remainingBalance, 0);
+  const openTheyOwe = debts
+    .filter((d) => d.direction === 'theyOwe' && d.status === 'open')
+    .reduce((acc, d) => acc + d.remainingBalance, 0);
+
+  const catSpendMap = new Map<string, number>();
+  for (const tx of monthTxs) {
+    if (tx.type !== 'expense' && tx.type !== 'business_investment') continue;
+    const bi = budgetItems.find((b) => b.id === tx.budgetItemId);
+    const key = isChargeTransaction(tx)
+      ? 'charges'
+      : bi
+        ? bi.category
+        : tx.type === 'business_investment'
+          ? 'investments'
+          : 'other';
+    catSpendMap.set(key, (catSpendMap.get(key) ?? 0) + tx.amount);
+  }
+
+  const labelForCategory = (cat: string): string => {
+    if (cat === 'charges') return 'Item charges';
+    if (cat === 'other') return 'Unbudgeted spending';
+    return strings.budget.categories[cat as BudgetCategory] || cat;
+  };
+
+  const categoryBreakdown = Array.from(catSpendMap.entries())
+    .map(([category, catSpent]) => ({
+      category,
+      label: labelForCategory(category),
+      spent: catSpent,
+      ...(categoryLimits && category in categoryLimits
+        ? { cap: categoryLimits[category as BudgetCategory] }
+        : {}),
+    }))
+    .slice(0, 12);
+
+  const itemsSnapshot = budgetItems.slice(0, 25).map((b) => ({
+    id: b.id,
+    title: b.title.slice(0, 100),
+    category: b.category,
+    plannedAmount: b.plannedAmount,
+    actualAmount: b.spentAmount,
+  }));
+
+  const monthlyTrend = [-2, -1, 0].map((offset) => {
+    const m = shiftMonth(month, offset);
+    const mTxs = transactions.filter((t) => t.month === m);
+    const mEarned = mTxs
+      .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
+      .reduce((acc, t) => acc + t.amount, 0);
+    const mSpent = mTxs
+      .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+      .reduce((acc, t) => acc + t.amount, 0);
+    const mCharges = mTxs
+      .filter((t) => isChargeTransaction(t))
+      .reduce((acc, t) => acc + t.amount, 0);
+    return { month: m, earned: mEarned, spent: mSpent, charges: mCharges };
+  });
+
+  return {
+    month,
+    currency,
+    earned,
+    spent,
+    totalCharges: chargesSummary.totalCharged,
+    chargesCount: chargesSummary.count,
+    savingsRatePct,
+    openIOwe,
+    openTheyOwe,
+    categoryBreakdown,
+    budgetItems: itemsSnapshot,
+    monthlyTrend,
+  };
+}
+
+function getCacheKey(uid: string, payload: AiInsightsPayload): string {
+  const plannedSum = payload.budgetItems.reduce((a, b) => a + b.plannedAmount, 0);
+  const fp = `${payload.month}_${payload.earned}_${payload.spent}_${payload.totalCharges}_${plannedSum}_${payload.budgetItems.length}`;
+  return `mali_ai_insights_${uid}_${fp}`;
+}
+
+export function getCachedAiInsights(
+  uid: string,
+  payload: AiInsightsPayload,
+): AiInsightsResult | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(getCacheKey(uid, payload));
+    return raw ? (JSON.parse(raw) as AiInsightsResult) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAiInsights(
+  uid: string,
+  payload: AiInsightsPayload,
+  options?: { forceRefresh?: boolean },
+): Promise<AiInsightsResult> {
+  if (!options?.forceRefresh) {
+    const cached = getCachedAiInsights(uid, payload);
+    if (cached) return cached;
+  }
+
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) {
+    throw new Error('Sign in required to analyze spending.');
+  }
+
+  const postInsights = async (url: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error(`AI service returned ${res.status}`);
+    }
+    const body = (await res.json()) as AiInsightsResult & { error?: string };
+    if (!res.ok) {
+      throw new Error(body.error || `Request failed (${res.status})`);
+    }
+    return body;
+  };
+
+  let result: AiInsightsResult;
+  try {
+    result = await postInsights('/api/ai/insights');
+  } catch (primaryErr) {
+    const workerUrl = import.meta.env.VITE_WORKER_URL;
+    if (workerUrl) {
+      result = await postInsights(`${workerUrl.replace(/\/$/, '')}/api/ai/insights`);
+    } else {
+      throw primaryErr;
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      sessionStorage.setItem(getCacheKey(uid, payload), JSON.stringify(result));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+  return result;
+}

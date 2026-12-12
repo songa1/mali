@@ -17,6 +17,7 @@ export interface Env {
   VAPID_SUBJECT: string;
   RESEND_API_KEY: string;
   ENCRYPTION_KEY: string;
+  GEMINI_API_KEY?: string;
   MALI_KV: KVNamespace;
   MALI_ARCHIVE: R2Bucket;
   MALI_QUEUE: Queue<QueueJob>;
@@ -330,6 +331,161 @@ app.get('/api/account/restore', async (c) => {
 
   const data = await obj.json();
   return c.json({ ok: true, archive: data });
+});
+
+const WorkerAiInsightsSchema = z.object({
+  month: z.string().regex(/^\d{4}-\d{2}$/),
+  currency: z.string().min(1).max(8),
+  earned: z.number().finite().min(0).max(1e12),
+  spent: z.number().finite().min(0).max(1e12),
+  totalCharges: z.number().finite().min(0).max(1e12),
+  chargesCount: z.number().int().min(0).max(10000),
+  savingsRatePct: z.number().finite().min(-1000).max(100),
+  openIOwe: z.number().finite().min(0).max(1e12),
+  openTheyOwe: z.number().finite().min(0).max(1e12),
+  categoryBreakdown: z
+    .array(
+      z.object({
+        category: z.string().min(1).max(40),
+        label: z.string().min(1).max(60),
+        spent: z.number().finite().min(0).max(1e12),
+        cap: z.number().finite().min(0).max(1e12).optional(),
+      }),
+    )
+    .max(12),
+  budgetItems: z
+    .array(
+      z.object({
+        id: z.string().min(1).max(120),
+        title: z.string().min(1).max(100),
+        category: z.enum(['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings']),
+        plannedAmount: z.number().finite().min(0).max(1e12),
+        actualAmount: z.number().finite().min(0).max(1e12),
+      }),
+    )
+    .max(25),
+  monthlyTrend: z
+    .array(
+      z.object({
+        month: z.string().regex(/^\d{4}-\d{2}$/),
+        earned: z.number().finite().min(0).max(1e12),
+        spent: z.number().finite().min(0).max(1e12),
+        charges: z.number().finite().min(0).max(1e12),
+      }),
+    )
+    .max(6),
+});
+
+app.post('/api/ai/insights', async (c) => {
+  const uid = c.get('uid');
+  if (!c.env.GEMINI_API_KEY) {
+    return c.json({ error: 'Gemini API key is not configured.' }, 503);
+  }
+  const allowed = await checkRateLimit(c.env.MALI_KV, `rl:ai:${uid}`, 20, 600);
+  if (!allowed) return c.json({ error: 'Too many AI requests. Try again shortly.' }, 429);
+
+  const payload = WorkerAiInsightsSchema.parse(await c.req.json());
+  const systemInstruction =
+    'You are a practical personal finance coach analyzing a monthly spending and budget summary. Keep responses concise. Output JSON with headline, summary, habits (2-3 items with title, detail, tone: good|warn|tip), and adjustments (1-3 items with targetType: budget_item|category_limit|general, exact targetId for budget_item, category for category_limit, title, currentAmount, suggestedAmount, reason). Note notable transfer/withdrawal charges if present.';
+
+  const geminiRes = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(c.env.GEMINI_API_KEY)}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'aistudio-build',
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: `Analyze this monthly financial snapshot:\n${JSON.stringify(payload)}` }],
+          },
+        ],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: 'LOW' },
+        },
+      }),
+    },
+  );
+
+  if (!geminiRes.ok) {
+    const errText = await geminiRes.text();
+    return c.json({ error: errText || 'Gemini request failed' }, 502);
+  }
+
+  const result = (await geminiRes.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+  };
+  const text = result.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  if (!text) return c.json({ error: 'Empty response from Gemini' }, 502);
+
+  const raw = JSON.parse(text) as {
+    headline?: string;
+    summary?: string;
+    habits?: { title?: string; detail?: string; tone?: string }[];
+    adjustments?: {
+      targetType?: string;
+      targetId?: string;
+      category?: string;
+      title?: string;
+      currentAmount?: number;
+      suggestedAmount?: number;
+      reason?: string;
+    }[];
+  };
+
+  const validItemIds = new Set(payload.budgetItems.map((b) => b.id));
+  const validCategories = new Set(['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings']);
+
+  return c.json({
+    headline: String(raw.headline || 'Spending overview').slice(0, 110),
+    summary: String(raw.summary || '').slice(0, 260),
+    habits: (raw.habits || []).slice(0, 3).map((h) => ({
+      title: String(h.title || '').slice(0, 80),
+      detail: String(h.detail || '').slice(0, 180),
+      tone: h.tone === 'good' || h.tone === 'warn' || h.tone === 'tip' ? h.tone : 'tip',
+    })),
+    adjustments: (raw.adjustments || []).slice(0, 3).map((adj) => {
+      let targetType: 'budget_item' | 'category_limit' | 'general' =
+        adj.targetType === 'budget_item' || adj.targetType === 'category_limit'
+          ? adj.targetType
+          : 'general';
+      let targetId = adj.targetId;
+      let category = adj.category;
+      if (targetType === 'budget_item') {
+        if (!targetId || !validItemIds.has(targetId)) {
+          targetType = 'general';
+          targetId = undefined;
+        }
+      } else if (targetType === 'category_limit') {
+        if (!category || !validCategories.has(category)) {
+          targetType = 'general';
+          category = undefined;
+        }
+        targetId = undefined;
+      } else {
+        targetId = undefined;
+      }
+      return {
+        targetType,
+        ...(targetId ? { targetId } : {}),
+        ...(category ? { category } : {}),
+        title: String(adj.title || '').slice(0, 80),
+        ...(typeof adj.suggestedAmount === 'number' && Number.isFinite(adj.suggestedAmount)
+          ? { suggestedAmount: Math.max(0, Math.round(adj.suggestedAmount)) }
+          : {}),
+        ...(typeof adj.currentAmount === 'number' && Number.isFinite(adj.currentAmount)
+          ? { currentAmount: Math.max(0, Math.round(adj.currentAmount)) }
+          : {}),
+        reason: String(adj.reason || '').slice(0, 160),
+      };
+    }),
+    generatedAt: new Date().toISOString(),
+  });
 });
 
 app.get('/health', (c) => c.json({ status: 'ok', service: 'mali-worker' }));

@@ -10,10 +10,12 @@ import {
   computeNetSummary,
   computePersonPosition,
   computeTaskProgress,
+  computeTransactionChargesSummary,
   formatMoney,
   generateDueIncomeEvents,
   getAccountDeltas,
   getDueRecurringTransactions,
+  isChargeTransaction,
   sumTransactionsByIds,
 } from './finance';
 import type { Account, BudgetItem, Debt, IncomeStream, RecurringTransaction, Transaction } from './schemas';
@@ -431,6 +433,55 @@ describe('Mali Financial Engine (integer math & rules)', () => {
       { currency: 'RWF', total: 100000, positive: 100000, negative: 0 },
       { currency: 'USD', total: 5000, positive: 5000, negative: 0 },
     ]);
+  });
+
+  it('computes connected transaction charges summary by parent type and wallet', () => {
+    const txs: Transaction[] = [
+      {
+        id: 'tx_parent_trf',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-11',
+        type: 'transfer',
+        amount: 50000,
+        accountId: 'acc_momo',
+        toAccountId: 'acc_bank',
+        chargeAmount: 800,
+        chargeTransactionId: 'tx_fee_1',
+      },
+      {
+        id: 'tx_fee_1',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-11',
+        type: 'expense',
+        amount: 800,
+        accountId: 'acc_momo',
+        freeCategory: 'charges',
+        isCharge: true,
+        relatedTransactionId: 'tx_parent_trf',
+        note: 'Charges · Transfer',
+      },
+      {
+        id: 'tx_fee_2',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-11',
+        type: 'expense',
+        amount: 500,
+        accountId: 'acc_bank',
+        freeCategory: 'charges',
+        isCharge: true,
+      },
+    ];
+    expect(isChargeTransaction(txs[0])).toBe(false);
+    expect(isChargeTransaction(txs[1])).toBe(true);
+    const summary = computeTransactionChargesSummary(txs);
+    expect(summary.totalCharged).toBe(1300);
+    expect(summary.count).toBe(2);
+    expect(summary.byParentType).toEqual({ transfer: 800, other: 500 });
+    expect(summary.byAccount).toEqual({ acc_momo: 800, acc_bank: 500 });
+    expect(summary.entries[0].parentTx?.id).toBe('tx_parent_trf');
   });
 });
 

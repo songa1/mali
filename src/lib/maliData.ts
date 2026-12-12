@@ -876,8 +876,24 @@ export interface RecordTransactionInput {
   incomeSourceId?: string;
   expectedIncomeEventId?: string;
   debtDueDate?: string;
+  chargeAmount?: number;
+  chargesBudgetItemId?: string;
   currency?: CurrencyCode;
   notificationPrefs?: NotificationPrefs;
+}
+
+function buildChargeNote(input: {
+  type: TransactionType;
+  note?: string;
+  personName?: string;
+  businessName?: string;
+}): string {
+  const suffix =
+    input.note?.trim() ||
+    input.personName?.trim() ||
+    input.businessName?.trim() ||
+    (input.type === 'transfer' ? 'Transfer' : input.type.replace(/_/g, ' '));
+  return `Charges · ${suffix}`.slice(0, 240);
 }
 
 /**
@@ -895,6 +911,7 @@ export async function recordTransaction(
   tasksList: Task[] = [],
 ): Promise<{
   transaction: Transaction;
+  chargeTransaction?: Transaction;
   budgetRemaining?: number;
   budgetTitle?: string;
   overspentBy?: number;
@@ -904,6 +921,9 @@ export async function recordTransaction(
   const month = getMonthKey(date);
   const amount = Math.round(input.amount);
   if (amount <= 0) throw new Error('Amount must be greater than 0');
+
+  const chargeAmount = input.chargeAmount && input.chargeAmount > 0 ? Math.round(input.chargeAmount) : 0;
+  const chargeTxId = chargeAmount > 0 ? makeId('chg') : undefined;
 
   let resolvedBusinessId = input.businessId;
   const linkedTask = input.taskId ? tasksList.find((t) => t.id === input.taskId) : undefined;
@@ -970,8 +990,35 @@ export async function recordTransaction(
       incomeStreamId: input.incomeStreamId || undefined,
       incomeSourceId: input.incomeSourceId || undefined,
       expectedIncomeEventId: input.expectedIncomeEventId || undefined,
+      chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
+      chargeTransactionId: chargeTxId,
     }),
   );
+
+  const chargeTxParsed =
+    chargeTxId && chargeAmount > 0
+      ? TransactionSchema.parse(
+          stripUndefined({
+            id: chargeTxId,
+            ownerId: uid,
+            month,
+            date,
+            type: 'expense',
+            amount: chargeAmount,
+            accountId: input.accountId,
+            budgetItemId: input.chargesBudgetItemId || undefined,
+            freeCategory: 'charges',
+            note: buildChargeNote({
+              type: input.type,
+              note: input.note,
+              personName: input.personName,
+              businessName: input.businessName,
+            }),
+            relatedTransactionId: txId,
+            isCharge: true,
+          }),
+        )
+      : undefined;
 
   // Ensure month doc exists before transaction
   await ensureMonthContainer(uid, month);
@@ -993,12 +1040,12 @@ export async function recordTransaction(
         toAccSnap = await trx.get(toAccRef);
       }
 
-      let budgetSnap: Awaited<ReturnType<typeof trx.get>> | null = null;
-      const budgetRef = txParsed.budgetItemId
-        ? doc(db, 'users', uid, 'months', month, 'budgetItems', txParsed.budgetItemId)
-        : null;
-      if (budgetRef) {
-        budgetSnap = await trx.get(budgetRef);
+      const uniqueBudgetIds = Array.from(
+        new Set([txParsed.budgetItemId, chargeTxParsed?.budgetItemId].filter((x): x is string => Boolean(x))),
+      );
+      const budgetSnaps = new Map<string, DocumentSnapshot>();
+      for (const biId of uniqueBudgetIds) {
+        budgetSnaps.set(biId, await trx.get(doc(db, 'users', uid, 'months', month, 'budgetItems', biId)));
       }
 
       let debtSnap: Awaited<ReturnType<typeof trx.get>> | null = null;
@@ -1013,32 +1060,49 @@ export async function recordTransaction(
         taskSnap = await trx.get(taskRef);
       }
 
-      // 1. Account balance deltas
+      // 1. Account balance deltas (parent + linked charge combined per account)
       const deltas = getAccountDeltas(txParsed);
+      const chargeDeltas = chargeTxParsed ? getAccountDeltas(chargeTxParsed) : {};
       const accData = accSnap.data() as Account;
+      const fromNetDelta = (deltas[txParsed.accountId] ?? 0) + (chargeDeltas[txParsed.accountId] ?? 0);
       trx.update(accRef, {
-        currentBalance: accData.currentBalance + (deltas[txParsed.accountId] ?? 0),
+        currentBalance: accData.currentBalance + fromNetDelta,
         updatedAt: serverTimestamp(),
       });
 
       if (toAccRef && toAccSnap?.exists()) {
         const toData = toAccSnap.data() as Account;
+        const toNetDelta = (deltas[txParsed.toAccountId!] ?? 0) + (chargeDeltas[txParsed.toAccountId!] ?? 0);
         trx.update(toAccRef, {
-          currentBalance: toData.currentBalance + (deltas[txParsed.toAccountId!] ?? 0),
+          currentBalance: toData.currentBalance + toNetDelta,
           updatedAt: serverTimestamp(),
         });
       }
 
-      // 2. Budget item update
-      if (budgetRef && budgetSnap?.exists()) {
-        const bi = budgetSnap.data() as BudgetItem;
-        const newSpent = bi.spentAmount + amount;
+      // 2. Budget item updates (deduplicated)
+      const budgetAdds = new Map<string, number>();
+      if (txParsed.budgetItemId) {
+        budgetAdds.set(txParsed.budgetItemId, (budgetAdds.get(txParsed.budgetItemId) ?? 0) + amount);
+      }
+      if (chargeTxParsed?.budgetItemId) {
+        budgetAdds.set(
+          chargeTxParsed.budgetItemId,
+          (budgetAdds.get(chargeTxParsed.budgetItemId) ?? 0) + chargeTxParsed.amount,
+        );
+      }
+      for (const [biId, addAmt] of budgetAdds.entries()) {
+        const snap = budgetSnaps.get(biId);
+        if (!snap?.exists()) continue;
+        const bi = snap.data() as BudgetItem;
+        const newSpent = bi.spentAmount + addAmt;
         const prog = computeBudgetProgress(bi.plannedAmount, newSpent, bi.status === 'carried');
-        budgetRemaining = prog.remaining;
-        budgetTitle = bi.title;
-        overspentBy = prog.overBy;
-        budgetPct = prog.pct;
-        trx.update(budgetRef, {
+        if (biId === txParsed.budgetItemId) {
+          budgetRemaining = prog.remaining;
+          budgetTitle = bi.title;
+          overspentBy = prog.overBy;
+          budgetPct = prog.pct;
+        }
+        trx.update(doc(db, 'users', uid, 'months', month, 'budgetItems', biId), {
           spentAmount: newSpent,
           status: prog.status,
           updatedAt: serverTimestamp(),
@@ -1105,12 +1169,19 @@ export async function recordTransaction(
         });
       }
 
-      // 5. Write transaction doc
+      // 5. Write transaction doc (+ linked charge expense doc if present)
       trx.set(doc(db, 'users', uid, 'transactions', txId), {
         ...txParsed,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      if (chargeTxParsed) {
+        trx.set(doc(db, 'users', uid, 'transactions', chargeTxParsed.id), {
+          ...chargeTxParsed,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     });
 
     // Overspend / near-limit alert (at most once per item per day via deterministic ID)
@@ -1140,6 +1211,7 @@ export async function recordTransaction(
 
     return {
       transaction: txParsed,
+      chargeTransaction: chargeTxParsed,
       budgetRemaining,
       budgetTitle,
       overspentBy,
@@ -1215,6 +1287,13 @@ export async function updateTransaction(
     }
   }
 
+  const requestedChargeAmount =
+    !oldTx.isCharge && input.chargeAmount && input.chargeAmount > 0
+      ? Math.round(input.chargeAmount)
+      : 0;
+  const nextChargeTxId =
+    requestedChargeAmount > 0 ? oldTx.chargeTransactionId || makeId('chg') : undefined;
+
   const txParsed = TransactionSchema.parse(
     stripUndefined({
       id: oldTx.id,
@@ -1226,7 +1305,11 @@ export async function updateTransaction(
       accountId: input.accountId,
       toAccountId: input.type === 'transfer' ? input.toAccountId || undefined : undefined,
       budgetItemId: input.budgetItemId || undefined,
-      freeCategory: input.freeCategory?.trim() ? input.freeCategory.trim().slice(0, 60) : undefined,
+      freeCategory: input.freeCategory?.trim()
+        ? input.freeCategory.trim().slice(0, 60)
+        : oldTx.isCharge
+          ? oldTx.freeCategory || 'charges'
+          : undefined,
       note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
       personId: input.personId || undefined,
       debtId: targetDebtId || undefined,
@@ -1237,6 +1320,10 @@ export async function updateTransaction(
       incomeStreamId: input.type === 'income' ? input.incomeStreamId || undefined : undefined,
       incomeSourceId: input.type === 'income' ? input.incomeSourceId || undefined : undefined,
       expectedIncomeEventId: oldTx.expectedIncomeEventId || undefined,
+      chargeAmount: requestedChargeAmount > 0 ? requestedChargeAmount : undefined,
+      chargeTransactionId: nextChargeTxId,
+      relatedTransactionId: oldTx.relatedTransactionId || undefined,
+      isCharge: oldTx.isCharge || undefined,
     }),
   );
 
@@ -1253,8 +1340,55 @@ export async function updateTransaction(
       const txSnap = await trx.get(txRef);
       if (!txSnap.exists()) throw new Error('Transaction not found');
 
+      const oldChargeRef =
+        !oldTx.isCharge && oldTx.chargeTransactionId
+          ? doc(db, 'users', uid, 'transactions', oldTx.chargeTransactionId)
+          : null;
+      const oldChargeSnap = oldChargeRef ? await trx.get(oldChargeRef) : null;
+      const oldChargeTx = oldChargeSnap?.exists() ? (oldChargeSnap.data() as Transaction) : null;
+
+      const parentRef =
+        oldTx.isCharge && oldTx.relatedTransactionId
+          ? doc(db, 'users', uid, 'transactions', oldTx.relatedTransactionId)
+          : null;
+      const parentSnap = parentRef ? await trx.get(parentRef) : null;
+
+      const nextChargeTx: Transaction | null =
+        nextChargeTxId && requestedChargeAmount > 0
+          ? TransactionSchema.parse(
+              stripUndefined({
+                id: nextChargeTxId,
+                ownerId: uid,
+                month,
+                date,
+                type: 'expense',
+                amount: requestedChargeAmount,
+                accountId: txParsed.accountId,
+                budgetItemId: input.chargesBudgetItemId ?? oldChargeTx?.budgetItemId ?? undefined,
+                freeCategory: oldChargeTx?.freeCategory || 'charges',
+                note: buildChargeNote({
+                  type: input.type,
+                  note: input.note,
+                  personName: input.personName,
+                  businessName: input.businessName,
+                }),
+                relatedTransactionId: oldTx.id,
+                isCharge: true,
+              }),
+            )
+          : null;
+
       const accIds = Array.from(
-        new Set([oldTx.accountId, oldTx.toAccountId, txParsed.accountId, txParsed.toAccountId].filter((x): x is string => Boolean(x))),
+        new Set(
+          [
+            oldTx.accountId,
+            oldTx.toAccountId,
+            txParsed.accountId,
+            txParsed.toAccountId,
+            oldChargeTx?.accountId,
+            nextChargeTx?.accountId,
+          ].filter((x): x is string => Boolean(x)),
+        ),
       );
       const accSnaps = new Map<string, DocumentSnapshot>();
       for (const accId of accIds) {
@@ -1263,12 +1397,28 @@ export async function updateTransaction(
 
       const budgetRefs = new Map<string, ReturnType<typeof doc>>();
       if (oldTx.budgetItemId) {
-        const key = `${oldTx.month}::${oldTx.budgetItemId}`;
-        budgetRefs.set(key, doc(db, 'users', uid, 'months', oldTx.month, 'budgetItems', oldTx.budgetItemId));
+        budgetRefs.set(
+          `${oldTx.month}::${oldTx.budgetItemId}`,
+          doc(db, 'users', uid, 'months', oldTx.month, 'budgetItems', oldTx.budgetItemId),
+        );
       }
       if (txParsed.budgetItemId) {
-        const key = `${month}::${txParsed.budgetItemId}`;
-        budgetRefs.set(key, doc(db, 'users', uid, 'months', month, 'budgetItems', txParsed.budgetItemId));
+        budgetRefs.set(
+          `${month}::${txParsed.budgetItemId}`,
+          doc(db, 'users', uid, 'months', month, 'budgetItems', txParsed.budgetItemId),
+        );
+      }
+      if (oldChargeTx?.budgetItemId) {
+        budgetRefs.set(
+          `${oldChargeTx.month}::${oldChargeTx.budgetItemId}`,
+          doc(db, 'users', uid, 'months', oldChargeTx.month, 'budgetItems', oldChargeTx.budgetItemId),
+        );
+      }
+      if (nextChargeTx?.budgetItemId) {
+        budgetRefs.set(
+          `${month}::${nextChargeTx.budgetItemId}`,
+          doc(db, 'users', uid, 'months', month, 'budgetItems', nextChargeTx.budgetItemId),
+        );
       }
       const budgetSnaps = new Map<string, DocumentSnapshot>();
       for (const [key, ref] of budgetRefs.entries()) {
@@ -1293,11 +1443,16 @@ export async function updateTransaction(
 
       // === PHASE 2: COMPUTE & WRITE ===
 
-      // 1. Account balances
+      // 1. Account balances (parent + charge combined)
       const oldDeltas = getAccountDeltas(oldTx);
       const newDeltas = getAccountDeltas(txParsed);
+      const oldChargeDeltas = oldChargeTx ? getAccountDeltas(oldChargeTx) : {};
+      const newChargeDeltas = nextChargeTx ? getAccountDeltas(nextChargeTx) : {};
       for (const accId of accIds) {
-        const netDelta = (newDeltas[accId] ?? 0) - (oldDeltas[accId] ?? 0);
+        const netDelta =
+          (newDeltas[accId] ?? 0) +
+          (newChargeDeltas[accId] ?? 0) -
+          ((oldDeltas[accId] ?? 0) + (oldChargeDeltas[accId] ?? 0));
         const snap = accSnaps.get(accId);
         if (netDelta !== 0 && snap?.exists()) {
           const acc = snap.data() as Account;
@@ -1308,7 +1463,7 @@ export async function updateTransaction(
         }
       }
 
-      // 2. Budget items
+      // 2. Budget items (parent + charge combined)
       const budgetDeltas = new Map<string, number>();
       if (oldTx.budgetItemId) {
         const k = `${oldTx.month}::${oldTx.budgetItemId}`;
@@ -1317,6 +1472,14 @@ export async function updateTransaction(
       if (txParsed.budgetItemId) {
         const k = `${month}::${txParsed.budgetItemId}`;
         budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) + txParsed.amount);
+      }
+      if (oldChargeTx?.budgetItemId) {
+        const k = `${oldChargeTx.month}::${oldChargeTx.budgetItemId}`;
+        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) - oldChargeTx.amount);
+      }
+      if (nextChargeTx?.budgetItemId) {
+        const k = `${month}::${nextChargeTx.budgetItemId}`;
+        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) + nextChargeTx.amount);
       }
       const newBudgetKey = txParsed.budgetItemId ? `${month}::${txParsed.budgetItemId}` : null;
       for (const [key, delta] of budgetDeltas.entries()) {
@@ -1470,6 +1633,10 @@ export async function updateTransaction(
         'taskId',
         'incomeStreamId',
         'incomeSourceId',
+        'chargeAmount',
+        'chargeTransactionId',
+        'relatedTransactionId',
+        'isCharge',
       ] as const;
 
       const txUpdatePayload: Record<string, unknown> = {
@@ -1489,6 +1656,40 @@ export async function updateTransaction(
         }
       }
       trx.update(txRef, txUpdatePayload);
+
+      // 5b. Sync linked charge doc (add / update / delete)
+      if (!oldTx.isCharge) {
+        if (oldChargeTx && nextChargeTx && oldChargeRef) {
+          const chargeUpdate: Record<string, unknown> = {
+            month: nextChargeTx.month,
+            date: nextChargeTx.date,
+            amount: nextChargeTx.amount,
+            accountId: nextChargeTx.accountId,
+            freeCategory: nextChargeTx.freeCategory || 'charges',
+            note: nextChargeTx.note || 'Charges',
+            updatedAt: serverTimestamp(),
+          };
+          if (nextChargeTx.budgetItemId) {
+            chargeUpdate.budgetItemId = nextChargeTx.budgetItemId;
+          } else if (oldChargeTx.budgetItemId) {
+            chargeUpdate.budgetItemId = deleteField();
+          }
+          trx.update(oldChargeRef, chargeUpdate);
+        } else if (!oldChargeTx && nextChargeTx) {
+          trx.set(doc(db, 'users', uid, 'transactions', nextChargeTx.id), {
+            ...nextChargeTx,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else if (oldChargeTx && !nextChargeTx && oldChargeRef) {
+          trx.delete(oldChargeRef);
+        }
+      } else if (parentRef && parentSnap?.exists() && txParsed.amount !== oldTx.amount) {
+        trx.update(parentRef, {
+          chargeAmount: txParsed.amount,
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       // 6. Immutable Activity Log
       writeActivityLogInTrx(trx, uid, {
@@ -1516,17 +1717,44 @@ export async function updateTransaction(
 export async function deleteTransaction(uid: string, tx: Transaction): Promise<void> {
   try {
     await runTransaction(db, async (trx) => {
-      const accRef = doc(db, 'users', uid, 'accounts', tx.accountId);
-      const accSnap = await trx.get(accRef);
-      const deltas = getAccountDeltas(tx);
-
-      const toAccRef = tx.toAccountId ? doc(db, 'users', uid, 'accounts', tx.toAccountId) : null;
-      const toAccSnap = toAccRef ? await trx.get(toAccRef) : null;
-
-      const budgetRef = tx.budgetItemId
-        ? doc(db, 'users', uid, 'months', tx.month, 'budgetItems', tx.budgetItemId)
+      // === PHASE 1: ALL READS ===
+      const chargeRef = tx.chargeTransactionId
+        ? doc(db, 'users', uid, 'transactions', tx.chargeTransactionId)
         : null;
-      const budgetSnap = budgetRef ? await trx.get(budgetRef) : null;
+      const chargeSnap = chargeRef ? await trx.get(chargeRef) : null;
+      const chargeTx = chargeSnap?.exists() ? (chargeSnap.data() as Transaction) : null;
+
+      const parentRef =
+        tx.isCharge && tx.relatedTransactionId
+          ? doc(db, 'users', uid, 'transactions', tx.relatedTransactionId)
+          : null;
+      const parentSnap = parentRef ? await trx.get(parentRef) : null;
+
+      const accIds = Array.from(
+        new Set([tx.accountId, tx.toAccountId, chargeTx?.accountId].filter((x): x is string => Boolean(x))),
+      );
+      const accSnaps = new Map<string, DocumentSnapshot>();
+      for (const accId of accIds) {
+        accSnaps.set(accId, await trx.get(doc(db, 'users', uid, 'accounts', accId)));
+      }
+
+      const budgetRefs = new Map<string, ReturnType<typeof doc>>();
+      if (tx.budgetItemId) {
+        budgetRefs.set(
+          `${tx.month}::${tx.budgetItemId}`,
+          doc(db, 'users', uid, 'months', tx.month, 'budgetItems', tx.budgetItemId),
+        );
+      }
+      if (chargeTx?.budgetItemId) {
+        budgetRefs.set(
+          `${chargeTx.month}::${chargeTx.budgetItemId}`,
+          doc(db, 'users', uid, 'months', chargeTx.month, 'budgetItems', chargeTx.budgetItemId),
+        );
+      }
+      const budgetSnaps = new Map<string, DocumentSnapshot>();
+      for (const [key, ref] of budgetRefs.entries()) {
+        budgetSnaps.set(key, await trx.get(ref));
+      }
 
       const debtRef = tx.debtId ? doc(db, 'users', uid, 'debts', tx.debtId) : null;
       const debtSnap = debtRef ? await trx.get(debtRef) : null;
@@ -1534,27 +1762,38 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
       const taskRef = tx.taskId ? doc(db, 'users', uid, 'tasks', tx.taskId) : null;
       const taskSnap = taskRef ? await trx.get(taskRef) : null;
 
-      if (accSnap.exists()) {
-        const acc = accSnap.data() as Account;
-        trx.update(accRef, {
-          currentBalance: acc.currentBalance - (deltas[tx.accountId] ?? 0),
-          updatedAt: serverTimestamp(),
-        });
+      // === PHASE 2: WRITES ===
+      const deltas = getAccountDeltas(tx);
+      const chargeDeltas = chargeTx ? getAccountDeltas(chargeTx) : {};
+      for (const accId of accIds) {
+        const snap = accSnaps.get(accId);
+        const removeDelta = (deltas[accId] ?? 0) + (chargeDeltas[accId] ?? 0);
+        if (snap?.exists() && removeDelta !== 0) {
+          const acc = snap.data() as Account;
+          trx.update(doc(db, 'users', uid, 'accounts', accId), {
+            currentBalance: acc.currentBalance - removeDelta,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
 
-      if (toAccRef && toAccSnap?.exists()) {
-        const toAcc = toAccSnap.data() as Account;
-        trx.update(toAccRef, {
-          currentBalance: toAcc.currentBalance - (deltas[tx.toAccountId!] ?? 0),
-          updatedAt: serverTimestamp(),
-        });
+      const budgetSub = new Map<string, number>();
+      if (tx.budgetItemId) {
+        const k = `${tx.month}::${tx.budgetItemId}`;
+        budgetSub.set(k, (budgetSub.get(k) ?? 0) + tx.amount);
       }
-
-      if (budgetRef && budgetSnap?.exists()) {
-        const bi = budgetSnap.data() as BudgetItem;
-        const nextSpent = Math.max(0, bi.spentAmount - tx.amount);
+      if (chargeTx?.budgetItemId) {
+        const k = `${chargeTx.month}::${chargeTx.budgetItemId}`;
+        budgetSub.set(k, (budgetSub.get(k) ?? 0) + chargeTx.amount);
+      }
+      for (const [key, subAmt] of budgetSub.entries()) {
+        const snap = budgetSnaps.get(key);
+        const ref = budgetRefs.get(key);
+        if (!ref || !snap?.exists()) continue;
+        const bi = snap.data() as BudgetItem;
+        const nextSpent = Math.max(0, bi.spentAmount - subAmt);
         const prog = computeBudgetProgress(bi.plannedAmount, nextSpent, bi.status === 'carried');
-        trx.update(budgetRef, {
+        trx.update(ref, {
           spentAmount: nextSpent,
           status: prog.status,
           updatedAt: serverTimestamp(),
@@ -1563,7 +1802,10 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
 
       if (debtRef && debtSnap?.exists()) {
         const d = debtSnap.data() as Debt;
-        const isIncrease = tx.type === 'debt_borrowed' || tx.type === 'lent' || (tx.type === 'business_draw' && tx.businessDrawKind === 'loan');
+        const isIncrease =
+          tx.type === 'debt_borrowed' ||
+          tx.type === 'lent' ||
+          (tx.type === 'business_draw' && tx.businessDrawKind === 'loan');
         const nextPrincipal = isIncrease ? Math.max(0, d.principalTotal - tx.amount) : d.principalTotal;
         const nextPaid = !isIncrease ? Math.max(0, d.paidTotal - tx.amount) : d.paidTotal;
         const nextRemaining = Math.max(0, nextPrincipal - nextPaid);
@@ -1588,13 +1830,23 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
       }
 
       trx.delete(doc(db, 'users', uid, 'transactions', tx.id));
+      if (chargeRef && chargeTx) {
+        trx.delete(chargeRef);
+      }
+      if (parentRef && parentSnap?.exists()) {
+        trx.update(parentRef, {
+          chargeAmount: deleteField(),
+          chargeTransactionId: deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+      }
 
       writeActivityLogInTrx(trx, uid, {
         entityType: 'transaction',
         entityId: tx.id,
         action: 'deleted',
         title: tx.note || tx.type,
-        summary: `Deleted ${tx.type} entry (${tx.amount})`,
+        summary: `Deleted ${tx.type} entry (${tx.amount})${chargeTx ? ` + ${chargeTx.amount} fee` : ''}`,
         before: formatTxSnapshot(tx),
       });
     });
@@ -1903,6 +2155,7 @@ export async function saveRecurringTransaction(
     incomeSourceId?: string;
     taskId?: string;
     note?: string;
+    chargeAmount?: number;
     frequency: RecurringFrequency;
     nextDueDate: string;
     lastProcessedDate?: string;
@@ -1911,6 +2164,7 @@ export async function saveRecurringTransaction(
   },
 ): Promise<RecurringTransaction> {
   const id = input.id || makeId('rec');
+  const chargeAmount = input.chargeAmount && input.chargeAmount > 0 ? Math.round(input.chargeAmount) : undefined;
   const parsed = RecurringTransactionSchema.parse(
     stripUndefined({
       id,
@@ -1928,6 +2182,7 @@ export async function saveRecurringTransaction(
       incomeSourceId: input.incomeSourceId || undefined,
       taskId: input.taskId || undefined,
       note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
+      chargeAmount,
       frequency: input.frequency,
       nextDueDate: input.nextDueDate,
       lastProcessedDate: input.lastProcessedDate || undefined,
@@ -1948,6 +2203,7 @@ export async function saveRecurringTransaction(
           toAccountId: parsed.toAccountId,
           budgetItemId: parsed.budgetItemId,
           note: parsed.note,
+          chargeAmount: parsed.chargeAmount,
           frequency: parsed.frequency,
           nextDueDate: parsed.nextDueDate,
           lastProcessedDate: parsed.lastProcessedDate,
@@ -1985,6 +2241,7 @@ export async function updateRecurringTransaction(
       | 'toAccountId'
       | 'budgetItemId'
       | 'note'
+      | 'chargeAmount'
       | 'frequency'
       | 'nextDueDate'
       | 'lastProcessedDate'
@@ -2024,6 +2281,8 @@ export async function executeRecurringTransaction(
   const month = getMonthKey(dueDate);
   const nextDate = advanceDueDate(dueDate, rec.frequency) || dueDate;
   const txId = `rtx_${rec.id}_${dueDate}`.slice(0, 128);
+  const chargeAmount = rec.chargeAmount && rec.chargeAmount > 0 ? Math.round(rec.chargeAmount) : 0;
+  const chargeTxId = chargeAmount > 0 ? `rc_${rec.id}_${dueDate}`.slice(0, 128) : undefined;
 
   let debtKind: 'increase' | 'repayment' | null = null;
   let debtDirection: 'iOwe' | 'theyOwe' | null = null;
@@ -2074,8 +2333,32 @@ export async function executeRecurringTransaction(
       taskId: rec.taskId || undefined,
       incomeStreamId: rec.incomeStreamId || undefined,
       incomeSourceId: rec.incomeSourceId || undefined,
+      chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
+      chargeTransactionId: chargeTxId,
     }),
   );
+
+  const chargeTxParsed =
+    chargeTxId && chargeAmount > 0
+      ? TransactionSchema.parse(
+          stripUndefined({
+            id: chargeTxId,
+            ownerId: uid,
+            month,
+            date: dueDate,
+            type: 'expense',
+            amount: chargeAmount,
+            accountId: rec.accountId,
+            freeCategory: 'charges',
+            note: buildChargeNote({
+              type: rec.type,
+              note: rec.note || rec.title,
+            }),
+            relatedTransactionId: txId,
+            isCharge: true,
+          }),
+        )
+      : undefined;
 
   await ensureMonthContainer(uid, month);
 
@@ -2119,16 +2402,17 @@ export async function executeRecurringTransaction(
       const taskSnap = taskRef ? await trx.get(taskRef) : null;
 
       const deltas = getAccountDeltas(txParsed);
+      const chargeDeltas = chargeTxParsed ? getAccountDeltas(chargeTxParsed) : {};
       const accData = accSnap.data() as Account;
       trx.update(accRef, {
-        currentBalance: accData.currentBalance + (deltas[txParsed.accountId] ?? 0),
+        currentBalance: accData.currentBalance + (deltas[txParsed.accountId] ?? 0) + (chargeDeltas[txParsed.accountId] ?? 0),
         updatedAt: serverTimestamp(),
       });
 
       if (toAccRef && toAccSnap?.exists()) {
         const toData = toAccSnap.data() as Account;
         trx.update(toAccRef, {
-          currentBalance: toData.currentBalance + (deltas[txParsed.toAccountId!] ?? 0),
+          currentBalance: toData.currentBalance + (deltas[txParsed.toAccountId!] ?? 0) + (chargeDeltas[txParsed.toAccountId!] ?? 0),
           updatedAt: serverTimestamp(),
         });
       }
@@ -2193,6 +2477,13 @@ export async function executeRecurringTransaction(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      if (chargeTxParsed) {
+        trx.set(doc(db, 'users', uid, 'transactions', chargeTxParsed.id), {
+          ...chargeTxParsed,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
       trx.update(recRef, {
         nextDueDate: nextDate,
         lastProcessedDate: dueDate,

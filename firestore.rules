@@ -236,7 +236,8 @@ service cloud.firestore {
           'id', 'ownerId', 'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
           'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId', 'businessId',
           'businessDrawKind', 'taskId', 'groupId', 'incomeStreamId', 'incomeSourceId',
-          'expectedIncomeEventId', 'createdAt', 'updatedAt'
+          'expectedIncomeEventId', 'chargeAmount', 'chargeTransactionId', 'relatedTransactionId',
+          'isCharge', 'createdAt', 'updatedAt'
         ])
         && data.id == txId
         && data.ownerId == userId
@@ -258,6 +259,10 @@ service cloud.firestore {
         && (!('incomeStreamId' in data) || isValidId(data.incomeStreamId))
         && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
         && (!('expectedIncomeEventId' in data) || isValidId(data.expectedIncomeEventId))
+        && (!('chargeAmount' in data) || (data.chargeAmount is int && data.chargeAmount > 0))
+        && (!('chargeTransactionId' in data) || isValidId(data.chargeTransactionId))
+        && (!('relatedTransactionId' in data) || isValidId(data.relatedTransactionId))
+        && (!('isCharge' in data) || data.isCharge is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -282,7 +287,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'ownerId', 'title', 'type', 'amount', 'accountId', 'toAccountId',
           'budgetItemId', 'personId', 'businessId', 'businessDrawKind',
-          'incomeStreamId', 'incomeSourceId', 'taskId', 'note',
+          'incomeStreamId', 'incomeSourceId', 'taskId', 'note', 'chargeAmount',
           'frequency', 'nextDueDate', 'lastProcessedDate', 'autoPost', 'active',
           'createdAt', 'updatedAt'
         ])
@@ -301,6 +306,7 @@ service cloud.firestore {
         && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
         && (!('taskId' in data) || isValidId(data.taskId))
         && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && (!('chargeAmount' in data) || (data.chargeAmount is int && data.chargeAmount > 0))
         && data.frequency in ['weekly', 'biweekly', 'monthly', 'yearly']
         && isValidDate(data.nextDueDate)
         && (!('lastProcessedDate' in data) || isValidDate(data.lastProcessedDate))
@@ -605,12 +611,13 @@ service cloud.firestore {
           && isValidTransaction(incoming(), userId, txId)
           && immutableBasics(userId)
           && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['note', 'taskId', 'groupId', 'businessId', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['note', 'taskId', 'groupId', 'businessId', 'chargeAmount', 'chargeTransactionId', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly([
               'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
               'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId',
               'businessId', 'businessDrawKind', 'taskId', 'groupId',
-              'incomeStreamId', 'incomeSourceId', 'updatedAt'
+              'incomeStreamId', 'incomeSourceId', 'chargeAmount', 'chargeTransactionId',
+              'relatedTransactionId', 'isCharge', 'updatedAt'
             ])
           );
         allow delete: if isValidId(userId) && isValidId(txId) && isOwner(userId);
@@ -648,7 +655,7 @@ service cloud.firestore {
           && immutableBasics(userId)
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['nextDueDate', 'lastProcessedDate', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'accountId', 'toAccountId', 'budgetItemId', 'note', 'frequency', 'nextDueDate', 'lastProcessedDate', 'autoPost', 'active', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'accountId', 'toAccountId', 'budgetItemId', 'note', 'chargeAmount', 'frequency', 'nextDueDate', 'lastProcessedDate', 'autoPost', 'active', 'updatedAt'])
           );
         allow delete: if isValidId(userId) && isValidId(recId) && isOwner(userId);
       }

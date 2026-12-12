@@ -79,6 +79,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const open = useUiStore((s) => s.addSheetOpen);
   const preset = useUiStore((s) => s.addSheetPreset);
   const editingTransaction = useUiStore((s) => s.editingTransaction);
+  const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const closeAddSheet = useUiStore((s) => s.closeAddSheet);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -86,6 +87,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const currency = profile?.currency || 'RWF';
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [amountStr, setAmountStr] = useState('');
+  const [chargeStr, setChargeStr] = useState('');
   const [type, setType] = useState<TransactionType>('expense');
   const [accountId, setAccountId] = useState('');
   const [toAccountId, setToAccountId] = useState('');
@@ -130,6 +132,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
 
     if (editingTransaction) {
       setAmountStr(String(editingTransaction.amount));
+      setChargeStr(editingTransaction.chargeAmount ? String(editingTransaction.chargeAmount) : '');
       setStep(3);
       setType(editingTransaction.type);
       setAccountId(editingTransaction.accountId || firstAcc?.id || '');
@@ -154,6 +157,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     }
 
     setAmountStr('');
+    setChargeStr('');
     setStep(1);
     setType(preset?.type || 'expense');
     setAccountId(firstAcc?.id || '');
@@ -183,6 +187,31 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     type === 'transfer' && Boolean(accountId && toAccountId) && walletCurrency !== toWalletCurrency;
 
   const amount = parseInt(amountStr || '0', 10) || 0;
+  const supportsCharge =
+    !editingTransaction?.isCharge &&
+    (type === 'transfer' ||
+      type === 'expense' ||
+      type === 'debt_payment' ||
+      type === 'lent' ||
+      type === 'business_investment' ||
+      type === 'business_draw');
+  const chargeAmount = supportsCharge
+    ? Math.max(0, parseInt(chargeStr.replace(/[^0-9]/g, ''), 10) || 0)
+    : 0;
+  const chargesBudgetItem = useMemo(
+    () =>
+      budgetItems.find((b) =>
+        /^(item\s*)?charges?$|transfer\s*fee|withdrawal\s*fee/i.test(b.title.trim()),
+      ),
+    [budgetItems],
+  );
+  const linkedParentTx = useMemo(
+    () =>
+      editingTransaction?.isCharge && editingTransaction.relatedTransactionId
+        ? transactions.find((t) => t.id === editingTransaction.relatedTransactionId)
+        : undefined,
+    [editingTransaction, transactions],
+  );
   const today = getDateKey();
   const isFutureSchedule = !isEditing && repeatEnabled && date > today;
 
@@ -236,6 +265,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setSourceId(rec.incomeSourceId || '');
     setTaskId(rec.taskId || '');
     setNote(rec.note || rec.title);
+    setChargeStr(rec.chargeAmount ? String(rec.chargeAmount) : '');
     setRepeatEnabled(false);
     setStep(3);
   };
@@ -300,6 +330,8 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
             debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
             note: note.trim() || undefined,
+            chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
+            chargesBudgetItemId: chargesBudgetItem?.id,
             currency: walletCurrency,
             notificationPrefs: profile?.notificationPrefs,
           },
@@ -311,7 +343,9 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           message:
             res.overspentBy && res.overspentBy > 0 && res.budgetTitle
               ? `Entry updated · ${res.budgetTitle} over by ${formatMoney(res.overspentBy, currency)}`
-              : 'Entry updated',
+              : chargeAmount > 0
+                ? `Entry updated (+ ${formatMoney(chargeAmount, walletCurrency)} item charges)`
+                : 'Entry updated',
           tone: res.overspentBy && res.overspentBy > 0 ? 'warning' : 'success',
         });
         return;
@@ -340,6 +374,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
           taskId: taskId || undefined,
           note: note.trim() || undefined,
+          chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
           frequency: repeatFrequency,
           nextDueDate: date,
           autoPost: repeatAutoPost,
@@ -372,6 +407,8 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
           debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
           note: note.trim() || (repeatEnabled ? scheduleLabel : undefined),
+          chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
+          chargesBudgetItemId: chargesBudgetItem?.id,
           currency: walletCurrency,
           notificationPrefs: profile?.notificationPrefs,
         },
@@ -395,6 +432,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
           taskId: taskId || undefined,
           note: note.trim() || undefined,
+          chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
           frequency: repeatFrequency,
           nextDueDate,
           lastProcessedDate: date,
@@ -410,9 +448,13 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             ? `${res.budgetTitle}: ${formatMoney(res.budgetRemaining, currency)} left`
             : `${res.budgetTitle}: ${formatMoney(Math.abs(res.budgetRemaining), currency)} over`
           : `Saved ${formatMoney(amount, walletCurrency, { withSymbol: true })}`;
+      const withFeeMsg =
+        chargeAmount > 0
+          ? `${baseMsg} (+ ${formatMoney(chargeAmount, walletCurrency)} item charges)`
+          : baseMsg;
 
       pushToast({
-        message: repeatEnabled ? `${baseMsg} · Repeats ${repeatFrequency}` : baseMsg,
+        message: repeatEnabled ? `${withFeeMsg} · Repeats ${repeatFrequency}` : withFeeMsg,
         tone: res.overspentBy && res.overspentBy > 0 ? 'warning' : 'success',
         undoLabel: 'Undo',
         onUndo: async () => {
@@ -903,6 +945,58 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 onChange={(e) => setDate(e.target.value)}
                 className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
               />
+            </div>
+          )}
+
+          {/* Linked Charge Banner (when editing a charge entry directly) */}
+          {editingTransaction?.isCharge && (
+            <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 px-3 py-2 text-xs">
+              <div className="text-amber-900 dark:text-amber-200">
+                <div className="font-semibold">Item charges</div>
+                <div className="text-[11px] opacity-80">
+                  Connected charge expense
+                </div>
+              </div>
+              {linkedParentTx && (
+                <button
+                  type="button"
+                  onClick={() => openEditTransaction(linkedParentTx)}
+                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#131922] border border-amber-200 dark:border-amber-800 text-[11px] font-semibold text-amber-800 dark:text-amber-300 shrink-0"
+                >
+                  Open main entry
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Transfer / Withdrawal Charge Input */}
+          {supportsCharge && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="tx-charge-input"
+                  className="text-[11px] font-medium text-slate-600 dark:text-slate-300"
+                >
+                  Transfer / withdrawal charge (optional)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="tx-charge-input"
+                    type="text"
+                    inputMode="numeric"
+                    value={chargeStr}
+                    onChange={(e) => setChargeStr(e.target.value.replace(/[^0-9]/g, '').slice(0, 9))}
+                    placeholder="0"
+                    className="w-28 min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-right text-xs font-money"
+                  />
+                  <span className="text-[11px] text-slate-400 font-money">{walletCurrency}</span>
+                </div>
+              </div>
+              {chargeAmount > 0 && (
+                <div className="mt-1.5 text-[11px] text-[#0D7A5F] dark:text-emerald-400">
+                  Recorded in spending as Item charges{chargesBudgetItem ? ` · ${chargesBudgetItem.title}` : ''} and linked to this entry.
+                </div>
+              )}
             </div>
           )}
 

@@ -246,6 +246,10 @@ export const TransactionSchema = z.object({
   incomeStreamId: z.string().regex(ID_REGEX).optional(),
   incomeSourceId: z.string().regex(ID_REGEX).optional(),
   expectedIncomeEventId: z.string().regex(ID_REGEX).optional(),
+  chargeAmount: z.number().int().positive().optional(),
+  chargeTransactionId: z.string().regex(ID_REGEX).optional(),
+  relatedTransactionId: z.string().regex(ID_REGEX).optional(),
+  isCharge: z.boolean().optional(),
 });
 export type Transaction = z.infer<typeof TransactionSchema> & {
   createdAt?: unknown;
@@ -285,6 +289,7 @@ export const RecurringTransactionSchema = z.object({
   incomeSourceId: z.string().regex(ID_REGEX).optional(),
   taskId: z.string().regex(ID_REGEX).optional(),
   note: z.string().max(240).optional(),
+  chargeAmount: z.number().int().positive().optional(),
   frequency: RecurringFrequencySchema,
   nextDueDate: z.string().regex(DATE_REGEX),
   lastProcessedDate: z.string().regex(DATE_REGEX).optional(),

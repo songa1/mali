@@ -200,6 +200,10 @@
         "incomeStreamId": { "type": "string", "maxLength": 128 },
         "incomeSourceId": { "type": "string", "maxLength": 128 },
         "expectedIncomeEventId": { "type": "string", "maxLength": 128 },
+        "chargeAmount": { "type": "integer" },
+        "chargeTransactionId": { "type": "string", "maxLength": 128 },
+        "relatedTransactionId": { "type": "string", "maxLength": 128 },
+        "isCharge": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -242,6 +246,7 @@
         "incomeSourceId": { "type": "string", "maxLength": 128 },
         "taskId": { "type": "string", "maxLength": 128 },
         "note": { "type": "string", "maxLength": 240 },
+        "chargeAmount": { "type": "integer" },
         "frequency": { "type": "string", "enum": ["weekly", "biweekly", "monthly", "yearly"] },
         "nextDueDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
         "lastProcessedDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },

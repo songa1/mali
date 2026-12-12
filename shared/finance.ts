@@ -632,3 +632,44 @@ export function computeNetSummary(
   };
 }
 
+export function isChargeTransaction(
+  tx: Pick<Transaction, 'isCharge' | 'freeCategory'>,
+): boolean {
+  return Boolean(tx.isCharge || tx.freeCategory?.toLowerCase() === 'charges');
+}
+
+export function computeTransactionChargesSummary(
+  periodTxs: Transaction[],
+  allTxs: Transaction[] = periodTxs,
+): {
+  totalCharged: number;
+  count: number;
+  byParentType: Record<string, number>;
+  byAccount: Record<string, number>;
+  entries: Array<{ chargeTx: Transaction; parentTx?: Transaction }>;
+} {
+  const byId = new Map<string, Transaction>();
+  for (const tx of allTxs) {
+    byId.set(tx.id, tx);
+  }
+
+  let totalCharged = 0;
+  let count = 0;
+  const byParentType: Record<string, number> = {};
+  const byAccount: Record<string, number> = {};
+  const entries: Array<{ chargeTx: Transaction; parentTx?: Transaction }> = [];
+
+  for (const tx of periodTxs) {
+    if (!isChargeTransaction(tx)) continue;
+    totalCharged += tx.amount;
+    count++;
+    const parentTx = tx.relatedTransactionId ? byId.get(tx.relatedTransactionId) : undefined;
+    const parentType = parentTx?.type || 'other';
+    byParentType[parentType] = (byParentType[parentType] ?? 0) + tx.amount;
+    byAccount[tx.accountId] = (byAccount[tx.accountId] ?? 0) + tx.amount;
+    entries.push({ chargeTx: tx, parentTx });
+  }
+
+  return { totalCharged, count, byParentType, byAccount, entries };
+}
+

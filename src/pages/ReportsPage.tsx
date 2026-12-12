@@ -16,11 +16,14 @@ import {
 } from 'recharts';
 import {
   computeBusinessPosition,
+  computeTransactionChargesSummary,
   formatMoney,
   formatMonthLabel,
   getMonthKey,
+  isChargeTransaction,
   shiftMonth,
 } from '@shared/finance';
+import { CompactAiInsights } from '../components/CompactAiInsights';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { auth } from '../lib/firebase';
 import { syncReportScheduleWithWorker } from '../lib/workerSync';
@@ -42,6 +45,7 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
   } = data;
 
   const activeMonth = useUiStore((s) => s.activeMonth);
+  const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
   const hasMultipleCurrencies = useMemo(
@@ -108,11 +112,31 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
     for (const tx of periodTxs) {
       if (tx.type !== 'expense' && tx.type !== 'business_investment') continue;
       const bi = budgetItems.find((b) => b.id === tx.budgetItemId);
-      const label = bi ? bi.category : tx.type === 'business_investment' ? 'investments' : 'other';
+      const label = isChargeTransaction(tx)
+        ? 'charges'
+        : bi
+          ? bi.category
+          : tx.type === 'business_investment'
+            ? 'investments'
+            : 'other';
       map.set(label, (map.get(label) || 0) + tx.amount);
     }
     return Array.from(map.entries()).map(([name, value]) => ({ name, value }));
   }, [periodTxs, budgetItems]);
+
+  const chargesSummary = useMemo(
+    () => computeTransactionChargesSummary(periodTxs, transactions),
+    [periodTxs, transactions],
+  );
+  const prevChargesSummary = useMemo(
+    () => computeTransactionChargesSummary(prevPeriodTxs, transactions),
+    [prevPeriodTxs, transactions],
+  );
+  const chargesDelta = chargesSummary.totalCharged - prevChargesSummary.totalCharged;
+  const chargesPctOfSpent =
+    headlines.curr.spent > 0
+      ? Math.round((chargesSummary.totalCharged / headlines.curr.spent) * 1000) / 10
+      : 0;
 
   const cashFlowTrend = useMemo(() => {
     const months = [-4, -3, -2, -1, 0].map((d) => shiftMonth(getMonthKey(), d));
@@ -288,6 +312,9 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
         })}
       </div>
 
+      {/* Compact AI Spending & Budget Insights */}
+      <CompactAiInsights data={data} activeMonth={activeMonth} />
+
       {/* Income Planned vs Actual + Category Donut */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
@@ -343,7 +370,7 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
                         className="w-2.5 h-2.5 rounded-sm shrink-0"
                         style={{ backgroundColor: PIE_COLORS[idx % PIE_COLORS.length] }}
                       />
-                      {c.name}
+                      {c.name === 'charges' ? 'Item charges' : c.name}
                     </span>
                     <span className="font-money font-medium">{formatMoney(c.value, currency, { compact: true })}</span>
                   </div>
@@ -368,6 +395,92 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
             </LineChart>
           </ResponsiveContainer>
         </div>
+      </section>
+
+      {/* Transfer & Withdrawal Charges Report */}
+      <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Transfer &amp; withdrawal charges
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {chargesSummary.count === 0
+                ? 'No item charges recorded in this period.'
+                : `${chargesSummary.count} fee ${chargesSummary.count === 1 ? 'entry' : 'entries'} · ${chargesPctOfSpent}% of spending`}
+            </p>
+          </div>
+          <div className="text-right">
+            <div className="font-money text-lg font-bold text-slate-900 dark:text-slate-100">
+              {formatMoney(chargesSummary.totalCharged, currency, { withSymbol: true })}
+            </div>
+            {(chargesSummary.totalCharged > 0 || prevChargesSummary.totalCharged > 0) && (
+              <div
+                className={`inline-flex items-center gap-0.5 text-[11px] font-money ${
+                  chargesDelta <= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {chargesDelta >= 0 ? <ArrowUpRight className="w-3 h-3" /> : <ArrowDownRight className="w-3 h-3" />}
+                {formatMoney(Math.abs(chargesDelta), currency, { compact: true })} vs prev
+              </div>
+            )}
+          </div>
+        </div>
+
+        {chargesSummary.count > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
+            <div className="space-y-1.5 text-xs">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                By source &amp; wallet
+              </div>
+              {Object.entries(chargesSummary.byParentType).map(([pType, amt]) => (
+                <div key={pType} className="flex justify-between">
+                  <span className="text-slate-600 dark:text-slate-300 capitalize">
+                    {pType === 'transfer'
+                      ? 'Transfers'
+                      : pType === 'other'
+                        ? 'Direct / Other'
+                        : pType.replace(/_/g, ' ')}
+                  </span>
+                  <span className="font-money font-semibold">{formatMoney(amt, currency)}</span>
+                </div>
+              ))}
+              {Object.entries(chargesSummary.byAccount).map(([accId, amt]) => {
+                const accName = accounts.find((a) => a.id === accId)?.name || 'Wallet';
+                return (
+                  <div key={accId} className="flex justify-between text-slate-500">
+                    <span>{accName}</span>
+                    <span className="font-money">{formatMoney(amt, currency)}</span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="space-y-1 text-xs">
+              <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400 mb-1">
+                Linked charge entries
+              </div>
+              {chargesSummary.entries.slice(0, 5).map(({ chargeTx, parentTx }) => (
+                <button
+                  key={chargeTx.id}
+                  type="button"
+                  onClick={() => openEditTransaction(chargeTx)}
+                  className="w-full text-left flex items-center justify-between gap-2 py-1 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                >
+                  <span className="truncate text-slate-600 dark:text-slate-300">
+                    {chargeTx.date} ·{' '}
+                    {parentTx
+                      ? `${parentTx.note || parentTx.type.replace(/_/g, ' ')} (${formatMoney(parentTx.amount, currency, { compact: true })})`
+                      : chargeTx.note || 'Item charges'}
+                  </span>
+                  <span className="font-money font-semibold text-amber-700 dark:text-amber-400 shrink-0">
+                    {formatMoney(chargeTx.amount, currency)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Debts, Businesses & Task Costs */}
