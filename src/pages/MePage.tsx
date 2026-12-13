@@ -11,6 +11,7 @@ import {
   Copy,
   Download,
   History,
+  Loader2,
   LogOut,
   Mail,
   Pause,
@@ -26,9 +27,16 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { advanceDueDate, formatMoney, getDateKey } from '@shared/finance';
+import { formatMoney, getDateKey, parseDecimalInput } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import { CURRENCY_META, type AccountType, type CurrencyCode, type IncomeFrequency } from '@shared/schemas';
+import {
+  CURRENCY_META,
+  type AccountType,
+  type CurrencyCode,
+  type IncomeFrequency,
+  type RecurringFrequency,
+  type RecurringTransaction,
+} from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useMaliUser } from '../hooks/useMaliUser';
@@ -41,8 +49,6 @@ import {
   deleteAccount,
   deleteBusiness,
   deletePerson,
-  deleteRecurringTransaction,
-  executeRecurringTransaction,
   exportUserSnapshot,
   loadDemoData,
   makeId,
@@ -50,7 +56,6 @@ import {
   saveIncomeSource,
   saveIncomeStream,
   savePerson,
-  updateRecurringTransaction,
   updateUserProfile,
   wipeUserDataForReset,
 } from '../lib/maliData';
@@ -59,6 +64,7 @@ import {
   syncReportScheduleWithWorker,
   urlBase64ToUint8Array,
 } from '../lib/workerSync';
+import { useBudgetStore } from '../store/budgetStore';
 import { useUiStore } from '../store/uiStore';
 
 type ManageSheet = 'accounts' | 'people' | 'businesses' | 'streams' | 'scheduled' | 'logs' | 'reset' | null;
@@ -103,11 +109,28 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   } = data;
   const pushToast = useUiStore((s) => s.pushToast);
   const openAddSheet = useUiStore((s) => s.openAddSheet);
+  const saveSchedule = useBudgetStore((s) => s.saveSchedule);
+  const deleteSchedule = useBudgetStore((s) => s.deleteSchedule);
+  const postScheduleNow = useBudgetStore((s) => s.postScheduleNow);
+  const skipScheduleNext = useBudgetStore((s) => s.skipScheduleNext);
+  const toggleScheduleActive = useBudgetStore((s) => s.toggleScheduleActive);
+  const toggleScheduleAutoPost = useBudgetStore((s) => s.toggleScheduleAutoPost);
+  const savingSchedule = useBudgetStore((s) => s.savingSchedule);
+  const busyRecurringId = useBudgetStore((s) => s.busyRecurringId);
+  const busyRecurringAction = useBudgetStore((s) => s.busyRecurringAction);
   const currency = profile?.currency || 'RWF';
 
   const [sheet, setSheet] = useState<ManageSheet>(null);
   const [resetInput, setResetInput] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'json' | 'demo' | 'reset' | 'push' | 'currency' | 'reportFreq' | null>(null);
+  const [savingAccount, setSavingAccount] = useState(false);
+  const [savingPerson, setSavingPerson] = useState(false);
+  const [savingBiz, setSavingBiz] = useState(false);
+  const [savingStream, setSavingStream] = useState(false);
+  const [savingSource, setSavingSource] = useState(false);
+  const [busyEntityId, setBusyEntityId] = useState<string | null>(null);
+  const [busyEntityAction, setBusyEntityAction] = useState<'archive' | 'restore' | 'delete' | null>(null);
+  const [busyRefAction, setBusyRefAction] = useState<'archive' | 'delete' | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [pendingRefAction, setPendingRefAction] = useState<{
     kind: 'account' | 'person' | 'business';
@@ -140,7 +163,64 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const [sourceName, setSourceName] = useState('');
   const [sourceBizId, setSourceBizId] = useState('');
 
+  // Scheduled recurring edit state
+  const [editingRec, setEditingRec] = useState<RecurringTransaction | null>(null);
+  const [recTitle, setRecTitle] = useState('');
+  const [recAmount, setRecAmount] = useState('');
+  const [recFrequency, setRecFrequency] = useState<RecurringFrequency>('monthly');
+  const [recDueDate, setRecDueDate] = useState(getDateKey());
+  const [recReminderDays, setRecReminderDays] = useState('2');
+  const [recAccountId, setRecAccountId] = useState('');
+  const [recAutoPost, setRecAutoPost] = useState(false);
+  const [recNote, setRecNote] = useState('');
+
   if (!user || !profile) return null;
+
+  const resetAccountForm = () => {
+    setEditingAccId(null);
+    setAccName('');
+    setAccType('mobile_money');
+    setAccCurrency(currency);
+    setAccOpening('');
+    setAccBal('');
+  };
+
+  const resetPersonForm = () => {
+    setEditingPersonId(null);
+    setPersonName('');
+    setPersonPhone('');
+    setPersonNote('');
+  };
+
+  const resetBizForm = () => {
+    setEditingBizId(null);
+    setBizName('');
+    setBizNote('');
+  };
+
+  const resetScheduleForm = () => {
+    setEditingRec(null);
+    setRecTitle('');
+    setRecAmount('');
+    setRecFrequency('monthly');
+    setRecDueDate(getDateKey());
+    setRecReminderDays('2');
+    setRecAccountId('');
+    setRecAutoPost(false);
+    setRecNote('');
+  };
+
+  const startEditSchedule = (rec: RecurringTransaction) => {
+    setEditingRec(rec);
+    setRecTitle(rec.title);
+    setRecAmount(String(rec.amount));
+    setRecFrequency(rec.frequency);
+    setRecDueDate(rec.nextDueDate);
+    setRecReminderDays(String(rec.reminderDaysBefore ?? 2));
+    setRecAccountId(rec.accountId);
+    setRecAutoPost(rec.autoPost);
+    setRecNote(rec.note || '');
+  };
 
   const activeAccounts = accounts.filter((a) => !a.archived);
   const archivedAccounts = accounts.filter((a) => a.archived);
@@ -165,70 +245,82 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   };
 
   const enableWebPush = async () => {
+    if (busyAction) return;
     if (!('Notification' in window) || !('serviceWorker' in navigator)) {
       pushToast({ message: 'Push not supported on this browser', tone: 'warning' });
       return;
     }
-    const perm = await Notification.requestPermission();
-    if (perm !== 'granted') {
-      pushToast({ message: 'Notification permission denied', tone: 'warning' });
-      return;
-    }
-    const vapidKey = import.meta.env.VITE_VAPID_PUBLIC_KEY;
-    let workerSynced = false;
-    if (vapidKey) {
-      try {
-        const reg = await navigator.serviceWorker.ready;
-        const existing = await reg.pushManager.getSubscription();
-        const sub =
-          existing ||
-          (await reg.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(vapidKey),
-          }));
-        const json = sub.toJSON();
-        const subId = makeId('sub');
-        await setDoc(doc(db, 'users', user.uid, 'pushSubscriptions', subId), {
-          id: subId,
-          ownerId: user.uid,
-          endpoint: json.endpoint || '',
-          p256dh: json.keys?.p256dh || '',
-          auth: json.keys?.auth || '',
-          createdAt: serverTimestamp(),
-        });
-        workerSynced = await registerPushSubscriptionWithWorker(json);
-      } catch {
-        // fallback toggle still saves locally
+    setBusyAction('push');
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        pushToast({ message: 'Notification permission denied', tone: 'warning' });
+        return;
       }
+      const vapidKey = import.meta.env.VITE_VAPID_PUBLIC_KEY;
+      let workerSynced = false;
+      if (vapidKey) {
+        try {
+          const reg = await navigator.serviceWorker.ready;
+          const existing = await reg.pushManager.getSubscription();
+          const sub =
+            existing ||
+            (await reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(vapidKey),
+            }));
+          const json = sub.toJSON();
+          const subId = makeId('sub');
+          await setDoc(doc(db, 'users', user.uid, 'pushSubscriptions', subId), {
+            id: subId,
+            ownerId: user.uid,
+            endpoint: json.endpoint || '',
+            p256dh: json.keys?.p256dh || '',
+            auth: json.keys?.auth || '',
+            createdAt: serverTimestamp(),
+          });
+          workerSynced = await registerPushSubscriptionWithWorker(json);
+        } catch {
+          // fallback toggle still saves locally
+        }
+      }
+      await updateUserProfile(user.uid, {
+        notificationPrefs: { ...profile.notificationPrefs, pushEnabled: true },
+      });
+      pushToast({
+        message: workerSynced ? 'Push alerts enabled and synced' : 'Push alerts enabled',
+        tone: 'success',
+      });
+    } finally {
+      setBusyAction(null);
     }
-    await updateUserProfile(user.uid, {
-      notificationPrefs: { ...profile.notificationPrefs, pushEnabled: true },
-    });
-    pushToast({
-      message: workerSynced ? 'Push alerts enabled and synced' : 'Push alerts enabled',
-      tone: 'success',
-    });
   };
 
   const handleReportFrequencyChange = async (frequency: 'off' | 'weekly' | 'monthly') => {
-    await updateUserProfile(user.uid, { reportFrequency: frequency });
-    const synced = await syncReportScheduleWithWorker({
-      frequency,
-      profile,
-      transactions,
-      budgetItems,
-      incomeStreams,
-      debts,
-    });
-    pushToast({
-      message:
-        frequency === 'off'
-          ? 'Scheduled email digests paused'
-          : synced
-            ? `${frequency === 'weekly' ? 'Weekly' : 'Monthly'} digest scheduled`
-            : `Digest preference saved (${frequency})`,
-      tone: 'success',
-    });
+    if (busyAction) return;
+    setBusyAction('reportFreq');
+    try {
+      await updateUserProfile(user.uid, { reportFrequency: frequency });
+      const synced = await syncReportScheduleWithWorker({
+        frequency,
+        profile,
+        transactions,
+        budgetItems,
+        incomeStreams,
+        debts,
+      });
+      pushToast({
+        message:
+          frequency === 'off'
+            ? 'Scheduled email digests paused'
+            : synced
+              ? `${frequency === 'weekly' ? 'Weekly' : 'Monthly'} digest scheduled`
+              : `Digest preference saved (${frequency})`,
+        tone: 'success',
+      });
+    } finally {
+      setBusyAction(null);
+    }
   };
 
   const exportCsv = () => {
@@ -248,7 +340,8 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   };
 
   const exportJsonBackup = async () => {
-    setBusy(true);
+    if (busyAction) return;
+    setBusyAction('json');
     try {
       const snapshot = await exportUserSnapshot(user.uid);
       const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json;charset=utf-8;' });
@@ -262,13 +355,13 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     } catch {
       pushToast({ message: 'Could not export backup', tone: 'error' });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleResetAccount = async () => {
-    if (resetInput.trim() !== 'RESET') return;
-    setBusy(true);
+    if (resetInput.trim() !== 'RESET' || busyAction) return;
+    setBusyAction('reset');
     try {
       const workerUrl = import.meta.env.VITE_WORKER_URL;
       if (workerUrl) {
@@ -296,7 +389,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       setResetInput('');
       pushToast({ message: 'Account reset complete', tone: 'neutral' });
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -312,9 +405,17 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
         </div>
         <select
           aria-label="Currency"
+          disabled={busyAction === 'currency'}
           value={currency}
-          onChange={(e) => void updateUserProfile(user.uid, { currency: e.target.value as CurrencyCode })}
-          className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-xs font-semibold"
+          onChange={async (e) => {
+            setBusyAction('currency');
+            try {
+              await updateUserProfile(user.uid, { currency: e.target.value as CurrencyCode });
+            } finally {
+              setBusyAction(null);
+            }
+          }}
+          className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-xs font-semibold disabled:opacity-50"
         >
           {(Object.keys(CURRENCY_META) as CurrencyCode[]).map((c) => (
             <option key={c} value={c}>
@@ -372,11 +473,12 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           </div>
           <div className="grid grid-cols-2 gap-2">
             <select
+              disabled={busyAction === 'reportFreq'}
               value={profile.reportFrequency}
               onChange={(e) =>
                 void handleReportFrequencyChange(e.target.value as 'off' | 'weekly' | 'monthly')
               }
-              className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-xs"
+              className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-xs disabled:opacity-50"
             >
               <option value="off">Off</option>
               <option value="weekly">Weekly</option>
@@ -393,11 +495,12 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           <div className="grid grid-cols-2 gap-2 pt-1">
             <button
               type="button"
-              disabled={busy}
+              disabled={busyAction !== null}
               onClick={() => void exportJsonBackup()}
-              className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5"
+              className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              <Download className="w-3.5 h-3.5" /> Backup JSON
+              {busyAction === 'json' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+              {busyAction === 'json' ? 'Exporting...' : 'Backup JSON'}
             </button>
             <Link
               to="/restore"
@@ -415,10 +518,16 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             </h2>
             <button
               type="button"
+              disabled={busyAction === 'push'}
               onClick={() => void enableWebPush()}
-              className="min-h-[34px] px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
+              className="min-h-[34px] px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
             >
-              {profile.notificationPrefs.pushEnabled ? 'Push active' : 'Enable push'}
+              {busyAction === 'push' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {busyAction === 'push'
+                ? 'Enabling...'
+                : profile.notificationPrefs.pushEnabled
+                  ? 'Push active'
+                  : 'Enable push'}
             </button>
           </div>
           <div className="grid grid-cols-2 gap-2 text-xs">
@@ -488,20 +597,24 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           <PWAInstallButton />
           <button
             type="button"
-            disabled={busy}
+            disabled={busyAction !== null}
             onClick={async () => {
-              setBusy(true);
+              setBusyAction('demo');
               try {
                 await loadDemoData(user.uid);
                 pushToast({ message: 'Rwanda demo data loaded', tone: 'success' });
               } finally {
-                setBusy(false);
+                setBusyAction(null);
               }
             }}
-            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-2"
+            className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-2 disabled:opacity-50"
           >
-            <Sparkles className="w-4 h-4 text-[#0D7A5F]" />
-            {strings.me.loadDemo}
+            {busyAction === 'demo' ? (
+              <Loader2 className="w-4 h-4 text-[#0D7A5F] animate-spin" />
+            ) : (
+              <Sparkles className="w-4 h-4 text-[#0D7A5F]" />
+            )}
+            {busyAction === 'demo' ? 'Loading demo data...' : strings.me.loadDemo}
           </button>
         </section>
       </div>
@@ -545,32 +658,47 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={() => setPendingRefAction(null)}
-                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={async () => {
-                    await archiveAccount(user.uid, pendingRefAction.id, true);
-                    setPendingRefAction(null);
-                    pushToast({ message: 'Wallet archived', tone: 'neutral' });
+                    setBusyRefAction('archive');
+                    try {
+                      await archiveAccount(user.uid, pendingRefAction.id, true);
+                      setPendingRefAction(null);
+                      pushToast({ message: 'Wallet archived', tone: 'neutral' });
+                    } finally {
+                      setBusyRefAction(null);
+                    }
                   }}
-                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold"
+                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1"
                 >
-                  Archive
+                  {busyRefAction === 'archive' && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {busyRefAction === 'archive' ? 'Archiving...' : 'Archive'}
                 </button>
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={async () => {
-                    await deleteAccount(user.uid, pendingRefAction.id);
-                    setPendingRefAction(null);
-                    pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
+                    setBusyRefAction('delete');
+                    try {
+                      await deleteAccount(user.uid, pendingRefAction.id);
+                      setPendingRefAction(null);
+                      pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
+                    } finally {
+                      setBusyRefAction(null);
+                    }
                   }}
-                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold"
+                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1"
                 >
-                  Delete
+                  {busyRefAction === 'delete' && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {busyRefAction === 'delete' ? 'Deleting...' : 'Delete'}
                 </button>
               </div>
             </div>
@@ -622,29 +750,53 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                     </button>
                     <button
                       type="button"
+                      disabled={busyEntityId === a.id}
                       aria-label={`Archive ${a.name}`}
                       onClick={async () => {
-                        await archiveAccount(user.uid, a.id, true);
-                        pushToast({ message: 'Wallet archived', tone: 'neutral' });
+                        setBusyEntityId(a.id);
+                        setBusyEntityAction('archive');
+                        try {
+                          await archiveAccount(user.uid, a.id, true);
+                          pushToast({ message: 'Wallet archived', tone: 'neutral' });
+                        } finally {
+                          setBusyEntityId(null);
+                          setBusyEntityAction(null);
+                        }
                       }}
-                      className="p-2 text-slate-400 hover:text-amber-600"
+                      className="p-2 text-slate-400 hover:text-amber-600 disabled:opacity-50"
                     >
-                      <Archive className="w-4 h-4" />
+                      {busyEntityId === a.id && busyEntityAction === 'archive' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Archive className="w-4 h-4" />
+                      )}
                     </button>
                     <button
                       type="button"
+                      disabled={busyEntityId === a.id}
                       aria-label={`Delete ${a.name}`}
                       onClick={async () => {
                         if (refs > 0) {
                           setPendingRefAction({ kind: 'account', id: a.id, name: a.name, refs });
                         } else {
-                          await deleteAccount(user.uid, a.id);
-                          pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
+                          setBusyEntityId(a.id);
+                          setBusyEntityAction('delete');
+                          try {
+                            await deleteAccount(user.uid, a.id);
+                            pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
+                          } finally {
+                            setBusyEntityId(null);
+                            setBusyEntityAction(null);
+                          }
                         }
                       }}
-                      className="p-2 text-slate-400 hover:text-red-500"
+                      className="p-2 text-slate-400 hover:text-red-500 disabled:opacity-50"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      {busyEntityId === a.id && busyEntityAction === 'delete' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-4 h-4" />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -673,13 +825,26 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                       </Link>
                       <button
                         type="button"
+                        disabled={busyEntityId === a.id}
                         onClick={async () => {
-                          await archiveAccount(user.uid, a.id, false);
-                          pushToast({ message: 'Wallet restored', tone: 'success' });
+                          setBusyEntityId(a.id);
+                          setBusyEntityAction('restore');
+                          try {
+                            await archiveAccount(user.uid, a.id, false);
+                            pushToast({ message: 'Wallet restored', tone: 'success' });
+                          } finally {
+                            setBusyEntityId(null);
+                            setBusyEntityAction(null);
+                          }
                         }}
-                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
                       >
-                        <ArchiveRestore className="w-3.5 h-3.5" /> Restore
+                        {busyEntityId === a.id && busyEntityAction === 'restore' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ArchiveRestore className="w-3.5 h-3.5" />
+                        )}
+                        {busyEntityId === a.id && busyEntityAction === 'restore' ? 'Restoring...' : 'Restore'}
                       </button>
                     </div>
                   ))}
@@ -722,7 +887,8 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               </select>
               <input
                 type="number"
-                inputMode="numeric"
+                inputMode="decimal"
+                step="0.01"
                 value={accBal}
                 onChange={(e) => setAccBal(e.target.value)}
                 placeholder={editingAccId ? 'Current balance' : 'Balance'}
@@ -731,7 +897,8 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               {editingAccId && (
                 <input
                   type="number"
-                  inputMode="numeric"
+                  inputMode="decimal"
+                  step="0.01"
                   value={accOpening}
                   onChange={(e) => setAccOpening(e.target.value)}
                   placeholder="Opening balance"
@@ -743,42 +910,46 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               {editingAccId && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditingAccId(null);
-                    setAccName('');
-                    setAccCurrency(currency);
-                    setAccOpening('');
-                    setAccBal('');
-                  }}
-                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                  disabled={savingAccount}
+                  onClick={resetAccountForm}
+                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
                 >
                   Cancel
                 </button>
               )}
               <button
                 type="button"
+                disabled={savingAccount || !accName.trim()}
                 onClick={async () => {
-                  if (!accName.trim()) return;
-                  const bal = parseInt(accBal || '0', 10) || 0;
-                  const openBal = editingAccId ? parseInt(accOpening || '0', 10) || 0 : bal;
-                  await createOrUpdateAccount(user.uid, {
-                    id: editingAccId || undefined,
-                    name: accName.trim(),
-                    type: accType,
-                    currency: accCurrency === currency ? undefined : accCurrency,
-                    openingBalance: openBal,
-                    currentBalance: bal,
-                  });
-                  pushToast({ message: editingAccId ? 'Wallet updated' : 'Wallet added', tone: 'success' });
-                  setEditingAccId(null);
-                  setAccName('');
-                  setAccCurrency(currency);
-                  setAccOpening('');
-                  setAccBal('');
+                  if (!accName.trim() || savingAccount) return;
+                  setSavingAccount(true);
+                  try {
+                    const bal = parseDecimalInput(accBal, { allowNegative: true });
+                    const openBal = editingAccId ? parseDecimalInput(accOpening, { allowNegative: true }) : bal;
+                    await createOrUpdateAccount(user.uid, {
+                      id: editingAccId || undefined,
+                      name: accName.trim(),
+                      type: accType,
+                      currency: accCurrency === currency ? undefined : accCurrency,
+                      openingBalance: openBal,
+                      currentBalance: bal,
+                    });
+                    pushToast({ message: editingAccId ? 'Wallet updated' : 'Wallet added', tone: 'success' });
+                    resetAccountForm();
+                  } finally {
+                    setSavingAccount(false);
+                  }
                 }}
-                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
               >
-                {editingAccId ? 'Save wallet' : 'Add wallet'}
+                {savingAccount && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {savingAccount
+                  ? editingAccId
+                    ? 'Saving...'
+                    : 'Adding...'
+                  : editingAccId
+                    ? 'Save wallet'
+                    : 'Add wallet'}
               </button>
             </div>
           </div>
@@ -805,32 +976,47 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={() => setPendingRefAction(null)}
-                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={async () => {
-                    await archivePerson(user.uid, pendingRefAction.id, true);
-                    setPendingRefAction(null);
-                    pushToast({ message: 'Person archived', tone: 'neutral' });
+                    setBusyRefAction('archive');
+                    try {
+                      await archivePerson(user.uid, pendingRefAction.id, true);
+                      setPendingRefAction(null);
+                      pushToast({ message: 'Person archived', tone: 'neutral' });
+                    } finally {
+                      setBusyRefAction(null);
+                    }
                   }}
-                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold"
+                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1"
                 >
-                  Archive
+                  {busyRefAction === 'archive' && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {busyRefAction === 'archive' ? 'Archiving...' : 'Archive'}
                 </button>
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={async () => {
-                    await deletePerson(user.uid, pendingRefAction.id);
-                    setPendingRefAction(null);
-                    pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
+                    setBusyRefAction('delete');
+                    try {
+                      await deletePerson(user.uid, pendingRefAction.id);
+                      setPendingRefAction(null);
+                      pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
+                    } finally {
+                      setBusyRefAction(null);
+                    }
                   }}
-                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold"
+                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1"
                 >
-                  Delete
+                  {busyRefAction === 'delete' && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {busyRefAction === 'delete' ? 'Deleting...' : 'Delete'}
                 </button>
               </div>
             </div>
@@ -868,29 +1054,53 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                     </button>
                     <button
                       type="button"
+                      disabled={busyEntityId === p.id}
                       aria-label={`Archive ${p.name}`}
                       onClick={async () => {
-                        await archivePerson(user.uid, p.id, true);
-                        pushToast({ message: 'Person archived', tone: 'neutral' });
+                        setBusyEntityId(p.id);
+                        setBusyEntityAction('archive');
+                        try {
+                          await archivePerson(user.uid, p.id, true);
+                          pushToast({ message: 'Person archived', tone: 'neutral' });
+                        } finally {
+                          setBusyEntityId(null);
+                          setBusyEntityAction(null);
+                        }
                       }}
-                      className="p-2 text-slate-400 hover:text-amber-600"
+                      className="p-2 text-slate-400 hover:text-amber-600 disabled:opacity-50"
                     >
-                      <Archive className="w-4 h-4" />
+                      {busyEntityId === p.id && busyEntityAction === 'archive' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Archive className="w-4 h-4" />
+                      )}
                     </button>
                     <button
                       type="button"
+                      disabled={busyEntityId === p.id}
                       aria-label={`Delete ${p.name}`}
                       onClick={async () => {
                         if (refs > 0) {
                           setPendingRefAction({ kind: 'person', id: p.id, name: p.name, refs });
                         } else {
-                          await deletePerson(user.uid, p.id);
-                          pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
+                          setBusyEntityId(p.id);
+                          setBusyEntityAction('delete');
+                          try {
+                            await deletePerson(user.uid, p.id);
+                            pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
+                          } finally {
+                            setBusyEntityId(null);
+                            setBusyEntityAction(null);
+                          }
                         }
                       }}
-                      className="p-2 text-slate-400 hover:text-red-500"
+                      className="p-2 text-slate-400 hover:text-red-500 disabled:opacity-50"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      {busyEntityId === p.id && busyEntityAction === 'delete' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-4 h-4" />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -917,13 +1127,26 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                       </Link>
                       <button
                         type="button"
+                        disabled={busyEntityId === p.id}
                         onClick={async () => {
-                          await archivePerson(user.uid, p.id, false);
-                          pushToast({ message: 'Person restored', tone: 'success' });
+                          setBusyEntityId(p.id);
+                          setBusyEntityAction('restore');
+                          try {
+                            await archivePerson(user.uid, p.id, false);
+                            pushToast({ message: 'Person restored', tone: 'success' });
+                          } finally {
+                            setBusyEntityId(null);
+                            setBusyEntityAction(null);
+                          }
                         }}
-                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
                       >
-                        <ArchiveRestore className="w-3.5 h-3.5" /> Restore
+                        {busyEntityId === p.id && busyEntityAction === 'restore' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ArchiveRestore className="w-3.5 h-3.5" />
+                        )}
+                        {busyEntityId === p.id && busyEntityAction === 'restore' ? 'Restoring...' : 'Restore'}
                       </button>
                     </div>
                   ))}
@@ -963,36 +1186,42 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               {editingPersonId && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditingPersonId(null);
-                    setPersonName('');
-                    setPersonPhone('');
-                    setPersonNote('');
-                  }}
-                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                  disabled={savingPerson}
+                  onClick={resetPersonForm}
+                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
                 >
                   Cancel
                 </button>
               )}
               <button
                 type="button"
+                disabled={savingPerson || !personName.trim()}
                 onClick={async () => {
-                  if (!personName.trim()) return;
-                  await savePerson(user.uid, {
-                    id: editingPersonId || undefined,
-                    name: personName.trim(),
-                    phone: personPhone.trim() || undefined,
-                    note: personNote.trim() || undefined,
-                  });
-                  pushToast({ message: editingPersonId ? 'Person updated' : 'Person added', tone: 'success' });
-                  setEditingPersonId(null);
-                  setPersonName('');
-                  setPersonPhone('');
-                  setPersonNote('');
+                  if (!personName.trim() || savingPerson) return;
+                  setSavingPerson(true);
+                  try {
+                    await savePerson(user.uid, {
+                      id: editingPersonId || undefined,
+                      name: personName.trim(),
+                      phone: personPhone.trim() || undefined,
+                      note: personNote.trim() || undefined,
+                    });
+                    pushToast({ message: editingPersonId ? 'Person updated' : 'Person added', tone: 'success' });
+                    resetPersonForm();
+                  } finally {
+                    setSavingPerson(false);
+                  }
                 }}
-                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
               >
-                {editingPersonId ? 'Save person' : 'Add person'}
+                {savingPerson && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {savingPerson
+                  ? editingPersonId
+                    ? 'Saving...'
+                    : 'Adding...'
+                  : editingPersonId
+                    ? 'Save person'
+                    : 'Add person'}
               </button>
             </div>
           </div>
@@ -1019,32 +1248,47 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={() => setPendingRefAction(null)}
-                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={async () => {
-                    await archiveBusiness(user.uid, pendingRefAction.id, true);
-                    setPendingRefAction(null);
-                    pushToast({ message: 'Business archived', tone: 'neutral' });
+                    setBusyRefAction('archive');
+                    try {
+                      await archiveBusiness(user.uid, pendingRefAction.id, true);
+                      setPendingRefAction(null);
+                      pushToast({ message: 'Business archived', tone: 'neutral' });
+                    } finally {
+                      setBusyRefAction(null);
+                    }
                   }}
-                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold"
+                  className="min-h-[36px] rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1"
                 >
-                  Archive
+                  {busyRefAction === 'archive' && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {busyRefAction === 'archive' ? 'Archiving...' : 'Archive'}
                 </button>
                 <button
                   type="button"
+                  disabled={busyRefAction !== null}
                   onClick={async () => {
-                    await deleteBusiness(user.uid, pendingRefAction.id);
-                    setPendingRefAction(null);
-                    pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+                    setBusyRefAction('delete');
+                    try {
+                      await deleteBusiness(user.uid, pendingRefAction.id);
+                      setPendingRefAction(null);
+                      pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+                    } finally {
+                      setBusyRefAction(null);
+                    }
                   }}
-                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold"
+                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1"
                 >
-                  Delete
+                  {busyRefAction === 'delete' && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {busyRefAction === 'delete' ? 'Deleting...' : 'Delete'}
                 </button>
               </div>
             </div>
@@ -1079,29 +1323,53 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                     </button>
                     <button
                       type="button"
+                      disabled={busyEntityId === b.id}
                       aria-label={`Archive ${b.name}`}
                       onClick={async () => {
-                        await archiveBusiness(user.uid, b.id, true);
-                        pushToast({ message: 'Business archived', tone: 'neutral' });
+                        setBusyEntityId(b.id);
+                        setBusyEntityAction('archive');
+                        try {
+                          await archiveBusiness(user.uid, b.id, true);
+                          pushToast({ message: 'Business archived', tone: 'neutral' });
+                        } finally {
+                          setBusyEntityId(null);
+                          setBusyEntityAction(null);
+                        }
                       }}
-                      className="p-2 text-slate-400 hover:text-amber-600"
+                      className="p-2 text-slate-400 hover:text-amber-600 disabled:opacity-50"
                     >
-                      <Archive className="w-4 h-4" />
+                      {busyEntityId === b.id && busyEntityAction === 'archive' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Archive className="w-4 h-4" />
+                      )}
                     </button>
                     <button
                       type="button"
+                      disabled={busyEntityId === b.id}
                       aria-label={`Delete ${b.name}`}
                       onClick={async () => {
                         if (refs > 0) {
                           setPendingRefAction({ kind: 'business', id: b.id, name: b.name, refs });
                         } else {
-                          await deleteBusiness(user.uid, b.id);
-                          pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+                          setBusyEntityId(b.id);
+                          setBusyEntityAction('delete');
+                          try {
+                            await deleteBusiness(user.uid, b.id);
+                            pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
+                          } finally {
+                            setBusyEntityId(null);
+                            setBusyEntityAction(null);
+                          }
                         }
                       }}
-                      className="p-2 text-slate-400 hover:text-red-500"
+                      className="p-2 text-slate-400 hover:text-red-500 disabled:opacity-50"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      {busyEntityId === b.id && busyEntityAction === 'delete' ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-4 h-4" />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -1128,13 +1396,26 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                       </Link>
                       <button
                         type="button"
+                        disabled={busyEntityId === b.id}
                         onClick={async () => {
-                          await archiveBusiness(user.uid, b.id, false);
-                          pushToast({ message: 'Business restored', tone: 'success' });
+                          setBusyEntityId(b.id);
+                          setBusyEntityAction('restore');
+                          try {
+                            await archiveBusiness(user.uid, b.id, false);
+                            pushToast({ message: 'Business restored', tone: 'success' });
+                          } finally {
+                            setBusyEntityId(null);
+                            setBusyEntityAction(null);
+                          }
                         }}
-                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1"
+                        className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
                       >
-                        <ArchiveRestore className="w-3.5 h-3.5" /> Restore
+                        {busyEntityId === b.id && busyEntityAction === 'restore' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ArchiveRestore className="w-3.5 h-3.5" />
+                        )}
+                        {busyEntityId === b.id && busyEntityAction === 'restore' ? 'Restoring...' : 'Restore'}
                       </button>
                     </div>
                   ))}
@@ -1165,33 +1446,41 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               {editingBizId && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditingBizId(null);
-                    setBizName('');
-                    setBizNote('');
-                  }}
-                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                  disabled={savingBiz}
+                  onClick={resetBizForm}
+                  className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
                 >
                   Cancel
                 </button>
               )}
               <button
                 type="button"
+                disabled={savingBiz || !bizName.trim()}
                 onClick={async () => {
-                  if (!bizName.trim()) return;
-                  await saveBusiness(user.uid, {
-                    id: editingBizId || undefined,
-                    name: bizName.trim(),
-                    note: bizNote.trim() || undefined,
-                  });
-                  pushToast({ message: editingBizId ? 'Business updated' : 'Business added', tone: 'success' });
-                  setEditingBizId(null);
-                  setBizName('');
-                  setBizNote('');
+                  if (!bizName.trim() || savingBiz) return;
+                  setSavingBiz(true);
+                  try {
+                    await saveBusiness(user.uid, {
+                      id: editingBizId || undefined,
+                      name: bizName.trim(),
+                      note: bizNote.trim() || undefined,
+                    });
+                    pushToast({ message: editingBizId ? 'Business updated' : 'Business added', tone: 'success' });
+                    resetBizForm();
+                  } finally {
+                    setSavingBiz(false);
+                  }
                 }}
-                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+                className="min-h-[42px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
               >
-                {editingBizId ? 'Save business' : 'Add business'}
+                {savingBiz && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {savingBiz
+                  ? editingBizId
+                    ? 'Saving...'
+                    : 'Adding...'
+                  : editingBizId
+                    ? 'Save business'
+                    : 'Add business'}
               </button>
             </div>
           </div>
@@ -1227,7 +1516,9 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               />
               <input
                 type="number"
-                inputMode="numeric"
+                inputMode="decimal"
+                min={0}
+                step="0.01"
                 value={streamAmt}
                 onChange={(e) => setStreamAmt(e.target.value)}
                 placeholder="Expected"
@@ -1247,20 +1538,29 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             </div>
             <button
               type="button"
+              disabled={savingStream || !streamName.trim()}
               onClick={async () => {
-                if (!streamName.trim()) return;
-                await saveIncomeStream(user.uid, {
-                  name: streamName.trim(),
-                  expectedAmount: parseInt(streamAmt || '0', 10) || 0,
-                  frequency: streamFreq,
-                  nextDueDate: getDateKey(),
-                });
-                setStreamName('');
-                setStreamAmt('');
+                if (!streamName.trim() || savingStream) return;
+                setSavingStream(true);
+                try {
+                  await saveIncomeStream(user.uid, {
+                    name: streamName.trim(),
+                    expectedAmount: parseDecimalInput(streamAmt),
+                    frequency: streamFreq,
+                    nextDueDate: getDateKey(),
+                  });
+                  setStreamName('');
+                  setStreamAmt('');
+                  setStreamFreq('monthly');
+                  pushToast({ message: 'Income stream added', tone: 'success' });
+                } finally {
+                  setSavingStream(false);
+                }
               }}
-              className="w-full min-h-[40px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold"
+              className="w-full min-h-[40px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
             >
-              Add stream
+              {savingStream && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {savingStream ? 'Adding...' : 'Add stream'}
             </button>
           </div>
 
@@ -1297,19 +1597,29 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               </div>
               <button
                 type="button"
+                disabled={savingSource || !sourceName.trim()}
                 onClick={async () => {
                   const sid = sourceStreamId || incomeStreams[0]?.id;
-                  if (!sid || !sourceName.trim()) return;
-                  await saveIncomeSource(user.uid, {
-                    streamId: sid,
-                    name: sourceName.trim(),
-                    businessId: sourceBizId || undefined,
-                  });
-                  setSourceName('');
+                  if (!sid || !sourceName.trim() || savingSource) return;
+                  setSavingSource(true);
+                  try {
+                    await saveIncomeSource(user.uid, {
+                      streamId: sid,
+                      name: sourceName.trim(),
+                      businessId: sourceBizId || undefined,
+                    });
+                    setSourceName('');
+                    setSourceStreamId('');
+                    setSourceBizId('');
+                    pushToast({ message: 'Source added', tone: 'success' });
+                  } finally {
+                    setSavingSource(false);
+                  }
                 }}
-                className="w-full min-h-[40px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+                className="w-full min-h-[40px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
               >
-                Add source
+                {savingSource && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {savingSource ? 'Adding...' : 'Add source'}
               </button>
             </div>
           )}
@@ -1319,22 +1629,183 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       {/* Manage Scheduled Recurring Transactions */}
       <BottomSheet
         open={sheet === 'scheduled'}
-        onClose={() => setSheet(null)}
+        onClose={() => {
+          setSheet(null);
+          resetScheduleForm();
+        }}
         title={strings.me.scheduled}
         footer={
-          <button
-            type="button"
-            onClick={() => {
-              setSheet(null);
-              openAddSheet({ repeat: true });
-            }}
-            className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
-          >
-            <Plus className="w-4 h-4" /> Schedule recurring entry
-          </button>
+          editingRec ? (
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={savingSchedule}
+                onClick={resetScheduleForm}
+                className="min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                form="me-edit-schedule-form"
+                disabled={savingSchedule || !recTitle.trim() || !(parseDecimalInput(recAmount) > 0)}
+                className="min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
+              >
+                {savingSchedule && <Loader2 className="w-4 h-4 animate-spin" />}
+                {savingSchedule ? 'Saving...' : 'Save schedule'}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setSheet(null);
+                openAddSheet({ repeat: true });
+              }}
+              className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+            >
+              <Plus className="w-4 h-4" /> Schedule recurring entry
+            </button>
+          )
         }
       >
-        {recurringTransactions.length === 0 ? (
+        {editingRec ? (
+          <form
+            id="me-edit-schedule-form"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const parsedAmount = parseDecimalInput(recAmount);
+              if (!recTitle.trim() || !(parsedAmount > 0) || savingSchedule) return;
+              const leadDays = Math.max(0, Math.min(30, parseInt(recReminderDays || '2', 10) || 0));
+              await saveSchedule(user.uid, {
+                id: editingRec.id,
+                title: recTitle.trim(),
+                type: editingRec.type,
+                amount: parsedAmount,
+                accountId: recAccountId || editingRec.accountId,
+                toAccountId: editingRec.toAccountId,
+                budgetItemId: editingRec.budgetItemId,
+                personId: editingRec.personId,
+                businessId: editingRec.businessId,
+                businessDrawKind: editingRec.businessDrawKind,
+                incomeStreamId: editingRec.incomeStreamId,
+                incomeSourceId: editingRec.incomeSourceId,
+                taskId: editingRec.taskId,
+                chargeAmount: editingRec.chargeAmount,
+                note: recNote.trim() || undefined,
+                frequency: recFrequency,
+                nextDueDate: recDueDate || editingRec.nextDueDate,
+                reminderDaysBefore: leadDays,
+                autoPost: recAutoPost,
+                active: editingRec.active,
+              });
+              pushToast({ message: 'Schedule updated', tone: 'success' });
+              resetScheduleForm();
+            }}
+            className="space-y-3"
+          >
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Title</label>
+              <input
+                type="text"
+                required
+                value={recTitle}
+                onChange={(e) => setRecTitle(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Amount ({currency})</label>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min={0.01}
+                  step="0.01"
+                  required
+                  value={recAmount}
+                  onChange={(e) => setRecAmount(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm font-money"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Cadence</label>
+                <select
+                  value={recFrequency}
+                  onChange={(e) => setRecFrequency(e.target.value as RecurringFrequency)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  <option value="weekly">Weekly</option>
+                  <option value="biweekly">Every 2 weeks</option>
+                  <option value="monthly">Monthly</option>
+                  <option value="yearly">Yearly</option>
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Next due date</label>
+                <input
+                  type="date"
+                  required
+                  value={recDueDate}
+                  onChange={(e) => setRecDueDate(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Remind before</label>
+                <select
+                  value={recReminderDays}
+                  onChange={(e) => setRecReminderDays(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  <option value="0">Same day</option>
+                  <option value="1">1 day before</option>
+                  <option value="2">2 days before</option>
+                  <option value="3">3 days before</option>
+                  <option value="7">7 days before</option>
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Wallet</label>
+                <select
+                  value={recAccountId}
+                  onChange={(e) => setRecAccountId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Mode</label>
+                <button
+                  type="button"
+                  onClick={() => setRecAutoPost((v) => !v)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 px-3 text-xs font-medium text-left"
+                >
+                  {recAutoPost ? 'Auto-post on due date' : 'Remind & confirm'}
+                </button>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Note (optional)</label>
+              <input
+                type="text"
+                value={recNote}
+                onChange={(e) => setRecNote(e.target.value)}
+                placeholder="Optional note"
+                className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+              />
+            </div>
+          </form>
+        ) : recurringTransactions.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
             No scheduled transactions yet. Toggle Repeat when adding rent or subscriptions.
           </div>
@@ -1342,6 +1813,8 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           <div className="space-y-2.5">
             {recurringTransactions.map((rec) => {
               const accName = accounts.find((a) => a.id === rec.accountId)?.name || '';
+              const isRowBusy = busyRecurringId === rec.id;
+              const leadDays = rec.reminderDaysBefore ?? 2;
               return (
                 <div
                   key={rec.id}
@@ -1360,57 +1833,98 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                         {formatMoney(rec.amount, currency, { withSymbol: true })} · {rec.frequency} · Next {rec.nextDueDate}
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5">
-                        {strings.add.types[rec.type]} {accName ? `· ${accName}` : ''} · {rec.autoPost ? 'Auto-post' : 'Prompt'}
+                        {strings.add.types[rec.type]} {accName ? `· ${accName}` : ''} · {rec.autoPost ? 'Auto-post' : 'Remind'} ·{' '}
+                        {leadDays === 0 ? 'Same-day alert' : `${leadDays}d alert`}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      aria-label={`Delete ${rec.title}`}
-                      onClick={() => void deleteRecurringTransaction(user.uid, rec.id)}
-                      className="text-slate-400 hover:text-red-500 p-1"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isRowBusy}
+                        aria-label={`Edit ${rec.title}`}
+                        onClick={() => startEditSchedule(rec)}
+                        className="text-slate-400 hover:text-[#0D7A5F] p-1 disabled:opacity-50"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRowBusy}
+                        aria-label={`Delete ${rec.title}`}
+                        onClick={() => void deleteSchedule(user.uid, rec.id)}
+                        className="text-slate-400 hover:text-red-500 p-1 disabled:opacity-50"
+                      >
+                        {isRowBusy && busyRecurringAction === 'delete' ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
                     <button
                       type="button"
+                      disabled={isRowBusy}
                       onClick={async () => {
-                        await executeRecurringTransaction(user.uid, rec, debts, tasks, { currency });
-                        pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
+                        const ok = await postScheduleNow(user.uid, rec, debts, tasks, currency);
+                        if (ok) pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
                       }}
-                      className="min-h-[34px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
+                      className="min-h-[34px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium disabled:opacity-50 inline-flex items-center justify-center gap-1"
                     >
-                      Post now
+                      {isRowBusy && busyRecurringAction === 'post' && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {isRowBusy && busyRecurringAction === 'post' ? 'Posting...' : 'Post now'}
                     </button>
                     <button
                       type="button"
+                      disabled={isRowBusy}
                       onClick={async () => {
-                        const nextDue = advanceDueDate(rec.nextDueDate, rec.frequency);
+                        const nextDue = await skipScheduleNext(user.uid, rec);
                         if (nextDue) {
-                          await updateRecurringTransaction(user.uid, rec.id, { nextDueDate: nextDue });
                           pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
                         }
                       }}
-                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1"
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
                     >
-                      <SkipForward className="w-3.5 h-3.5" /> Skip
+                      {isRowBusy && busyRecurringAction === 'skip' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <SkipForward className="w-3.5 h-3.5" />
+                      )}
+                      {isRowBusy && busyRecurringAction === 'skip' ? 'Skipping...' : 'Skip'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => void updateRecurringTransaction(user.uid, rec.id, { autoPost: !rec.autoPost })}
-                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                      disabled={isRowBusy}
+                      onClick={() => void toggleScheduleAutoPost(user.uid, rec)}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium disabled:opacity-50 inline-flex items-center justify-center gap-1"
                     >
-                      {rec.autoPost ? 'Auto' : 'Prompt'}
+                      {isRowBusy && busyRecurringAction === 'auto' && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {isRowBusy && busyRecurringAction === 'auto'
+                        ? 'Saving...'
+                        : rec.autoPost
+                          ? 'Auto'
+                          : 'Prompt'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => void updateRecurringTransaction(user.uid, rec.id, { active: !rec.active })}
-                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1"
+                      disabled={isRowBusy}
+                      onClick={() => void toggleScheduleActive(user.uid, rec)}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
                     >
-                      {rec.active ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                      {rec.active ? 'Pause' : 'Resume'}
+                      {isRowBusy && busyRecurringAction === 'toggle' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : rec.active ? (
+                        <Pause className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      {isRowBusy && busyRecurringAction === 'toggle'
+                        ? 'Updating...'
+                        : rec.active
+                          ? 'Pause'
+                          : 'Resume'}
                     </button>
                   </div>
                 </div>
@@ -1466,7 +1980,14 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       </BottomSheet>
 
       {/* Account Reset Sheet */}
-      <BottomSheet open={sheet === 'reset'} onClose={() => setSheet(null)} title="Reset account">
+      <BottomSheet
+        open={sheet === 'reset'}
+        onClose={() => {
+          setSheet(null);
+          setResetInput('');
+        }}
+        title="Reset account"
+      >
         <div className="space-y-4">
           <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
             This clears your live financial records and returns you to setup. When the Cloudflare Worker is connected, a 30-day R2 recovery snapshot is emailed to you before wiping.
@@ -1483,11 +2004,12 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           </div>
           <button
             type="button"
-            disabled={busy || resetInput.trim() !== 'RESET'}
+            disabled={busyAction !== null || resetInput.trim() !== 'RESET'}
             onClick={() => void handleResetAccount()}
-            className="w-full min-h-[46px] rounded-xl bg-red-600 disabled:opacity-40 text-white text-sm font-semibold"
+            className="w-full min-h-[46px] rounded-xl bg-red-600 disabled:opacity-40 text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
           >
-            {busy ? 'Processing...' : 'Confirm reset'}
+            {busyAction === 'reset' && <Loader2 className="w-4 h-4 animate-spin" />}
+            {busyAction === 'reset' ? 'Resetting...' : 'Confirm reset'}
           </button>
         </div>
       </BottomSheet>

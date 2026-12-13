@@ -9,6 +9,7 @@ import {
   Check,
   CheckSquare,
   Layers,
+  Loader2,
   PieChart,
   Repeat,
   Search,
@@ -17,25 +18,22 @@ import {
 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
-  advanceDueDate,
   computeBudgetProgress,
   computeNetSummary,
   formatMoney,
   getDateKey,
-  getDueRecurringTransactions,
   getMonthKey,
+  getUpcomingRecurringReminders,
   isChargeTransaction,
   isSpendTransactionType,
+  parseDecimalInput,
+  truncateTo2Decimals,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import type { ExpectedIncomeEvent, RecurringTransaction, Transaction, TransactionType } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
-import {
-  createTransactionGroup,
-  executeRecurringTransaction,
-  resolveExpectedIncomeEvent,
-  updateRecurringTransaction,
-} from '../lib/maliData';
+import { createTransactionGroup, resolveExpectedIncomeEvent } from '../lib/maliData';
+import { useBudgetStore } from '../store/budgetStore';
 import { useUiStore } from '../store/uiStore';
 import { BottomSheet } from '../components/BottomSheet';
 
@@ -59,12 +57,18 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
+  const busyRecurringId = useBudgetStore((s) => s.busyRecurringId);
+  const busyRecurringAction = useBudgetStore((s) => s.busyRecurringAction);
+  const postScheduleNow = useBudgetStore((s) => s.postScheduleNow);
+  const skipScheduleNext = useBudgetStore((s) => s.skipScheduleNext);
+
   const currency = profile?.currency || 'RWF';
   const currentMonth = getMonthKey();
 
   const [selecting, setSelecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [groupName, setGroupName] = useState('');
+  const [grouping, setGrouping] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [txSearch, setTxSearch] = useState('');
   const [txTypeFilter, setTxTypeFilter] = useState<'all' | TransactionType>('all');
@@ -75,6 +79,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   const [incomeAmountStr, setIncomeAmountStr] = useState('');
   const [incomeAccountId, setIncomeAccountId] = useState('');
   const [incomeSourceId, setIncomeSourceId] = useState('');
+  const [resolvingOutcome, setResolvingOutcome] = useState<'received' | 'partial' | 'missed' | null>(null);
 
   const activeAccounts = useMemo(() => accounts.filter((a) => !a.archived), [accounts]);
   const netSummary = useMemo(() => computeNetSummary(accounts, debts, currency), [accounts, debts, currency]);
@@ -89,21 +94,29 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
 
   const monthStats = useMemo(() => {
     const monthTxs = transactions.filter((t) => t.month === currentMonth);
-    const earned = monthTxs
-      .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind !== 'loan'))
-      .reduce((acc, t) => acc + t.amount, 0);
-    const spent = monthTxs
-      .filter((t) => t.type === 'expense' || t.type === 'business_investment')
-      .reduce((acc, t) => acc + t.amount, 0);
-    const charges = monthTxs
-      .filter((t) => isChargeTransaction(t))
-      .reduce((acc, t) => acc + t.amount, 0);
-    const plannedIncome = incomeStreams
-      .filter((s) => s.active)
-      .reduce((acc, s) => acc + s.expectedAmount, 0);
-    const plannedBudget = budgetItems.reduce((acc, b) => acc + b.plannedAmount, 0);
-    const leftToSpend = Math.max(0, plannedBudget - spent);
-    const budgetPct = plannedBudget > 0 ? Math.min(100, Math.round((spent / plannedBudget) * 100)) : 0;
+    const earned = truncateTo2Decimals(
+      monthTxs
+        .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind !== 'loan'))
+        .reduce((acc, t) => acc + t.amount, 0),
+    );
+    const spent = truncateTo2Decimals(
+      monthTxs
+        .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+        .reduce((acc, t) => acc + t.amount, 0),
+    );
+    const charges = truncateTo2Decimals(
+      monthTxs
+        .filter((t) => isChargeTransaction(t))
+        .reduce((acc, t) => acc + t.amount, 0),
+    );
+    const plannedIncome = truncateTo2Decimals(
+      incomeStreams
+        .filter((s) => s.active)
+        .reduce((acc, s) => acc + s.expectedAmount, 0),
+    );
+    const plannedBudget = truncateTo2Decimals(budgetItems.reduce((acc, b) => acc + b.plannedAmount, 0));
+    const leftToSpend = truncateTo2Decimals(Math.max(0, plannedBudget - spent));
+    const budgetPct = plannedBudget > 0 ? Math.min(100, truncateTo2Decimals((spent / plannedBudget) * 100)) : 0;
 
     return { earned, spent, charges, plannedIncome, plannedBudget, leftToSpend, budgetPct };
   }, [transactions, currentMonth, incomeStreams, budgetItems]);
@@ -132,12 +145,19 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         event: ev,
       });
     }
-    for (const rec of getDueRecurringTransactions(recurringTransactions, today, { manualOnly: true })) {
+    for (const rem of getUpcomingRecurringReminders(recurringTransactions, today, 2)) {
+      const rec = rem.recurring;
+      const prefix =
+        rem.urgency === 'overdue'
+          ? 'Overdue'
+          : rem.urgency === 'due_today'
+            ? 'Due today'
+            : `In ${rem.daysUntilDue}d`;
       list.push({
         id: `rec_${rec.id}`,
-        title: `Due: ${rec.title}`,
-        detail: `${formatMoney(rec.amount, currency)} · ${rec.frequency} (${rec.nextDueDate})`,
-        kind: 'recurring',
+        title: `${prefix}: ${rec.title}`,
+        detail: `${formatMoney(rec.amount, currency)} · ${rec.frequency} (${rec.nextDueDate})${rec.autoPost ? ' · Auto' : ''}`,
+        kind: rem.urgency === 'overdue' ? 'over' : 'recurring',
         recurring: rec,
       });
     }
@@ -250,13 +270,18 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   ]);
 
   const handleGroupSelected = async () => {
-    if (!user || selectedIds.length < 2 || !groupName.trim()) return;
-    const picked = transactions.filter((t) => selectedIds.includes(t.id));
-    await createTransactionGroup(user.uid, { name: groupName.trim(), transactions: picked });
-    setSelecting(false);
-    setSelectedIds([]);
-    setGroupName('');
-    pushToast({ message: `Grouped ${picked.length} entries`, tone: 'success' });
+    if (!user || grouping || selectedIds.length < 2 || !groupName.trim()) return;
+    setGrouping(true);
+    try {
+      const picked = transactions.filter((t) => selectedIds.includes(t.id));
+      await createTransactionGroup(user.uid, { name: groupName.trim(), transactions: picked });
+      setSelecting(false);
+      setSelectedIds([]);
+      setGroupName('');
+      pushToast({ message: `Grouped ${picked.length} entries`, tone: 'success' });
+    } finally {
+      setGrouping(false);
+    }
   };
 
   const openIncomePrompt = (ev: ExpectedIncomeEvent) => {
@@ -268,21 +293,30 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   };
 
   const handleResolveIncome = async (outcome: 'received' | 'partial' | 'missed') => {
-    if (!user || !incomeModalEvent) return;
-    const stream = incomeStreams.find((s) => s.id === incomeModalEvent.streamId);
-    const src = incomeSources.find((s) => s.id === incomeSourceId);
-    await resolveExpectedIncomeEvent(user.uid, incomeModalEvent, stream, {
-      outcome,
-      actualAmount: outcome === 'missed' ? 0 : parseInt(incomeAmountStr || '0', 10) || 0,
-      accountId: incomeAccountId || activeAccounts[0]?.id || accounts[0]?.id,
-      sourceId: incomeSourceId || undefined,
-      businessId: src?.businessId,
-    });
-    setIncomeModalEvent(null);
-    pushToast({
-      message: outcome === 'missed' ? `${incomeModalEvent.streamName} marked missed` : 'Income recorded',
-      tone: outcome === 'missed' ? 'neutral' : 'success',
-    });
+    if (!user || !incomeModalEvent || resolvingOutcome) return;
+    setResolvingOutcome(outcome);
+    try {
+      const stream = incomeStreams.find((s) => s.id === incomeModalEvent.streamId);
+      const src = incomeSources.find((s) => s.id === incomeSourceId);
+      const streamName = incomeModalEvent.streamName;
+      await resolveExpectedIncomeEvent(user.uid, incomeModalEvent, stream, {
+        outcome,
+        actualAmount: outcome === 'missed' ? 0 : parseDecimalInput(incomeAmountStr),
+        accountId: incomeAccountId || activeAccounts[0]?.id || accounts[0]?.id,
+        sourceId: incomeSourceId || undefined,
+        businessId: src?.businessId,
+      });
+      setIncomeModalEvent(null);
+      setIncomeAmountStr('');
+      setIncomeAccountId('');
+      setIncomeSourceId('');
+      pushToast({
+        message: outcome === 'missed' ? `${streamName} marked missed` : 'Income recorded',
+        tone: outcome === 'missed' ? 'neutral' : 'success',
+      });
+    } finally {
+      setResolvingOutcome(null);
+    }
   };
 
   const getEntryDisplay = (tx: Transaction) => {
@@ -744,30 +778,37 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       Confirm
                     </button>
                   ) : a.recurring ? (
-                    <div className="grid grid-cols-2 gap-1.5 shrink-0 min-w-[120px]">
+                    <div className="grid grid-cols-2 gap-1.5 shrink-0 min-w-[132px]">
                       <button
                         type="button"
+                        disabled={busyRecurringId === a.recurring.id}
                         onClick={async () => {
                           if (!user || !a.recurring) return;
-                          await executeRecurringTransaction(user.uid, a.recurring, debts, tasks, { currency });
+                          await postScheduleNow(user.uid, a.recurring, debts, tasks, currency);
                           pushToast({ message: `Posted ${a.recurring.title}`, tone: 'success' });
                         }}
-                        className="min-h-[36px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
+                        className="min-h-[36px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
                       >
-                        Post
+                        {busyRecurringId === a.recurring.id && busyRecurringAction === 'post' && (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        )}
+                        {busyRecurringId === a.recurring.id && busyRecurringAction === 'post' ? 'Posting...' : 'Post'}
                       </button>
                       <button
                         type="button"
+                        disabled={busyRecurringId === a.recurring.id}
                         onClick={async () => {
                           if (!user || !a.recurring) return;
-                          const nextDue = advanceDueDate(a.recurring.nextDueDate, a.recurring.frequency);
+                          const nextDue = await skipScheduleNext(user.uid, a.recurring);
                           if (nextDue) {
-                            await updateRecurringTransaction(user.uid, a.recurring.id, { nextDueDate: nextDue });
                             pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
                           }
                         }}
-                        className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                        className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
                       >
+                        {busyRecurringId === a.recurring.id && busyRecurringAction === 'skip' && (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        )}
                         Skip
                       </button>
                     </div>
@@ -948,10 +989,12 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
             />
             <button
               type="button"
+              disabled={grouping || !groupName.trim()}
               onClick={handleGroupSelected}
-              className="min-h-[40px] px-4 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold"
+              className="min-h-[40px] px-4 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              Create ({selectedIds.length})
+              {grouping && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {grouping ? 'Creating...' : `Create (${selectedIds.length})`}
             </button>
           </div>
         )}
@@ -1077,7 +1120,9 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
               <label className="block text-xs font-medium text-slate-500 mb-1">Actual amount</label>
               <input
                 type="number"
-                inputMode="numeric"
+                inputMode="decimal"
+                min={0}
+                step="0.01"
                 value={incomeAmountStr}
                 onChange={(e) => setIncomeAmountStr(e.target.value)}
                 className="w-full min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 font-money text-lg font-semibold"
@@ -1119,24 +1164,30 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
             <div className="grid grid-cols-3 gap-2 pt-2">
               <button
                 type="button"
+                disabled={resolvingOutcome !== null}
                 onClick={() => void handleResolveIncome('received')}
-                className="min-h-[44px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+                className="min-h-[44px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
-                Received
+                {resolvingOutcome === 'received' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {resolvingOutcome === 'received' ? 'Saving...' : 'Received'}
               </button>
               <button
                 type="button"
+                disabled={resolvingOutcome !== null}
                 onClick={() => void handleResolveIncome('partial')}
-                className="min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                className="min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
-                Partial
+                {resolvingOutcome === 'partial' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {resolvingOutcome === 'partial' ? 'Saving...' : 'Partial'}
               </button>
               <button
                 type="button"
+                disabled={resolvingOutcome !== null}
                 onClick={() => void handleResolveIncome('missed')}
-                className="min-h-[44px] rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-xs font-semibold"
+                className="min-h-[44px] rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
-                Didn&apos;t come
+                {resolvingOutcome === 'missed' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {resolvingOutcome === 'missed' ? 'Saving...' : "Didn't come"}
               </button>
             </div>
           </div>

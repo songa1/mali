@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, ArrowLeft, Pencil, Repeat, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, Loader2, Pencil, Repeat, Trash2 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
   computeAccountSummary,
   formatMoney,
   formatMonthLabel,
   getAccountDeltas,
+  parseDecimalInput,
+  truncateTo2Decimals,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import { CURRENCY_META, type AccountType, type CurrencyCode } from '@shared/schemas';
@@ -39,7 +41,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
   const [editCurrency, setEditCurrency] = useState<CurrencyCode>(currency);
   const [editOpening, setEditOpening] = useState('');
   const [editCurrent, setEditCurrent] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | null>(null);
 
   const summary = useMemo(
     () => (account ? computeAccountSummary(account, transactions) : null),
@@ -71,7 +73,11 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
         if (delta >= 0) inflow += delta;
         else outflow += Math.abs(delta);
       }
-      return { month: formatMonthLabel(m), inflow, outflow };
+      return {
+        month: formatMonthLabel(m),
+        inflow: truncateTo2Decimals(inflow),
+        outflow: truncateTo2Decimals(outflow),
+      };
     });
   }, [accountTxs, id]);
 
@@ -100,47 +106,50 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
 
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !editName.trim()) return;
-    setSaving(true);
+    if (!user || !editName.trim() || busyAction) return;
+    setBusyAction('save');
     try {
       await createOrUpdateAccount(user.uid, {
         id: account.id,
         name: editName.trim(),
         type: editType,
         currency: editCurrency === currency ? undefined : editCurrency,
-        openingBalance: parseInt(editOpening || '0', 10) || 0,
-        currentBalance: parseInt(editCurrent || '0', 10) || 0,
+        openingBalance: parseDecimalInput(editOpening, { allowNegative: true }),
+        currentBalance: parseDecimalInput(editCurrent, { allowNegative: true }),
       });
+      setEditName('');
+      setEditOpening('');
+      setEditCurrent('');
       setEditOpen(false);
       pushToast({ message: 'Wallet updated', tone: 'success' });
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
   const handleToggleArchive = async () => {
-    if (!user) return;
-    setSaving(true);
+    if (!user || busyAction) return;
+    setBusyAction('archive');
     try {
       const next = !account.archived;
       await archiveAccount(user.uid, account.id, next);
       setEditOpen(false);
       pushToast({ message: next ? 'Wallet archived' : 'Wallet restored', tone: next ? 'neutral' : 'success' });
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
   const handleDeleteAccount = async () => {
-    if (!user) return;
-    setSaving(true);
+    if (!user || busyAction) return;
+    setBusyAction('delete');
     try {
       await deleteAccount(user.uid, account.id);
       setEditOpen(false);
       pushToast({ message: 'Wallet deleted (logged)', tone: 'neutral' });
       navigate('/me');
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
@@ -348,30 +357,43 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
             {refCount === 0 && (
               <button
                 type="button"
-                disabled={saving}
+                disabled={busyAction !== null}
                 onClick={() => void handleDeleteAccount()}
                 aria-label="Delete wallet"
-                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
+                {busyAction === 'delete' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
               </button>
             )}
             <button
               type="button"
-              disabled={saving}
+              disabled={busyAction !== null}
               onClick={() => void handleToggleArchive()}
-              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              {account.archived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
-              {account.archived ? 'Restore' : 'Archive'}
+              {busyAction === 'archive' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : account.archived ? (
+                <ArchiveRestore className="w-4 h-4" />
+              ) : (
+                <Archive className="w-4 h-4" />
+              )}
+              {busyAction === 'archive'
+                ? account.archived
+                  ? 'Restoring...'
+                  : 'Archiving...'
+                : account.archived
+                  ? 'Restore'
+                  : 'Archive'}
             </button>
             <button
               type="submit"
               form="edit-account-form"
-              disabled={saving || !editName.trim()}
-              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+              disabled={busyAction !== null || !editName.trim()}
+              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
-              {saving ? 'Saving...' : 'Save'}
+              {busyAction === 'save' && <Loader2 className="w-4 h-4 animate-spin" />}
+              {busyAction === 'save' ? 'Saving...' : 'Save'}
             </button>
           </div>
         }
@@ -419,7 +441,8 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
               <label className="block text-xs font-medium text-slate-500 mb-1">Opening balance ({editCurrency})</label>
               <input
                 type="number"
-                inputMode="numeric"
+                inputMode="decimal"
+                step="0.01"
                 value={editOpening}
                 onChange={(e) => setEditOpening(e.target.value)}
                 className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm font-money"
@@ -429,7 +452,8 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
               <label className="block text-xs font-medium text-slate-500 mb-1">Current balance ({editCurrency})</label>
               <input
                 type="number"
-                inputMode="numeric"
+                inputMode="decimal"
+                step="0.01"
                 value={editCurrent}
                 onChange={(e) => setEditCurrent(e.target.value)}
                 className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm font-money"

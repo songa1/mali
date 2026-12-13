@@ -6,6 +6,7 @@ import {
   Circle,
   Flag,
   Layers,
+  Loader2,
   Pencil,
   Plus,
   Search,
@@ -56,6 +57,11 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
   const [editAssocId, setEditAssocId] = useState('');
   const [editAssocLabel, setEditAssocLabel] = useState('');
   const [savingTask, setSavingTask] = useState(false);
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [deletingTask, setDeletingTask] = useState(false);
+  const [addingSubtask, setAddingSubtask] = useState(false);
+  const [updatingStatus, setUpdatingStatus] = useState(false);
+  const [completingTask, setCompletingTask] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
 
   // Create form state
@@ -106,37 +112,51 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
     return Array.from(groups.entries());
   }, [filteredTasks]);
 
-  const handleCreateTask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user || !newTitle.trim()) return;
-    let label = newAssocLabel.trim();
-    if (newAssocType === 'business' && newAssocId) {
-      label = businesses.find((b) => b.id === newAssocId)?.name || label;
-    } else if (newAssocType === 'person' && newAssocId) {
-      label = people.find((p) => p.id === newAssocId)?.name || label;
-    }
-
-    await saveTask(user.uid, {
-      title: newTitle.trim(),
-      description: newDesc.trim() || undefined,
-      status: 'todo',
-      progress: 0,
-      priority: newPriority,
-      dueDate: newDue || undefined,
-      associationType: newAssocType,
-      associationId: newAssocId || undefined,
-      associationLabel: label || undefined,
-      collaborators: newCollabs,
-      subtasks: [],
-      linkedTransactionIds: [],
-      linkedGroupIds: [],
-      totalSpent: 0,
-    });
+  const resetCreateForm = () => {
     setNewTitle('');
     setNewDesc('');
+    setNewPriority('med');
+    setNewDue(today);
+    setNewAssocType('none');
+    setNewAssocId('');
+    setNewAssocLabel('');
     setNewCollabs([]);
-    setCreateOpen(false);
-    pushToast({ message: 'Task added', tone: 'success' });
+  };
+
+  const handleCreateTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !newTitle.trim() || creatingTask) return;
+    setCreatingTask(true);
+    try {
+      let label = newAssocLabel.trim();
+      if (newAssocType === 'business' && newAssocId) {
+        label = businesses.find((b) => b.id === newAssocId)?.name || label;
+      } else if (newAssocType === 'person' && newAssocId) {
+        label = people.find((p) => p.id === newAssocId)?.name || label;
+      }
+
+      await saveTask(user.uid, {
+        title: newTitle.trim(),
+        description: newDesc.trim() || undefined,
+        status: 'todo',
+        progress: 0,
+        priority: newPriority,
+        dueDate: newDue || undefined,
+        associationType: newAssocType,
+        associationId: newAssocId || undefined,
+        associationLabel: label || undefined,
+        collaborators: newCollabs,
+        subtasks: [],
+        linkedTransactionIds: [],
+        linkedGroupIds: [],
+        totalSpent: 0,
+      });
+      resetCreateForm();
+      setCreateOpen(false);
+      pushToast({ message: 'Task added', tone: 'success' });
+    } finally {
+      setCreatingTask(false);
+    }
   };
 
   const toggleSubtask = async (task: Task, subId: string) => {
@@ -149,16 +169,21 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
   };
 
   const addSubtask = async () => {
-    if (!user || !selectedTask || !newSubtaskTitle.trim()) return;
-    const nextSubs: Subtask[] = [
-      ...selectedTask.subtasks,
-      { id: makeId('sub'), title: newSubtaskTitle.trim().slice(0, 120), done: false },
-    ];
-    const nextProgress = computeTaskProgress(nextSubs, selectedTask.progress);
-    const updated: Task = { ...selectedTask, subtasks: nextSubs, progress: nextProgress };
-    setSelectedTask(updated);
-    setNewSubtaskTitle('');
-    await saveTask(user.uid, updated);
+    if (!user || !selectedTask || !newSubtaskTitle.trim() || addingSubtask) return;
+    setAddingSubtask(true);
+    try {
+      const nextSubs: Subtask[] = [
+        ...selectedTask.subtasks,
+        { id: makeId('sub'), title: newSubtaskTitle.trim().slice(0, 120), done: false },
+      ];
+      const nextProgress = computeTaskProgress(nextSubs, selectedTask.progress);
+      const updated: Task = { ...selectedTask, subtasks: nextSubs, progress: nextProgress };
+      setSelectedTask(updated);
+      setNewSubtaskTitle('');
+      await saveTask(user.uid, updated);
+    } finally {
+      setAddingSubtask(false);
+    }
   };
 
   const openTaskDetail = (task: Task) => {
@@ -211,16 +236,23 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
   };
 
   const handleFinishMarkDone = async () => {
-    if (!user || !spendPromptTask) return;
-    const txObjs = transactions.filter((t) => attachTxIds.includes(t.id));
-    const grpObjs = transactionGroups.filter((g) => attachGroupIds.includes(g.id));
-    await attachSpendToTask(user.uid, spendPromptTask, {
-      transactionsToAdd: txObjs,
-      groupsToAdd: grpObjs,
-      markDone: true,
-    });
-    setSpendPromptTask(null);
-    pushToast({ message: 'Task completed', tone: 'success' });
+    if (!user || !spendPromptTask || completingTask) return;
+    setCompletingTask(true);
+    try {
+      const txObjs = transactions.filter((t) => attachTxIds.includes(t.id));
+      const grpObjs = transactionGroups.filter((g) => attachGroupIds.includes(g.id));
+      await attachSpendToTask(user.uid, spendPromptTask, {
+        transactionsToAdd: txObjs,
+        groupsToAdd: grpObjs,
+        markDone: true,
+      });
+      setAttachTxIds([]);
+      setAttachGroupIds([]);
+      setSpendPromptTask(null);
+      pushToast({ message: 'Task completed', tone: 'success' });
+    } finally {
+      setCompletingTask(false);
+    }
   };
 
   const renderTaskCard = (task: Task) => {
@@ -515,9 +547,11 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
 
           <button
             type="submit"
-            className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+            disabled={creatingTask || !newTitle.trim()}
+            className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
           >
-            Save task
+            {creatingTask && <Loader2 className="w-4 h-4 animate-spin" />}
+            {creatingTask ? 'Saving...' : 'Save task'}
           </button>
         </form>
       </BottomSheet>
@@ -536,8 +570,9 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={savingTask}
                 onClick={() => setEditingTask(false)}
-                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium"
+                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium disabled:opacity-50"
               >
                 Cancel
               </button>
@@ -545,8 +580,9 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                 type="submit"
                 form="edit-task-form"
                 disabled={savingTask || !editTitle.trim()}
-                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
               >
+                {savingTask && <Loader2 className="w-4 h-4 animate-spin" />}
                 {savingTask ? 'Saving...' : 'Save changes'}
               </button>
             </div>
@@ -554,21 +590,28 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={deletingTask}
                 onClick={async () => {
-                  if (!user) return;
-                  await deleteTask(user.uid, selectedTask.id);
-                  setSelectedTask(null);
-                  pushToast({ message: 'Task deleted (logged)', tone: 'neutral' });
+                  if (!user || deletingTask) return;
+                  setDeletingTask(true);
+                  try {
+                    await deleteTask(user.uid, selectedTask.id);
+                    setSelectedTask(null);
+                    pushToast({ message: 'Task deleted (logged)', tone: 'neutral' });
+                  } finally {
+                    setDeletingTask(false);
+                  }
                 }}
                 aria-label="Delete task"
-                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
+                {deletingTask ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
               </button>
               <button
                 type="button"
+                disabled={deletingTask}
                 onClick={() => setEditingTask(true)}
-                className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1"
+                className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
               >
                 <Pencil className="w-3.5 h-3.5" />
                 Edit
@@ -714,14 +757,20 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
               <div className="flex items-center justify-between text-xs text-slate-500">
                 <select
                   value={selectedTask.status}
+                  disabled={updatingStatus}
                   onChange={async (e) => {
-                    if (!user) return;
+                    if (!user || updatingStatus) return;
                     const nextStatus = e.target.value as TaskStatus;
                     const updated = { ...selectedTask, status: nextStatus };
                     setSelectedTask(updated);
-                    await saveTask(user.uid, updated);
+                    setUpdatingStatus(true);
+                    try {
+                      await saveTask(user.uid, updated);
+                    } finally {
+                      setUpdatingStatus(false);
+                    }
                   }}
-                  className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs font-medium"
+                  className="min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs font-medium disabled:opacity-50"
                 >
                   <option value="todo">To do</option>
                   <option value="doing">Doing</option>
@@ -772,10 +821,12 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                   />
                   <button
                     type="button"
+                    disabled={addingSubtask || !newSubtaskTitle.trim()}
                     onClick={() => void addSubtask()}
-                    className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium"
+                    className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium disabled:opacity-50 inline-flex items-center gap-1.5"
                   >
-                    Add
+                    {addingSubtask && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {addingSubtask ? 'Adding...' : 'Add'}
                   </button>
                 </div>
               </div>
@@ -849,10 +900,12 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
             </button>
             <button
               type="button"
+              disabled={completingTask}
               onClick={() => void handleFinishMarkDone()}
-              className="min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+              className="min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
-              Complete task
+              {completingTask && <Loader2 className="w-4 h-4 animate-spin" />}
+              {completingTask ? 'Completing...' : 'Complete task'}
             </button>
           </div>
         }

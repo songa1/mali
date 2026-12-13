@@ -15,17 +15,44 @@ import {
   generateDueIncomeEvents,
   getAccountDeltas,
   getDueRecurringTransactions,
+  getUpcomingRecurringReminders,
   isChargeTransaction,
+  parseDecimalInput,
+  sanitizeDecimalInput,
   sumTransactionsByIds,
+  truncateTo2Decimals,
 } from './finance';
 import type { Account, BudgetItem, Debt, IncomeStream, RecurringTransaction, Transaction } from './schemas';
 
-describe('Mali Financial Engine (integer math & rules)', () => {
-  it('formats RWF and compact k shorthand accurately', () => {
+describe('Mali Financial Engine (decimal math up to 2 places & rules)', () => {
+  it('formats RWF, USD, decimals without rounding up, and compact k shorthand accurately', () => {
     expect(formatMoney(150000, 'RWF')).toBe('150,000');
     expect(formatMoney(150000, 'RWF', { compact: true })).toBe('150k');
     expect(formatMoney(33500, 'RWF', { compact: true })).toBe('33.5k');
-    expect(formatMoney(150000, 'USD', { withSymbol: true })).toBe('$1,500.00');
+    expect(formatMoney(1500, 'USD', { withSymbol: true })).toBe('$1,500');
+    expect(formatMoney(1500.75, 'USD', { withSymbol: true })).toBe('$1,500.75');
+    expect(formatMoney(1500.999, 'USD', { withSymbol: true })).toBe('$1,500.99');
+    expect(formatMoney(1500.009, 'USD')).toBe('1,500');
+  });
+
+  it('truncates, sanitizes, and parses decimals up to 2 places without rounding up', () => {
+    expect(truncateTo2Decimals(12.349)).toBe(12.34);
+    expect(truncateTo2Decimals(12.999)).toBe(12.99);
+    expect(truncateTo2Decimals(-12.999)).toBe(-12.99);
+    expect(truncateTo2Decimals(1.009)).toBe(1);
+    expect(truncateTo2Decimals(10.1 + 20.2)).toBe(30.3);
+
+    expect(sanitizeDecimalInput('1,234.567')).toBe('1234.56');
+    expect(sanitizeDecimalInput('-99.999', { allowNegative: true })).toBe('-99.99');
+    expect(sanitizeDecimalInput('12..3.4')).toBe('12.34');
+
+    expect(parseDecimalInput('42.999')).toBe(42.99);
+    expect(parseDecimalInput('-5.259')).toBe(0);
+    expect(parseDecimalInput('-5.259', { allowNegative: true })).toBe(-5.25);
+
+    const budget = computeBudgetProgress(100.5, 40.25);
+    expect(budget.remaining).toBe(60.25);
+    expect(budget.pct).toBe(40.04);
   });
 
   it('computes exact account balance deltas for expenses, income, and transfers', () => {
@@ -352,6 +379,46 @@ describe('Mali Financial Engine (integer math & rules)', () => {
     expect(getDueRecurringTransactions(items, '2026-12-11').map((i) => i.id)).toEqual(['rec_rent', 'rec_sub']);
     expect(getDueRecurringTransactions(items, '2026-12-11', { autoPostOnly: true }).map((i) => i.id)).toEqual(['rec_rent']);
     expect(getDueRecurringTransactions(items, '2026-12-11', { manualOnly: true }).map((i) => i.id)).toEqual(['rec_sub']);
+
+    const reminders = getUpcomingRecurringReminders(
+      [
+        ...items,
+        {
+          id: 'rec_weekly',
+          ownerId: 'u1',
+          title: 'Weekly Market',
+          type: 'expense',
+          amount: 12000,
+          accountId: 'acc1',
+          frequency: 'weekly',
+          nextDueDate: '2026-12-13',
+          reminderDaysBefore: 2,
+          autoPost: false,
+          active: true,
+        },
+        {
+          id: 'rec_soon_custom',
+          ownerId: 'u1',
+          title: 'Annual Domain',
+          type: 'expense',
+          amount: 18000,
+          accountId: 'acc1',
+          frequency: 'yearly',
+          nextDueDate: '2026-12-15',
+          reminderDaysBefore: 5,
+          autoPost: false,
+          active: true,
+        },
+      ],
+      '2026-12-11',
+      2,
+    );
+    expect(reminders.map((r) => [r.recurring.id, r.urgency, r.daysUntilDue])).toEqual([
+      ['rec_rent', 'overdue', -1],
+      ['rec_sub', 'due_today', 0],
+      ['rec_weekly', 'upcoming', 2],
+      ['rec_soon_custom', 'upcoming', 4],
+    ]);
   });
 
   it('computes person position and account summary accurately', () => {

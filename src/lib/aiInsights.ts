@@ -2,6 +2,7 @@ import {
   computeTransactionChargesSummary,
   isChargeTransaction,
   shiftMonth,
+  truncateTo2Decimals,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import type {
@@ -80,24 +81,32 @@ export function buildAiInsightsPayload(params: {
   const { month, currency, transactions, budgetItems, categoryLimits, debts } = params;
   const monthTxs = transactions.filter((t) => t.month === month);
 
-  const earned = monthTxs
-    .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
-    .reduce((acc, t) => acc + t.amount, 0);
+  const earned = truncateTo2Decimals(
+    monthTxs
+      .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
+      .reduce((acc, t) => acc + t.amount, 0),
+  );
 
-  const spent = monthTxs
-    .filter((t) => t.type === 'expense' || t.type === 'business_investment')
-    .reduce((acc, t) => acc + t.amount, 0);
+  const spent = truncateTo2Decimals(
+    monthTxs
+      .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+      .reduce((acc, t) => acc + t.amount, 0),
+  );
 
   const chargesSummary = computeTransactionChargesSummary(monthTxs, transactions);
   const savingsRatePct =
-    earned > 0 ? Math.round(((earned - spent) / earned) * 100) : spent > 0 ? -100 : 0;
+    earned > 0 ? truncateTo2Decimals(((earned - spent) / earned) * 100) : spent > 0 ? -100 : 0;
 
-  const openIOwe = debts
-    .filter((d) => d.direction === 'iOwe' && d.status === 'open')
-    .reduce((acc, d) => acc + d.remainingBalance, 0);
-  const openTheyOwe = debts
-    .filter((d) => d.direction === 'theyOwe' && d.status === 'open')
-    .reduce((acc, d) => acc + d.remainingBalance, 0);
+  const openIOwe = truncateTo2Decimals(
+    debts
+      .filter((d) => d.direction === 'iOwe' && d.status === 'open')
+      .reduce((acc, d) => acc + d.remainingBalance, 0),
+  );
+  const openTheyOwe = truncateTo2Decimals(
+    debts
+      .filter((d) => d.direction === 'theyOwe' && d.status === 'open')
+      .reduce((acc, d) => acc + d.remainingBalance, 0),
+  );
 
   const catSpendMap = new Map<string, number>();
   for (const tx of monthTxs) {
@@ -110,7 +119,7 @@ export function buildAiInsightsPayload(params: {
         : tx.type === 'business_investment'
           ? 'investments'
           : 'other';
-    catSpendMap.set(key, (catSpendMap.get(key) ?? 0) + tx.amount);
+    catSpendMap.set(key, truncateTo2Decimals((catSpendMap.get(key) ?? 0) + tx.amount));
   }
 
   const labelForCategory = (cat: string): string => {
@@ -123,9 +132,9 @@ export function buildAiInsightsPayload(params: {
     .map(([category, catSpent]) => ({
       category,
       label: labelForCategory(category),
-      spent: catSpent,
+      spent: truncateTo2Decimals(catSpent),
       ...(categoryLimits && category in categoryLimits
-        ? { cap: categoryLimits[category as BudgetCategory] }
+        ? { cap: truncateTo2Decimals(categoryLimits[category as BudgetCategory] ?? 0) }
         : {}),
     }))
     .slice(0, 12);
@@ -134,22 +143,28 @@ export function buildAiInsightsPayload(params: {
     id: b.id,
     title: b.title.slice(0, 100),
     category: b.category,
-    plannedAmount: b.plannedAmount,
-    actualAmount: b.spentAmount,
+    plannedAmount: truncateTo2Decimals(b.plannedAmount),
+    actualAmount: truncateTo2Decimals(b.spentAmount),
   }));
 
   const monthlyTrend = [-2, -1, 0].map((offset) => {
     const m = shiftMonth(month, offset);
     const mTxs = transactions.filter((t) => t.month === m);
-    const mEarned = mTxs
-      .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
-      .reduce((acc, t) => acc + t.amount, 0);
-    const mSpent = mTxs
-      .filter((t) => t.type === 'expense' || t.type === 'business_investment')
-      .reduce((acc, t) => acc + t.amount, 0);
-    const mCharges = mTxs
-      .filter((t) => isChargeTransaction(t))
-      .reduce((acc, t) => acc + t.amount, 0);
+    const mEarned = truncateTo2Decimals(
+      mTxs
+        .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
+        .reduce((acc, t) => acc + t.amount, 0),
+    );
+    const mSpent = truncateTo2Decimals(
+      mTxs
+        .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+        .reduce((acc, t) => acc + t.amount, 0),
+    );
+    const mCharges = truncateTo2Decimals(
+      mTxs
+        .filter((t) => isChargeTransaction(t))
+        .reduce((acc, t) => acc + t.amount, 0),
+    );
     return { month: m, earned: mEarned, spent: mSpent, charges: mCharges };
   });
 
@@ -158,7 +173,7 @@ export function buildAiInsightsPayload(params: {
     currency,
     earned,
     spent,
-    totalCharges: chargesSummary.totalCharged,
+    totalCharges: truncateTo2Decimals(chargesSummary.totalCharged),
     chargesCount: chargesSummary.count,
     savingsRatePct,
     openIOwe,
@@ -214,7 +229,8 @@ export async function fetchAiInsights(
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      throw new Error(`AI service returned ${res.status}`);
+      const textSnippet = (await res.text().catch(() => '')).slice(0, 140).trim();
+      throw new Error(textSnippet ? `AI service returned ${res.status}: ${textSnippet}` : `AI service returned ${res.status}`);
     }
     const body = (await res.json()) as AiInsightsResult & { error?: string };
     if (!res.ok) {

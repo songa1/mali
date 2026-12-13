@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, CheckCircle2, Download, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, Loader2, ShieldAlert } from 'lucide-react';
 import { getDateKey } from '@shared/finance';
 import type { MaliUserData } from '../hooks/useMaliUser';
 import { exportUserSnapshot, wipeUserDataForReset } from '../lib/maliData';
@@ -12,15 +12,15 @@ export const ResetConfirmPage: React.FC<{ data: MaliUserData }> = ({ data }) => 
   const token = searchParams.get('token') || '';
   const pushToast = useUiStore((s) => s.pushToast);
 
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'backup' | 'reset' | null>(null);
   const [error, setError] = useState('');
   const [done, setDone] = useState(false);
 
   const workerUrl = (import.meta.env.VITE_WORKER_URL || '').replace(/\/$/, '');
 
   const handleDownloadBackup = async () => {
-    if (!user) return;
-    setBusy(true);
+    if (!user || busyAction) return;
+    setBusyAction('backup');
     try {
       const snap = await exportUserSnapshot(user.uid);
       const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json;charset=utf-8;' });
@@ -34,13 +34,13 @@ export const ResetConfirmPage: React.FC<{ data: MaliUserData }> = ({ data }) => 
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not export backup');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleConfirmReset = async () => {
-    if (!user || !token || !workerUrl) return;
-    setBusy(true);
+    if (!user || !token || !workerUrl || busyAction) return;
+    setBusyAction('reset');
     setError('');
     try {
       const snapshot = await exportUserSnapshot(user.uid);
@@ -59,7 +59,7 @@ export const ResetConfirmPage: React.FC<{ data: MaliUserData }> = ({ data }) => 
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reset failed');
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -121,12 +121,12 @@ export const ResetConfirmPage: React.FC<{ data: MaliUserData }> = ({ data }) => 
             <div className="grid grid-cols-1 gap-2.5">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busyAction !== null}
                 onClick={() => void handleDownloadBackup()}
-                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-2"
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                <Download className="w-4 h-4" />
-                Download local JSON backup first
+                {busyAction === 'backup' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                {busyAction === 'backup' ? 'Exporting backup...' : 'Download local JSON backup first'}
               </button>
               <div className="grid grid-cols-2 gap-2">
                 <Link
@@ -137,11 +137,12 @@ export const ResetConfirmPage: React.FC<{ data: MaliUserData }> = ({ data }) => 
                 </Link>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busyAction !== null}
                   onClick={() => void handleConfirmReset()}
-                  className="min-h-[46px] rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-sm font-semibold"
+                  className="min-h-[46px] rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
                 >
-                  {busy ? 'Archiving...' : 'Archive & Reset'}
+                  {busyAction === 'reset' && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {busyAction === 'reset' ? 'Archiving...' : 'Archive & Reset'}
                 </button>
               </div>
             </div>

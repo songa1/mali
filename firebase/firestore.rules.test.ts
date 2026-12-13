@@ -20,7 +20,7 @@ describe('Firestore Security Rules (static & Dirty Dozen spec coverage)', () => 
     expect(rules).toContain('isValidId');
     expect(rules).toContain('isValidTransaction');
     expect(rules).toContain('isValidProfile');
-    expect(rules).toContain('data.amount is int && data.amount > 0');
+    expect(rules).toContain('data.amount is number && data.amount > 0');
     expect(rules).toContain("existing().status == 'pending'");
   });
 

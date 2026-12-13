@@ -14,33 +14,89 @@ import {
 } from './schemas';
 
 /**
- * Format integer money in smallest currency units.
- * For RWF/KES/UGX (0 decimals), 150000 -> "150,000" (or "150k" when compact).
- * For USD/EUR/GBP (2 decimals), 150000 -> "1,500.00" (or "$1.5k" when compact).
+ * Truncates a finite number to at most 2 decimal places WITHOUT rounding up.
+ * Example: 12.999 -> 12.99, 12.5 -> 12.5, 12 -> 12.
+ */
+export function truncateTo2Decimals(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const sign = value < 0 ? -1 : 1;
+  const truncated = Math.trunc(Math.abs(value) * 100 + 1e-9) / 100;
+  return truncated === 0 ? 0 : sign * truncated;
+}
+
+/**
+ * Sanitizes a user decimal input string while keeping at most one dot and up to 2 fractional digits (no rounding).
+ */
+export function sanitizeDecimalInput(
+  raw: string,
+  options?: { allowNegative?: boolean; maxIntDigits?: number },
+): string {
+  const allowNegative = options?.allowNegative ?? false;
+  const maxIntDigits = options?.maxIntDigits ?? 12;
+  let s = raw.replace(/,/g, '').trim();
+  let negative = false;
+  if (allowNegative && s.startsWith('-')) {
+    negative = true;
+    s = s.slice(1);
+  }
+  s = s.replace(/[^0-9.]/g, '');
+  const dotIdx = s.indexOf('.');
+  if (dotIdx !== -1) {
+    const intPart = s.slice(0, dotIdx).slice(0, maxIntDigits);
+    const decPart = s.slice(dotIdx + 1).replace(/\./g, '').slice(0, 2);
+    return `${negative ? '-' : ''}${intPart}.${decPart}`;
+  }
+  return `${negative ? '-' : ''}${s.slice(0, maxIntDigits)}`;
+}
+
+/**
+ * Parses a decimal string or number into a finite number truncated to at most 2 decimal places without rounding up.
+ */
+export function parseDecimalInput(
+  raw: string | number,
+  options?: { allowNegative?: boolean },
+): number {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return 0;
+    const v = truncateTo2Decimals(raw);
+    return !options?.allowNegative && v < 0 ? 0 : v;
+  }
+  const trimmed = raw.trim();
+  if (!options?.allowNegative && trimmed.startsWith('-')) return 0;
+  const sanitized = sanitizeDecimalInput(trimmed, { allowNegative: options?.allowNegative });
+  if (!sanitized || sanitized === '-' || sanitized === '.' || sanitized === '-.') return 0;
+  const parsed = Number(sanitized);
+  if (!Number.isFinite(parsed)) return 0;
+  const truncated = truncateTo2Decimals(parsed);
+  return !options?.allowNegative && truncated < 0 ? 0 : truncated;
+}
+
+/**
+ * Format money in currency units, keeping up to 2 decimals without rounding up.
+ * Example: 150000 -> "150,000" (or "150k" when compact), 1500.75 -> "1,500.75", 1500.999 -> "1,500.99".
  */
 export function formatMoney(
-  amountInt: number,
+  amount: number,
   currency: CurrencyCode = 'RWF',
   options?: { compact?: boolean; withSymbol?: boolean; signed?: boolean },
 ): string {
   const meta = CURRENCY_META[currency] ?? CURRENCY_META.RWF;
-  const isNeg = amountInt < 0;
-  const absInt = Math.abs(Math.round(amountInt));
-  const major = meta.decimals === 0 ? absInt : absInt / Math.pow(10, meta.decimals);
+  const truncated = truncateTo2Decimals(amount);
+  const isNeg = truncated < 0;
+  const major = Math.abs(truncated);
 
   let formatted: string;
   if (options?.compact && major >= 1000) {
-    const k = major / 1000;
-    const rounded = k >= 100 ? Math.round(k).toString() : Number(k.toFixed(1)).toString();
-    formatted = `${rounded}k`;
+    const k = truncateTo2Decimals(major / 1000);
+    formatted = `${k}k`;
   } else {
     formatted = new Intl.NumberFormat('en-US', {
-      minimumFractionDigits: meta.decimals,
-      maximumFractionDigits: meta.decimals,
+      minimumFractionDigits: 0,
+      maximumFractionDigits: 2,
     }).format(major);
   }
 
-  const signPrefix = isNeg ? '-' : options?.signed && amountInt > 0 ? '+' : '';
+  const signPrefix = isNeg ? '-' : options?.signed && truncated > 0 ? '+' : '';
   if (options?.withSymbol) {
     return meta.decimals === 0
       ? `${signPrefix}${formatted} ${meta.symbol}`
@@ -76,12 +132,13 @@ export function formatMonthLabel(monthKey: string): string {
 
 /**
  * Computes account balance deltas caused by a transaction.
- * Pure integer arithmetic.
+ * Preserves up to 2 decimals without rounding up.
  */
 export function getAccountDeltas(tx: Pick<Transaction, 'type' | 'amount' | 'accountId' | 'toAccountId'>): Record<string, number> {
   const deltas: Record<string, number> = {};
+  const amt = truncateTo2Decimals(tx.amount);
   const add = (id: string, delta: number) => {
-    deltas[id] = (deltas[id] ?? 0) + delta;
+    deltas[id] = truncateTo2Decimals((deltas[id] ?? 0) + delta);
   };
 
   switch (tx.type) {
@@ -89,18 +146,18 @@ export function getAccountDeltas(tx: Pick<Transaction, 'type' | 'amount' | 'acco
     case 'debt_payment':
     case 'lent':
     case 'business_investment':
-      add(tx.accountId, -tx.amount);
+      add(tx.accountId, -amt);
       break;
     case 'income':
     case 'debt_borrowed':
     case 'lent_repayment':
     case 'business_draw':
-      add(tx.accountId, tx.amount);
+      add(tx.accountId, amt);
       break;
     case 'transfer':
-      add(tx.accountId, -tx.amount);
+      add(tx.accountId, -amt);
       if (tx.toAccountId) {
-        add(tx.toAccountId, tx.amount);
+        add(tx.toAccountId, amt);
       }
       break;
   }
@@ -116,14 +173,16 @@ export function computeBudgetProgress(plannedAmount: number, spentAmount: number
   pct: number;
   status: BudgetItemStatus;
 } {
-  const remaining = plannedAmount - spentAmount;
-  const overBy = remaining < 0 ? Math.abs(remaining) : 0;
-  const pct = plannedAmount > 0 ? Math.min(100, Math.round((spentAmount / plannedAmount) * 100)) : spentAmount > 0 ? 100 : 0;
+  const planned = truncateTo2Decimals(plannedAmount);
+  const spent = truncateTo2Decimals(spentAmount);
+  const remaining = truncateTo2Decimals(planned - spent);
+  const overBy = remaining < 0 ? truncateTo2Decimals(Math.abs(remaining)) : 0;
+  const pct = planned > 0 ? Math.min(100, truncateTo2Decimals((spent / planned) * 100)) : spent > 0 ? 100 : 0;
 
   let status: BudgetItemStatus = 'planned';
-  if (spentAmount >= plannedAmount && plannedAmount > 0) {
+  if (spent >= planned && planned > 0) {
     status = 'done';
-  } else if (spentAmount > 0) {
+  } else if (spent > 0) {
     status = 'partial';
   } else if (isCarried) {
     status = 'carried';
@@ -153,8 +212,8 @@ export function computeCategoryLimitProgress(
   rawPct: number;
   level: CategoryLimitLevel;
 } {
-  const spent = Math.max(0, Math.round(spentAmount));
-  const limit = Math.max(0, Math.round(limitAmount ?? 0));
+  const spent = Math.max(0, truncateTo2Decimals(spentAmount));
+  const limit = Math.max(0, truncateTo2Decimals(limitAmount ?? 0));
 
   if (limit <= 0) {
     return {
@@ -168,10 +227,10 @@ export function computeCategoryLimitProgress(
     };
   }
 
-  const rawPct = Math.round((spent / limit) * 100);
+  const rawPct = truncateTo2Decimals((spent / limit) * 100);
   const pct = Math.min(100, rawPct);
-  const remaining = Math.max(0, limit - spent);
-  const overBy = spent > limit ? spent - limit : 0;
+  const remaining = Math.max(0, truncateTo2Decimals(limit - spent));
+  const overBy = spent > limit ? truncateTo2Decimals(spent - limit) : 0;
 
   let level: CategoryLimitLevel = 'ok';
   if (spent > limit) {
@@ -201,10 +260,12 @@ export function applyDebtMutation(params: {
 }): Debt {
   const { existingDebt, ownerId, idIfNew, personId, personName, businessId, direction, kind, amount, month } = params;
 
+  const cleanAmount = truncateTo2Decimals(amount);
+
   if (!existingDebt) {
-    const initialPrincipal = kind === 'increase' ? amount : 0;
-    const initialPaid = kind === 'repayment' ? amount : 0;
-    const remaining = Math.max(0, initialPrincipal - initialPaid);
+    const initialPrincipal = kind === 'increase' ? cleanAmount : 0;
+    const initialPaid = kind === 'repayment' ? cleanAmount : 0;
+    const remaining = Math.max(0, truncateTo2Decimals(initialPrincipal - initialPaid));
     return {
       id: idIfNew,
       ownerId,
@@ -222,8 +283,8 @@ export function applyDebtMutation(params: {
   }
 
   if (kind === 'increase') {
-    const principalTotal = existingDebt.principalTotal + amount;
-    const remainingBalance = existingDebt.remainingBalance + amount;
+    const principalTotal = truncateTo2Decimals(existingDebt.principalTotal + cleanAmount);
+    const remainingBalance = truncateTo2Decimals(existingDebt.remainingBalance + cleanAmount);
     return {
       ...existingDebt,
       principalTotal,
@@ -234,8 +295,8 @@ export function applyDebtMutation(params: {
   }
 
   // Repayment (Rule C: partial payments reduce balance; clamp remaining at 0)
-  const paidTotal = existingDebt.paidTotal + amount;
-  const remainingBalance = Math.max(0, existingDebt.remainingBalance - amount);
+  const paidTotal = truncateTo2Decimals(existingDebt.paidTotal + cleanAmount);
+  const remainingBalance = Math.max(0, truncateTo2Decimals(existingDebt.remainingBalance - cleanAmount));
   return {
     ...existingDebt,
     paidTotal,
@@ -384,15 +445,53 @@ export function getDueRecurringTransactions(
   });
 }
 
+export type RecurringReminderUrgency = 'overdue' | 'due_today' | 'upcoming';
+
+export interface RecurringReminderItem {
+  recurring: RecurringTransaction;
+  daysUntilDue: number;
+  urgency: RecurringReminderUrgency;
+}
+
+export function diffCalendarDays(fromDateStr: string, toDateStr: string): number {
+  const [fy, fm, fd] = fromDateStr.split('-').map(Number);
+  const [ty, tm, td] = toDateStr.split('-').map(Number);
+  const fromUtc = Date.UTC(fy, fm - 1, fd);
+  const toUtc = Date.UTC(ty, tm - 1, td);
+  return Math.round((toUtc - fromUtc) / 86_400_000);
+}
+
+/**
+ * Returns active recurring schedules that are overdue, due today, or within their reminder lead window.
+ */
+export function getUpcomingRecurringReminders(
+  items: RecurringTransaction[],
+  targetDate: string,
+  defaultLeadDays = 2,
+): RecurringReminderItem[] {
+  const reminders: RecurringReminderItem[] = [];
+  for (const item of items) {
+    if (!item.active) continue;
+    const daysUntilDue = diffCalendarDays(targetDate, item.nextDueDate);
+    const leadDays = item.reminderDaysBefore ?? defaultLeadDays;
+    if (daysUntilDue > leadDays) continue;
+    const urgency: RecurringReminderUrgency =
+      daysUntilDue < 0 ? 'overdue' : daysUntilDue === 0 ? 'due_today' : 'upcoming';
+    reminders.push({ recurring: item, daysUntilDue, urgency });
+  }
+  reminders.sort((a, b) => a.daysUntilDue - b.daysUntilDue || a.recurring.nextDueDate.localeCompare(b.recurring.nextDueDate));
+  return reminders;
+}
+
 /**
  * Computes task progress from subtasks if present, otherwise returns manual progress.
  */
 export function computeTaskProgress(subtasks: Subtask[], manualProgress: number): number {
   if (subtasks.length === 0) {
-    return Math.min(100, Math.max(0, Math.round(manualProgress)));
+    return Math.min(100, Math.max(0, truncateTo2Decimals(manualProgress)));
   }
   const doneCount = subtasks.filter((s) => s.done).length;
-  return Math.round((doneCount / subtasks.length) * 100);
+  return truncateTo2Decimals((doneCount / subtasks.length) * 100);
 }
 
 /**
@@ -406,7 +505,7 @@ export function sumTransactionsByIds(transactions: Transaction[], ids: string[])
       total += tx.amount;
     }
   }
-  return total;
+  return truncateTo2Decimals(total);
 }
 
 /**
@@ -452,12 +551,18 @@ export function computeBusinessPosition(
     }
   }
 
-  const outstandingLoan = debts
-    .filter((d) => d.businessId === businessId && d.direction === 'iOwe' && d.status === 'open')
-    .reduce((acc, d) => acc + d.remainingBalance, 0);
+  const outstandingLoan = truncateTo2Decimals(
+    debts
+      .filter((d) => d.businessId === businessId && d.direction === 'iOwe' && d.status === 'open')
+      .reduce((acc, d) => acc + d.remainingBalance, 0),
+  );
 
-  const totalTakenOut = profitTaken + loanTaken;
-  const netPosition = profitTaken - invested - outstandingLoan;
+  invested = truncateTo2Decimals(invested);
+  profitTaken = truncateTo2Decimals(profitTaken);
+  loanTaken = truncateTo2Decimals(loanTaken);
+  loanRepaid = truncateTo2Decimals(loanRepaid);
+  const totalTakenOut = truncateTo2Decimals(profitTaken + loanTaken);
+  const netPosition = truncateTo2Decimals(profitTaken - invested - outstandingLoan);
 
   return {
     invested,
@@ -512,14 +617,17 @@ export function computePersonPosition(
     else theyOwe += d.remainingBalance;
   }
 
+  iOwe = truncateTo2Decimals(iOwe);
+  theyOwe = truncateTo2Decimals(theyOwe);
+
   return {
     iOwe,
     theyOwe,
-    netPosition: theyOwe - iOwe,
-    totalBorrowed,
-    totalRepaidByMe,
-    totalLent,
-    totalRepaidToMe,
+    netPosition: truncateTo2Decimals(theyOwe - iOwe),
+    totalBorrowed: truncateTo2Decimals(totalBorrowed),
+    totalRepaidByMe: truncateTo2Decimals(totalRepaidByMe),
+    totalLent: truncateTo2Decimals(totalLent),
+    totalRepaidToMe: truncateTo2Decimals(totalRepaidToMe),
     txCount,
   };
 }
@@ -548,12 +656,15 @@ export function computeAccountSummary(
     else totalOut += Math.abs(delta);
   }
 
+  const openingBalance = truncateTo2Decimals(account.openingBalance);
+  const currentBalance = truncateTo2Decimals(account.currentBalance);
+
   return {
-    openingBalance: account.openingBalance,
-    currentBalance: account.currentBalance,
-    totalIn,
-    totalOut,
-    netChange: account.currentBalance - account.openingBalance,
+    openingBalance,
+    currentBalance,
+    totalIn: truncateTo2Decimals(totalIn),
+    totalOut: truncateTo2Decimals(totalOut),
+    netChange: truncateTo2Decimals(currentBalance - openingBalance),
     txCount,
   };
 }
@@ -567,9 +678,9 @@ export function computeAccountCurrencyTotals(
     if (a.archived) continue;
     const cur = a.currency || defaultCurrency;
     const prev = map.get(cur) || { total: 0, positive: 0, negative: 0 };
-    prev.total += a.currentBalance;
-    if (a.currentBalance >= 0) prev.positive += a.currentBalance;
-    else prev.negative += a.currentBalance;
+    prev.total = truncateTo2Decimals(prev.total + a.currentBalance);
+    if (a.currentBalance >= 0) prev.positive = truncateTo2Decimals(prev.positive + a.currentBalance);
+    else prev.negative = truncateTo2Decimals(prev.negative + a.currentBalance);
     map.set(cur, prev);
   }
   return Array.from(map.entries()).map(([currency, stats]) => ({ currency, ...stats }));
@@ -614,9 +725,14 @@ export function computeNetSummary(
     else totalTheyOwe += d.remainingBalance;
   }
 
-  const debtNet = totalTheyOwe - totalIOwe;
-  const netAfterDebts = accountsTotal - totalIOwe;
-  const netPosition = accountsTotal - totalIOwe + totalTheyOwe;
+  accountsTotal = truncateTo2Decimals(accountsTotal);
+  positiveAccountsTotal = truncateTo2Decimals(positiveAccountsTotal);
+  negativeAccountsTotal = truncateTo2Decimals(negativeAccountsTotal);
+  totalIOwe = truncateTo2Decimals(totalIOwe);
+  totalTheyOwe = truncateTo2Decimals(totalTheyOwe);
+  const debtNet = truncateTo2Decimals(totalTheyOwe - totalIOwe);
+  const netAfterDebts = truncateTo2Decimals(accountsTotal - totalIOwe);
+  const netPosition = truncateTo2Decimals(accountsTotal - totalIOwe + totalTheyOwe);
 
   return {
     accountsTotal,
@@ -661,12 +777,12 @@ export function computeTransactionChargesSummary(
 
   for (const tx of periodTxs) {
     if (!isChargeTransaction(tx)) continue;
-    totalCharged += tx.amount;
+    totalCharged = truncateTo2Decimals(totalCharged + tx.amount);
     count++;
     const parentTx = tx.relatedTransactionId ? byId.get(tx.relatedTransactionId) : undefined;
     const parentType = parentTx?.type || 'other';
-    byParentType[parentType] = (byParentType[parentType] ?? 0) + tx.amount;
-    byAccount[tx.accountId] = (byAccount[tx.accountId] ?? 0) + tx.amount;
+    byParentType[parentType] = truncateTo2Decimals((byParentType[parentType] ?? 0) + tx.amount);
+    byAccount[tx.accountId] = truncateTo2Decimals((byAccount[tx.accountId] ?? 0) + tx.amount);
     entries.push({ chargeTx: tx, parentTx });
   }
 

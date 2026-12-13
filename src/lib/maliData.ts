@@ -27,7 +27,9 @@ import {
   getDateKey,
   getDueRecurringTransactions,
   getMonthKey,
+  getUpcomingRecurringReminders,
   shiftMonth,
+  truncateTo2Decimals,
 } from '@shared/finance';
 import {
   AccountSchema,
@@ -281,8 +283,8 @@ export async function createOrUpdateAccount(
       name: input.name.trim().slice(0, 60),
       type: input.type,
       currency: input.currency || undefined,
-      openingBalance: Math.round(input.openingBalance),
-      currentBalance: Math.round(input.currentBalance ?? input.openingBalance),
+      openingBalance: truncateTo2Decimals(input.openingBalance),
+      currentBalance: truncateTo2Decimals(input.currentBalance ?? input.openingBalance),
       archived: input.archived,
     }),
   );
@@ -574,7 +576,7 @@ export async function saveIncomeStream(
     id,
     ownerId: uid,
     name: input.name.trim().slice(0, 80),
-    expectedAmount: Math.max(0, Math.round(input.expectedAmount)),
+    expectedAmount: Math.max(0, truncateTo2Decimals(input.expectedAmount)),
     frequency: input.frequency,
     nextDueDate: input.nextDueDate,
     active: input.active ?? true,
@@ -611,7 +613,7 @@ export async function saveIncomeSource(
       streamId: input.streamId,
       name: input.name.trim().slice(0, 80),
       businessId: input.businessId || undefined,
-      expectedAmount: input.expectedAmount !== undefined ? Math.max(0, Math.round(input.expectedAmount)) : undefined,
+      expectedAmount: input.expectedAmount !== undefined ? Math.max(0, truncateTo2Decimals(input.expectedAmount)) : undefined,
     }),
   );
   const ref = doc(db, 'users', uid, 'incomeSources', id);
@@ -667,11 +669,11 @@ export async function updateCategoryLimit(
     const nextLimits: Record<string, number> = {};
     for (const [k, v] of Object.entries(currentLimits)) {
       if (typeof v === 'number' && v >= 0 && k !== category) {
-        nextLimits[k] = Math.round(v);
+        nextLimits[k] = truncateTo2Decimals(v);
       }
     }
     if (limitAmount !== null && limitAmount > 0) {
-      nextLimits[category] = Math.round(limitAmount);
+      nextLimits[category] = truncateTo2Decimals(limitAmount);
     }
     const validated = CategoryLimitsSchema.parse(nextLimits);
     await updateDoc(monthRef, {
@@ -702,8 +704,8 @@ export async function saveBudgetItem(
 ): Promise<BudgetItem> {
   const id = input.id || makeId('bi');
   await ensureMonthContainer(uid, input.month);
-  const spent = Math.max(0, Math.round(input.spentAmount ?? 0));
-  const planned = Math.max(0, Math.round(input.plannedAmount));
+  const spent = Math.max(0, truncateTo2Decimals(input.spentAmount ?? 0));
+  const planned = Math.max(0, truncateTo2Decimals(input.plannedAmount));
   const prog = computeBudgetProgress(planned, spent, input.status === 'carried');
   const parsed = BudgetItemSchema.parse(
     stripUndefined({
@@ -856,6 +858,20 @@ export async function markNotificationRead(uid: string, notifId: string): Promis
   }
 }
 
+export async function markAllNotificationsRead(uid: string, notifications: NotificationItem[]): Promise<void> {
+  const unread = notifications.filter((n) => !n.read);
+  if (unread.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    for (const n of unread.slice(0, 100)) {
+      batch.update(doc(db, 'users', uid, 'notifications', n.id), { read: true });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/notifications`);
+  }
+}
+
 export interface RecordTransactionInput {
   type: TransactionType;
   amount: number;
@@ -919,10 +935,10 @@ export async function recordTransaction(
   const txId = makeId('tx');
   const date = input.date || getDateKey();
   const month = getMonthKey(date);
-  const amount = Math.round(input.amount);
+  const amount = truncateTo2Decimals(input.amount);
   if (amount <= 0) throw new Error('Amount must be greater than 0');
 
-  const chargeAmount = input.chargeAmount && input.chargeAmount > 0 ? Math.round(input.chargeAmount) : 0;
+  const chargeAmount = input.chargeAmount && input.chargeAmount > 0 ? truncateTo2Decimals(input.chargeAmount) : 0;
   const chargeTxId = chargeAmount > 0 ? makeId('chg') : undefined;
 
   let resolvedBusinessId = input.businessId;
@@ -1064,17 +1080,17 @@ export async function recordTransaction(
       const deltas = getAccountDeltas(txParsed);
       const chargeDeltas = chargeTxParsed ? getAccountDeltas(chargeTxParsed) : {};
       const accData = accSnap.data() as Account;
-      const fromNetDelta = (deltas[txParsed.accountId] ?? 0) + (chargeDeltas[txParsed.accountId] ?? 0);
+      const fromNetDelta = truncateTo2Decimals((deltas[txParsed.accountId] ?? 0) + (chargeDeltas[txParsed.accountId] ?? 0));
       trx.update(accRef, {
-        currentBalance: accData.currentBalance + fromNetDelta,
+        currentBalance: truncateTo2Decimals(accData.currentBalance + fromNetDelta),
         updatedAt: serverTimestamp(),
       });
 
       if (toAccRef && toAccSnap?.exists()) {
         const toData = toAccSnap.data() as Account;
-        const toNetDelta = (deltas[txParsed.toAccountId!] ?? 0) + (chargeDeltas[txParsed.toAccountId!] ?? 0);
+        const toNetDelta = truncateTo2Decimals((deltas[txParsed.toAccountId!] ?? 0) + (chargeDeltas[txParsed.toAccountId!] ?? 0));
         trx.update(toAccRef, {
-          currentBalance: toData.currentBalance + toNetDelta,
+          currentBalance: truncateTo2Decimals(toData.currentBalance + toNetDelta),
           updatedAt: serverTimestamp(),
         });
       }
@@ -1082,19 +1098,19 @@ export async function recordTransaction(
       // 2. Budget item updates (deduplicated)
       const budgetAdds = new Map<string, number>();
       if (txParsed.budgetItemId) {
-        budgetAdds.set(txParsed.budgetItemId, (budgetAdds.get(txParsed.budgetItemId) ?? 0) + amount);
+        budgetAdds.set(txParsed.budgetItemId, truncateTo2Decimals((budgetAdds.get(txParsed.budgetItemId) ?? 0) + amount));
       }
       if (chargeTxParsed?.budgetItemId) {
         budgetAdds.set(
           chargeTxParsed.budgetItemId,
-          (budgetAdds.get(chargeTxParsed.budgetItemId) ?? 0) + chargeTxParsed.amount,
+          truncateTo2Decimals((budgetAdds.get(chargeTxParsed.budgetItemId) ?? 0) + chargeTxParsed.amount),
         );
       }
       for (const [biId, addAmt] of budgetAdds.entries()) {
         const snap = budgetSnaps.get(biId);
         if (!snap?.exists()) continue;
         const bi = snap.data() as BudgetItem;
-        const newSpent = bi.spentAmount + addAmt;
+        const newSpent = truncateTo2Decimals(bi.spentAmount + addAmt);
         const prog = computeBudgetProgress(bi.plannedAmount, newSpent, bi.status === 'carried');
         if (biId === txParsed.budgetItemId) {
           budgetRemaining = prog.remaining;
@@ -1164,7 +1180,7 @@ export async function recordTransaction(
           : [...t.linkedTransactionIds, txId].slice(0, 100);
         trx.update(taskRef, {
           linkedTransactionIds: nextLinked,
-          totalSpent: t.totalSpent + amount,
+          totalSpent: truncateTo2Decimals(t.totalSpent + amount),
           updatedAt: serverTimestamp(),
         });
       }
@@ -1250,7 +1266,7 @@ export async function updateTransaction(
 }> {
   const date = input.date || oldTx.date;
   const month = getMonthKey(date);
-  const amount = Math.round(input.amount);
+  const amount = truncateTo2Decimals(input.amount);
   if (amount <= 0) throw new Error('Amount must be greater than 0');
 
   let resolvedBusinessId = input.businessId;
@@ -1289,7 +1305,7 @@ export async function updateTransaction(
 
   const requestedChargeAmount =
     !oldTx.isCharge && input.chargeAmount && input.chargeAmount > 0
-      ? Math.round(input.chargeAmount)
+      ? truncateTo2Decimals(input.chargeAmount)
       : 0;
   const nextChargeTxId =
     requestedChargeAmount > 0 ? oldTx.chargeTransactionId || makeId('chg') : undefined;
@@ -1449,15 +1465,16 @@ export async function updateTransaction(
       const oldChargeDeltas = oldChargeTx ? getAccountDeltas(oldChargeTx) : {};
       const newChargeDeltas = nextChargeTx ? getAccountDeltas(nextChargeTx) : {};
       for (const accId of accIds) {
-        const netDelta =
+        const netDelta = truncateTo2Decimals(
           (newDeltas[accId] ?? 0) +
-          (newChargeDeltas[accId] ?? 0) -
-          ((oldDeltas[accId] ?? 0) + (oldChargeDeltas[accId] ?? 0));
+            (newChargeDeltas[accId] ?? 0) -
+            ((oldDeltas[accId] ?? 0) + (oldChargeDeltas[accId] ?? 0)),
+        );
         const snap = accSnaps.get(accId);
         if (netDelta !== 0 && snap?.exists()) {
           const acc = snap.data() as Account;
           trx.update(doc(db, 'users', uid, 'accounts', accId), {
-            currentBalance: acc.currentBalance + netDelta,
+            currentBalance: truncateTo2Decimals(acc.currentBalance + netDelta),
             updatedAt: serverTimestamp(),
           });
         }
@@ -1467,19 +1484,19 @@ export async function updateTransaction(
       const budgetDeltas = new Map<string, number>();
       if (oldTx.budgetItemId) {
         const k = `${oldTx.month}::${oldTx.budgetItemId}`;
-        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) - oldTx.amount);
+        budgetDeltas.set(k, truncateTo2Decimals((budgetDeltas.get(k) ?? 0) - oldTx.amount));
       }
       if (txParsed.budgetItemId) {
         const k = `${month}::${txParsed.budgetItemId}`;
-        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) + txParsed.amount);
+        budgetDeltas.set(k, truncateTo2Decimals((budgetDeltas.get(k) ?? 0) + txParsed.amount));
       }
       if (oldChargeTx?.budgetItemId) {
         const k = `${oldChargeTx.month}::${oldChargeTx.budgetItemId}`;
-        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) - oldChargeTx.amount);
+        budgetDeltas.set(k, truncateTo2Decimals((budgetDeltas.get(k) ?? 0) - oldChargeTx.amount));
       }
       if (nextChargeTx?.budgetItemId) {
         const k = `${month}::${nextChargeTx.budgetItemId}`;
-        budgetDeltas.set(k, (budgetDeltas.get(k) ?? 0) + nextChargeTx.amount);
+        budgetDeltas.set(k, truncateTo2Decimals((budgetDeltas.get(k) ?? 0) + nextChargeTx.amount));
       }
       const newBudgetKey = txParsed.budgetItemId ? `${month}::${txParsed.budgetItemId}` : null;
       for (const [key, delta] of budgetDeltas.entries()) {
@@ -1487,7 +1504,7 @@ export async function updateTransaction(
         const ref = budgetRefs.get(key);
         if (!ref || !snap?.exists()) continue;
         const bi = snap.data() as BudgetItem;
-        const nextSpent = Math.max(0, bi.spentAmount + delta);
+        const nextSpent = Math.max(0, truncateTo2Decimals(bi.spentAmount + delta));
         const prog = computeBudgetProgress(bi.plannedAmount, nextSpent, bi.status === 'carried');
         if (key === newBudgetKey) {
           budgetRemaining = prog.remaining;
@@ -1516,10 +1533,14 @@ export async function updateTransaction(
         const cur = debtState.get(oldTx.debtId);
         if (cur) {
           const nextPrincipal =
-            oldSpec.kind === 'increase' ? Math.max(0, cur.principalTotal - oldTx.amount) : cur.principalTotal;
+            oldSpec.kind === 'increase'
+              ? Math.max(0, truncateTo2Decimals(cur.principalTotal - oldTx.amount))
+              : cur.principalTotal;
           const nextPaid =
-            oldSpec.kind === 'repayment' ? Math.max(0, cur.paidTotal - oldTx.amount) : cur.paidTotal;
-          const nextRemaining = Math.max(0, nextPrincipal - nextPaid);
+            oldSpec.kind === 'repayment'
+              ? Math.max(0, truncateTo2Decimals(cur.paidTotal - oldTx.amount))
+              : cur.paidTotal;
+          const nextRemaining = Math.max(0, truncateTo2Decimals(nextPrincipal - nextPaid));
           debtState.set(oldTx.debtId, {
             ...cur,
             principalTotal: nextPrincipal,
@@ -1600,7 +1621,7 @@ export async function updateTransaction(
         taskState.set(oldTx.taskId, {
           ...t,
           linkedTransactionIds: t.linkedTransactionIds.filter((id) => id !== oldTx.id),
-          totalSpent: hadLink ? Math.max(0, t.totalSpent - oldTx.amount) : t.totalSpent,
+          totalSpent: hadLink ? Math.max(0, truncateTo2Decimals(t.totalSpent - oldTx.amount)) : t.totalSpent,
         });
       }
       if (txParsed.taskId && taskState.has(txParsed.taskId)) {
@@ -1609,7 +1630,7 @@ export async function updateTransaction(
         taskState.set(txParsed.taskId, {
           ...t,
           linkedTransactionIds: hasLink ? t.linkedTransactionIds : [...t.linkedTransactionIds, txParsed.id].slice(0, 100),
-          totalSpent: hasLink ? t.totalSpent : t.totalSpent + amount,
+          totalSpent: hasLink ? t.totalSpent : truncateTo2Decimals(t.totalSpent + amount),
         });
       }
       for (const [tId, updatedTask] of taskState.entries()) {
@@ -1767,11 +1788,11 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
       const chargeDeltas = chargeTx ? getAccountDeltas(chargeTx) : {};
       for (const accId of accIds) {
         const snap = accSnaps.get(accId);
-        const removeDelta = (deltas[accId] ?? 0) + (chargeDeltas[accId] ?? 0);
+        const removeDelta = truncateTo2Decimals((deltas[accId] ?? 0) + (chargeDeltas[accId] ?? 0));
         if (snap?.exists() && removeDelta !== 0) {
           const acc = snap.data() as Account;
           trx.update(doc(db, 'users', uid, 'accounts', accId), {
-            currentBalance: acc.currentBalance - removeDelta,
+            currentBalance: truncateTo2Decimals(acc.currentBalance - removeDelta),
             updatedAt: serverTimestamp(),
           });
         }
@@ -1780,18 +1801,18 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
       const budgetSub = new Map<string, number>();
       if (tx.budgetItemId) {
         const k = `${tx.month}::${tx.budgetItemId}`;
-        budgetSub.set(k, (budgetSub.get(k) ?? 0) + tx.amount);
+        budgetSub.set(k, truncateTo2Decimals((budgetSub.get(k) ?? 0) + tx.amount));
       }
       if (chargeTx?.budgetItemId) {
         const k = `${chargeTx.month}::${chargeTx.budgetItemId}`;
-        budgetSub.set(k, (budgetSub.get(k) ?? 0) + chargeTx.amount);
+        budgetSub.set(k, truncateTo2Decimals((budgetSub.get(k) ?? 0) + chargeTx.amount));
       }
       for (const [key, subAmt] of budgetSub.entries()) {
         const snap = budgetSnaps.get(key);
         const ref = budgetRefs.get(key);
         if (!ref || !snap?.exists()) continue;
         const bi = snap.data() as BudgetItem;
-        const nextSpent = Math.max(0, bi.spentAmount - subAmt);
+        const nextSpent = Math.max(0, truncateTo2Decimals(bi.spentAmount - subAmt));
         const prog = computeBudgetProgress(bi.plannedAmount, nextSpent, bi.status === 'carried');
         trx.update(ref, {
           spentAmount: nextSpent,
@@ -1806,9 +1827,9 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
           tx.type === 'debt_borrowed' ||
           tx.type === 'lent' ||
           (tx.type === 'business_draw' && tx.businessDrawKind === 'loan');
-        const nextPrincipal = isIncrease ? Math.max(0, d.principalTotal - tx.amount) : d.principalTotal;
-        const nextPaid = !isIncrease ? Math.max(0, d.paidTotal - tx.amount) : d.paidTotal;
-        const nextRemaining = Math.max(0, nextPrincipal - nextPaid);
+        const nextPrincipal = isIncrease ? Math.max(0, truncateTo2Decimals(d.principalTotal - tx.amount)) : d.principalTotal;
+        const nextPaid = !isIncrease ? Math.max(0, truncateTo2Decimals(d.paidTotal - tx.amount)) : d.paidTotal;
+        const nextRemaining = Math.max(0, truncateTo2Decimals(nextPrincipal - nextPaid));
         trx.update(debtRef, {
           principalTotal: nextPrincipal,
           paidTotal: nextPaid,
@@ -1824,7 +1845,7 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
         const hadLink = t.linkedTransactionIds.includes(tx.id);
         trx.update(taskRef, {
           linkedTransactionIds: t.linkedTransactionIds.filter((id) => id !== tx.id),
-          totalSpent: hadLink ? Math.max(0, t.totalSpent - tx.amount) : t.totalSpent,
+          totalSpent: hadLink ? Math.max(0, truncateTo2Decimals(t.totalSpent - tx.amount)) : t.totalSpent,
           updatedAt: serverTimestamp(),
         });
       }
@@ -1860,7 +1881,7 @@ export async function createTransactionGroup(
   input: { name: string; transactions: Transaction[]; taskId?: string; businessId?: string },
 ): Promise<TransactionGroup> {
   const id = makeId('grp');
-  const totalAmount = input.transactions.reduce((acc, t) => acc + t.amount, 0);
+  const totalAmount = truncateTo2Decimals(input.transactions.reduce((acc, t) => acc + t.amount, 0));
   const parsed = TransactionGroupSchema.parse(
     stripUndefined({
       id,
@@ -1917,7 +1938,7 @@ export async function saveTask(
       subtasks: (input.subtasks ?? []).slice(0, 50),
       linkedTransactionIds: (input.linkedTransactionIds ?? []).slice(0, 100),
       linkedGroupIds: (input.linkedGroupIds ?? []).slice(0, 50),
-      totalSpent: Math.max(0, Math.round(input.totalSpent ?? 0)),
+      totalSpent: Math.max(0, truncateTo2Decimals(input.totalSpent ?? 0)),
     }),
   );
 
@@ -2007,7 +2028,7 @@ export async function attachSpendToTask(
     .filter((g) => !task.linkedGroupIds.includes(g.id))
     .reduce((acc, g) => acc + g.totalAmount, 0);
 
-  const totalSpent = task.totalSpent + addedTxSpend + addedGroupSpend;
+  const totalSpent = truncateTo2Decimals(task.totalSpent + addedTxSpend + addedGroupSpend);
   const bizId = task.associationType === 'business' ? task.associationId : undefined;
 
   try {
@@ -2115,7 +2136,7 @@ export async function resolveExpectedIncomeEvent(
     await updateDoc(
       doc(db, 'users', uid, 'expectedIncomeEvents', event.id),
       stripUndefined({
-        actualAmount: resolution.outcome === 'missed' ? 0 : Math.round(resolution.actualAmount),
+        actualAmount: resolution.outcome === 'missed' ? 0 : Math.max(0, truncateTo2Decimals(resolution.actualAmount)),
         status: resolution.outcome,
         sourceId: resolution.sourceId,
         accountId: resolution.accountId,
@@ -2159,19 +2180,26 @@ export async function saveRecurringTransaction(
     frequency: RecurringFrequency;
     nextDueDate: string;
     lastProcessedDate?: string;
+    reminderDaysBefore?: number;
     autoPost?: boolean;
     active?: boolean;
   },
 ): Promise<RecurringTransaction> {
   const id = input.id || makeId('rec');
-  const chargeAmount = input.chargeAmount && input.chargeAmount > 0 ? Math.round(input.chargeAmount) : undefined;
+  const chargeAmount = input.chargeAmount && input.chargeAmount > 0 ? truncateTo2Decimals(input.chargeAmount) : undefined;
+  const amount = truncateTo2Decimals(input.amount);
+  if (amount <= 0) throw new Error('Amount must be greater than 0');
+  const reminderDaysBefore =
+    typeof input.reminderDaysBefore === 'number' && !Number.isNaN(input.reminderDaysBefore)
+      ? Math.min(30, Math.max(0, Math.round(input.reminderDaysBefore)))
+      : undefined;
   const parsed = RecurringTransactionSchema.parse(
     stripUndefined({
       id,
       ownerId: uid,
       title: input.title.trim().slice(0, 100),
       type: input.type,
-      amount: Math.max(1, Math.round(input.amount)),
+      amount,
       accountId: input.accountId,
       toAccountId: input.toAccountId || undefined,
       budgetItemId: input.budgetItemId || undefined,
@@ -2186,6 +2214,7 @@ export async function saveRecurringTransaction(
       frequency: input.frequency,
       nextDueDate: input.nextDueDate,
       lastProcessedDate: input.lastProcessedDate || undefined,
+      reminderDaysBefore,
       autoPost: input.autoPost ?? true,
       active: input.active ?? true,
     }),
@@ -2194,24 +2223,29 @@ export async function saveRecurringTransaction(
   const ref = doc(db, 'users', uid, 'recurringTransactions', id);
   try {
     if (input.id) {
-      await updateDoc(
-        ref,
-        stripUndefined({
-          title: parsed.title,
-          amount: parsed.amount,
-          accountId: parsed.accountId,
-          toAccountId: parsed.toAccountId,
-          budgetItemId: parsed.budgetItemId,
-          note: parsed.note,
-          chargeAmount: parsed.chargeAmount,
-          frequency: parsed.frequency,
-          nextDueDate: parsed.nextDueDate,
-          lastProcessedDate: parsed.lastProcessedDate,
-          autoPost: parsed.autoPost,
-          active: parsed.active,
-          updatedAt: serverTimestamp(),
-        }),
-      );
+      await updateDoc(ref, {
+        title: parsed.title,
+        type: parsed.type,
+        amount: parsed.amount,
+        accountId: parsed.accountId,
+        toAccountId: parsed.toAccountId !== undefined ? parsed.toAccountId : deleteField(),
+        budgetItemId: parsed.budgetItemId !== undefined ? parsed.budgetItemId : deleteField(),
+        personId: parsed.personId !== undefined ? parsed.personId : deleteField(),
+        businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
+        businessDrawKind: parsed.businessDrawKind !== undefined ? parsed.businessDrawKind : deleteField(),
+        incomeStreamId: parsed.incomeStreamId !== undefined ? parsed.incomeStreamId : deleteField(),
+        incomeSourceId: parsed.incomeSourceId !== undefined ? parsed.incomeSourceId : deleteField(),
+        taskId: parsed.taskId !== undefined ? parsed.taskId : deleteField(),
+        note: parsed.note !== undefined ? parsed.note : deleteField(),
+        chargeAmount: parsed.chargeAmount !== undefined ? parsed.chargeAmount : deleteField(),
+        frequency: parsed.frequency,
+        nextDueDate: parsed.nextDueDate,
+        lastProcessedDate: parsed.lastProcessedDate !== undefined ? parsed.lastProcessedDate : deleteField(),
+        reminderDaysBefore: parsed.reminderDaysBefore !== undefined ? parsed.reminderDaysBefore : deleteField(),
+        autoPost: parsed.autoPost,
+        active: parsed.active,
+        updatedAt: serverTimestamp(),
+      });
     } else {
       await setDoc(ref, {
         ...parsed,
@@ -2236,15 +2270,23 @@ export async function updateRecurringTransaction(
     Pick<
       RecurringTransaction,
       | 'title'
+      | 'type'
       | 'amount'
       | 'accountId'
       | 'toAccountId'
       | 'budgetItemId'
+      | 'personId'
+      | 'businessId'
+      | 'businessDrawKind'
+      | 'incomeStreamId'
+      | 'incomeSourceId'
+      | 'taskId'
       | 'note'
       | 'chargeAmount'
       | 'frequency'
       | 'nextDueDate'
       | 'lastProcessedDate'
+      | 'reminderDaysBefore'
       | 'autoPost'
       | 'active'
     >
@@ -2281,7 +2323,7 @@ export async function executeRecurringTransaction(
   const month = getMonthKey(dueDate);
   const nextDate = advanceDueDate(dueDate, rec.frequency) || dueDate;
   const txId = `rtx_${rec.id}_${dueDate}`.slice(0, 128);
-  const chargeAmount = rec.chargeAmount && rec.chargeAmount > 0 ? Math.round(rec.chargeAmount) : 0;
+  const chargeAmount = rec.chargeAmount && rec.chargeAmount > 0 ? truncateTo2Decimals(rec.chargeAmount) : 0;
   const chargeTxId = chargeAmount > 0 ? `rc_${rec.id}_${dueDate}`.slice(0, 128) : undefined;
 
   let debtKind: 'increase' | 'repayment' | null = null;
@@ -2405,21 +2447,25 @@ export async function executeRecurringTransaction(
       const chargeDeltas = chargeTxParsed ? getAccountDeltas(chargeTxParsed) : {};
       const accData = accSnap.data() as Account;
       trx.update(accRef, {
-        currentBalance: accData.currentBalance + (deltas[txParsed.accountId] ?? 0) + (chargeDeltas[txParsed.accountId] ?? 0),
+        currentBalance: truncateTo2Decimals(
+          accData.currentBalance + (deltas[txParsed.accountId] ?? 0) + (chargeDeltas[txParsed.accountId] ?? 0),
+        ),
         updatedAt: serverTimestamp(),
       });
 
       if (toAccRef && toAccSnap?.exists()) {
         const toData = toAccSnap.data() as Account;
         trx.update(toAccRef, {
-          currentBalance: toData.currentBalance + (deltas[txParsed.toAccountId!] ?? 0) + (chargeDeltas[txParsed.toAccountId!] ?? 0),
+          currentBalance: truncateTo2Decimals(
+            toData.currentBalance + (deltas[txParsed.toAccountId!] ?? 0) + (chargeDeltas[txParsed.toAccountId!] ?? 0),
+          ),
           updatedAt: serverTimestamp(),
         });
       }
 
       if (budgetRef && budgetSnap?.exists()) {
         const bi = budgetSnap.data() as BudgetItem;
-        const newSpent = bi.spentAmount + txParsed.amount;
+        const newSpent = truncateTo2Decimals(bi.spentAmount + txParsed.amount);
         const prog = computeBudgetProgress(bi.plannedAmount, newSpent, bi.status === 'carried');
         trx.update(budgetRef, {
           spentAmount: newSpent,
@@ -2467,7 +2513,7 @@ export async function executeRecurringTransaction(
           : [...t.linkedTransactionIds, txId].slice(0, 100);
         trx.update(taskRef, {
           linkedTransactionIds: nextLinked,
-          totalSpent: t.totalSpent + txParsed.amount,
+          totalSpent: truncateTo2Decimals(t.totalSpent + txParsed.amount),
           updatedAt: serverTimestamp(),
         });
       }
@@ -2545,6 +2591,62 @@ export async function syncDueAutoRecurringTransactions(
     }
   }
   return count;
+}
+
+const sentRecurringReminderKeys = new Set<string>();
+
+export async function syncDueRecurringReminders(
+  uid: string,
+  items: RecurringTransaction[],
+  existingNotifications: NotificationItem[],
+  currency: CurrencyCode = 'RWF',
+  options?: { pushEnabled?: boolean; defaultLeadDays?: number },
+): Promise<number> {
+  const today = getDateKey();
+  const reminders = getUpcomingRecurringReminders(items, today, options?.defaultLeadDays ?? 2);
+  const existingIds = new Set(existingNotifications.map((n) => n.id));
+  let created = 0;
+
+  for (const r of reminders) {
+    const rec = r.recurring;
+    const notifId = `rec_rem_${rec.id}_${rec.nextDueDate}`.slice(0, 128);
+    if (existingIds.has(notifId) || sentRecurringReminderKeys.has(notifId)) continue;
+    sentRecurringReminderKeys.add(notifId);
+
+    const title =
+      r.urgency === 'overdue'
+        ? `Overdue: ${rec.title}`
+        : r.urgency === 'due_today'
+          ? `Due today: ${rec.title}`
+          : `Due in ${r.daysUntilDue}d: ${rec.title}`;
+
+    const modeHint = rec.autoPost ? 'Auto-posts on due date' : 'Tap to post or skip';
+    const body = `${formatMoney(rec.amount, currency, { withSymbol: true })} (${rec.frequency}) · ${rec.nextDueDate} · ${modeHint}.`;
+
+    try {
+      await createNotification(uid, {
+        id: notifId,
+        type: 'recurring_reminder',
+        title,
+        body,
+        actionRoute: '/budget',
+        dedupeKey: notifId.slice(0, 160),
+      });
+      created++;
+      if (
+        options?.pushEnabled &&
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        new Notification(title, { body });
+      }
+    } catch {
+      sentRecurringReminderKeys.delete(notifId);
+    }
+  }
+
+  return created;
 }
 
 export async function loadDemoData(uid: string): Promise<void> {

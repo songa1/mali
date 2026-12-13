@@ -33,7 +33,9 @@ import {
   ensureUserProfile,
   syncDueAutoRecurringTransactions,
   syncDueIncomeEvents,
+  syncDueRecurringReminders,
 } from '../lib/maliData';
+import { useBudgetStore } from '../store/budgetStore';
 import { useUiStore } from '../store/uiStore';
 
 export interface MaliUserData {
@@ -63,6 +65,8 @@ export function useMaliUser(): MaliUserData {
   const activeMonth = useUiStore((s) => s.activeMonth);
   const capturedReferral = useUiStore((s) => s.capturedReferral);
   const setCapturedReferral = useUiStore((s) => s.setCapturedReferral);
+  const syncBudgetSnapshot = useBudgetStore((s) => s.syncBudgetSnapshot);
+  const resetBudgetStore = useBudgetStore((s) => s.resetBudgetStore);
 
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
@@ -121,10 +125,11 @@ export function useMaliUser(): MaliUserData {
         setNotifications([]);
         setActivityLogs([]);
         setReferralCount(0);
+        resetBudgetStore();
       }
     });
     return unsub;
-  }, [capturedReferral, setCapturedReferral]);
+  }, [capturedReferral, setCapturedReferral, resetBudgetStore]);
 
   const uid = user?.uid;
 
@@ -240,7 +245,18 @@ export function useMaliUser(): MaliUserData {
     };
   }, [authReady, uid, activeMonth]);
 
-  // Sync expected income events & due auto-posted recurring transactions when loaded
+  // Keep budgetStore synchronized with active Firestore budget & recurring snapshots
+  useEffect(() => {
+    if (!uid) return;
+    syncBudgetSnapshot({
+      activeMonth,
+      activeMonthDoc,
+      budgetItems,
+      recurringTransactions,
+    });
+  }, [uid, activeMonth, activeMonthDoc, budgetItems, recurringTransactions, syncBudgetSnapshot]);
+
+  // Sync expected income events, due auto-posted recurring transactions, & recurring reminders
   useEffect(() => {
     if (!uid || !profile?.onboardingDone) return;
     if (incomeStreams.length > 0) {
@@ -254,14 +270,23 @@ export function useMaliUser(): MaliUserData {
         tasks,
         profile.currency,
       );
+      void syncDueRecurringReminders(
+        uid,
+        recurringTransactions,
+        notifications,
+        profile.currency,
+        { pushEnabled: profile.notificationPrefs?.pushEnabled },
+      );
     }
   }, [
     uid,
     profile?.onboardingDone,
     profile?.currency,
+    profile?.notificationPrefs?.pushEnabled,
     incomeStreams,
     expectedIncomeEvents.length,
     recurringTransactions,
+    notifications.length,
   ]);
 
   return {

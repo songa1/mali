@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Pencil, Phone, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Loader2, Pencil, Phone, Trash2 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
-import { computePersonPosition, formatMoney, formatMonthLabel, getDateKey } from '@shared/finance';
+import { computePersonPosition, formatMoney, formatMonthLabel, getDateKey, truncateTo2Decimals } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
@@ -24,7 +24,8 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
   const [editName, setEditName] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editNote, setEditNote] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | null>(null);
+  const [busyDebtId, setBusyDebtId] = useState<string | null>(null);
 
   const pos = useMemo(
     () => (id ? computePersonPosition(id, transactions, debts) : null),
@@ -86,8 +87,8 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
 
   const handleSavePerson = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !editName.trim()) return;
-    setSaving(true);
+    if (!user || !editName.trim() || busyAction) return;
+    setBusyAction('save');
     try {
       await savePerson(user.uid, {
         id: person.id,
@@ -95,36 +96,39 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
         phone: editPhone.trim() || undefined,
         note: editNote.trim() || undefined,
       });
+      setEditName('');
+      setEditPhone('');
+      setEditNote('');
       setEditOpen(false);
       pushToast({ message: 'Person updated', tone: 'success' });
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
   const handleToggleArchive = async () => {
-    if (!user) return;
-    setSaving(true);
+    if (!user || busyAction) return;
+    setBusyAction('archive');
     try {
       const next = !person.archived;
       await archivePerson(user.uid, person.id, next);
       setEditOpen(false);
       pushToast({ message: next ? 'Person archived' : 'Person restored', tone: next ? 'neutral' : 'success' });
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
   const handleDeletePerson = async () => {
-    if (!user) return;
-    setSaving(true);
+    if (!user || busyAction) return;
+    setBusyAction('delete');
     try {
       await deletePerson(user.uid, person.id);
       setEditOpen(false);
       pushToast({ message: 'Person deleted (logged)', tone: 'neutral' });
       navigate('/me');
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
@@ -283,7 +287,7 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
           <h2 className="text-sm font-semibold">Open &amp; settled balances</h2>
           <div className="space-y-2.5">
             {personDebts.map((d) => {
-              const pct = d.principalTotal > 0 ? Math.min(100, Math.round((d.paidTotal / d.principalTotal) * 100)) : 100;
+              const pct = d.principalTotal > 0 ? Math.min(100, truncateTo2Decimals((d.paidTotal / d.principalTotal) * 100)) : 100;
               const isOverdue = d.status === 'open' && Boolean(d.dueDate && d.dueDate < today);
               const isDueSoon = d.status === 'open' && !isOverdue && Boolean(d.dueDate && d.dueDate <= in3Days);
               return (
@@ -338,29 +342,48 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
                         <span>Due</span>
                         <input
                           type="date"
+                          disabled={busyDebtId === d.id}
                           value={d.dueDate || ''}
                           onChange={async (e) => {
-                            await updateDebtMeta(user.uid, d, { dueDate: e.target.value || null });
-                            pushToast({ message: e.target.value ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                            if (busyDebtId === d.id) return;
+                            setBusyDebtId(d.id);
+                            try {
+                              await updateDebtMeta(user.uid, d, { dueDate: e.target.value || null });
+                              pushToast({ message: e.target.value ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                            } finally {
+                              setBusyDebtId(null);
+                            }
                           }}
-                          className="min-h-[32px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200"
+                          className="min-h-[32px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200 disabled:opacity-50"
                         />
                       </label>
                       <button
                         type="button"
+                        disabled={busyDebtId === d.id}
                         onClick={async () => {
-                          await updateDebtMeta(user.uid, d, {
-                            settleNow: true,
-                            actionLabel: d.direction === 'iOwe' ? 'Settled' : 'Written off',
-                          });
-                          pushToast({
-                            message: d.direction === 'iOwe' ? 'Marked settled' : 'Marked written off',
-                            tone: 'success',
-                          });
+                          if (busyDebtId === d.id) return;
+                          setBusyDebtId(d.id);
+                          try {
+                            await updateDebtMeta(user.uid, d, {
+                              settleNow: true,
+                              actionLabel: d.direction === 'iOwe' ? 'Settled' : 'Written off',
+                            });
+                            pushToast({
+                              message: d.direction === 'iOwe' ? 'Marked settled' : 'Marked written off',
+                              tone: 'success',
+                            });
+                          } finally {
+                            setBusyDebtId(null);
+                          }
                         }}
-                        className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        className="min-h-[32px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 inline-flex items-center gap-1.5"
                       >
-                        {d.direction === 'iOwe' ? 'Settle' : 'Write off'}
+                        {busyDebtId === d.id && <Loader2 className="w-3 h-3 animate-spin" />}
+                        {busyDebtId === d.id
+                          ? 'Updating...'
+                          : d.direction === 'iOwe'
+                            ? 'Settle'
+                            : 'Write off'}
                       </button>
                     </div>
                   )}
@@ -448,30 +471,43 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
             {refCount === 0 && (
               <button
                 type="button"
-                disabled={saving}
+                disabled={busyAction !== null}
                 onClick={() => void handleDeletePerson()}
                 aria-label="Delete person"
-                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
+                {busyAction === 'delete' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
               </button>
             )}
             <button
               type="button"
-              disabled={saving}
+              disabled={busyAction !== null}
               onClick={() => void handleToggleArchive()}
-              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              {person.archived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
-              {person.archived ? 'Restore' : 'Archive'}
+              {busyAction === 'archive' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : person.archived ? (
+                <ArchiveRestore className="w-4 h-4" />
+              ) : (
+                <Archive className="w-4 h-4" />
+              )}
+              {busyAction === 'archive'
+                ? person.archived
+                  ? 'Restoring...'
+                  : 'Archiving...'
+                : person.archived
+                  ? 'Restore'
+                  : 'Archive'}
             </button>
             <button
               type="submit"
               form="edit-person-form"
-              disabled={saving || !editName.trim()}
-              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+              disabled={busyAction !== null || !editName.trim()}
+              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
-              {saving ? 'Saving...' : 'Save'}
+              {busyAction === 'save' && <Loader2 className="w-4 h-4 animate-spin" />}
+              {busyAction === 'save' ? 'Saving...' : 'Save'}
             </button>
           </div>
         }

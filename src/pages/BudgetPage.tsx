@@ -3,44 +3,54 @@ import { Link } from 'react-router-dom';
 import {
   AlertCircle,
   AlertTriangle,
+  Bell,
   CalendarPlus,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Loader2,
+  Pause,
   Pencil,
+  Play,
   Plus,
+  Repeat,
+  SkipForward,
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import {
-  buildNextMonthBudgetDraft,
   computeBudgetProgress,
   computeCategoryLimitProgress,
   computeTransactionChargesSummary,
   formatMoney,
   formatMonthLabel,
   getDateKey,
+  getUpcomingRecurringReminders,
+  parseDecimalInput,
   shiftMonth,
+  truncateTo2Decimals,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { BudgetCategory, BudgetItem, Debt } from '@shared/schemas';
+import type {
+  BudgetCategory,
+  BudgetItem,
+  Debt,
+  RecurringFrequency,
+  RecurringTransaction,
+  TransactionType,
+} from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { CompactAiInsights } from '../components/CompactAiInsights';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { db } from '../lib/firebase';
-import {
-  commitMonthBudgetDraft,
-  deleteBudgetItem,
-  saveBudgetItem,
-  updateCategoryLimit,
-  updateDebtMeta,
-} from '../lib/maliData';
+import { updateDebtMeta } from '../lib/maliData';
+import { useBudgetStore } from '../store/budgetStore';
 import { useUiStore } from '../store/uiStore';
 
-type TabKey = BudgetCategory | 'income';
+type TabKey = BudgetCategory | 'income' | 'recurring';
 
 const BUDGET_CATEGORIES: BudgetCategory[] = [
   'necessities',
@@ -59,6 +69,22 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'investments', label: strings.budget.categories.investments },
   { key: 'savings', label: strings.budget.categories.savings },
   { key: 'income', label: strings.budget.categories.income },
+  { key: 'recurring', label: 'Scheduled' },
+];
+
+const SCHEDULE_FREQUENCIES: Array<{ value: RecurringFrequency; label: string }> = [
+  { value: 'weekly', label: 'Weekly' },
+  { value: 'monthly', label: 'Monthly' },
+  { value: 'biweekly', label: 'Every 2 weeks' },
+  { value: 'yearly', label: 'Yearly' },
+];
+
+const REMINDER_LEAD_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 0, label: 'On due date' },
+  { value: 1, label: '1 day before' },
+  { value: 2, label: '2 days before' },
+  { value: 3, label: '3 days before' },
+  { value: 7, label: '1 week before' },
 ];
 
 export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
@@ -72,12 +98,39 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     incomeStreams,
     incomeSources,
     businesses,
+    accounts,
+    people,
+    tasks,
+    recurringTransactions,
   } = data;
   const activeMonth = useUiStore((s) => s.activeMonth);
   const setActiveMonth = useUiStore((s) => s.setActiveMonth);
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
+
+  const creatingBudgetItem = useBudgetStore((s) => s.creatingBudgetItem);
+  const savingBudgetItem = useBudgetStore((s) => s.savingBudgetItem);
+  const deletingBudgetItemId = useBudgetStore((s) => s.deletingBudgetItemId);
+  const savingCategoryLimit = useBudgetStore((s) => s.savingCategoryLimit);
+  const loadingMonthDraft = useBudgetStore((s) => s.loadingMonthDraft);
+  const confirmingMonthDraft = useBudgetStore((s) => s.confirmingMonthDraft);
+  const savingSchedule = useBudgetStore((s) => s.savingSchedule);
+  const busyRecurringId = useBudgetStore((s) => s.busyRecurringId);
+  const busyRecurringAction = useBudgetStore((s) => s.busyRecurringAction);
+
+  const createBudgetItem = useBudgetStore((s) => s.createBudgetItem);
+  const updateBudgetItem = useBudgetStore((s) => s.updateBudgetItem);
+  const removeBudgetItem = useBudgetStore((s) => s.removeBudgetItem);
+  const setCategoryLimit = useBudgetStore((s) => s.setCategoryLimit);
+  const prepareMonthDraft = useBudgetStore((s) => s.prepareMonthDraft);
+  const confirmMonthDraft = useBudgetStore((s) => s.confirmMonthDraft);
+  const saveSchedule = useBudgetStore((s) => s.saveSchedule);
+  const deleteSchedule = useBudgetStore((s) => s.deleteSchedule);
+  const postScheduleNow = useBudgetStore((s) => s.postScheduleNow);
+  const skipScheduleNext = useBudgetStore((s) => s.skipScheduleNext);
+  const toggleScheduleActive = useBudgetStore((s) => s.toggleScheduleActive);
+  const toggleScheduleAutoPost = useBudgetStore((s) => s.toggleScheduleAutoPost);
 
   const currency = profile?.currency || 'RWF';
   const [tab, setTab] = useState<TabKey>('necessities');
@@ -86,8 +139,8 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const [editItemTitle, setEditItemTitle] = useState('');
   const [editItemPlanned, setEditItemPlanned] = useState('');
   const [editItemBizId, setEditItemBizId] = useState('');
-  const [savingItem, setSavingItem] = useState(false);
   const [expandedDebtId, setExpandedDebtId] = useState<string | null>(null);
+  const [busyDebtId, setBusyDebtId] = useState<string | null>(null);
   const [showAllLimits, setShowAllLimits] = useState(false);
 
   const [newItemOpen, setNewItemOpen] = useState(false);
@@ -97,11 +150,29 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
   const [limitSheetCat, setLimitSheetCat] = useState<BudgetCategory | null>(null);
   const [limitInput, setLimitInput] = useState('');
-  const [savingLimit, setSavingLimit] = useState(false);
+  const [limitAction, setLimitAction] = useState<'save' | 'clear' | null>(null);
 
   const [copySheetOpen, setCopySheetOpen] = useState(false);
   const [copyDraft, setCopyDraft] = useState<Array<Omit<BudgetItem, 'createdAt' | 'updatedAt'>>>([]);
-  const [copying, setCopying] = useState(false);
+
+  // Scheduled recurring transactions state
+  const [freqFilter, setFreqFilter] = useState<'all' | RecurringFrequency>('all');
+  const [scheduleSheetOpen, setScheduleSheetOpen] = useState(false);
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
+  const [schedTitle, setSchedTitle] = useState('');
+  const [schedType, setSchedType] = useState<TransactionType>('expense');
+  const [schedAmount, setSchedAmount] = useState('');
+  const [schedCharge, setSchedCharge] = useState('');
+  const [schedFreq, setSchedFreq] = useState<RecurringFrequency>('monthly');
+  const [schedNextDueDate, setSchedNextDueDate] = useState(getDateKey());
+  const [schedReminderDays, setSchedReminderDays] = useState<number>(2);
+  const [schedAutoPost, setSchedAutoPost] = useState(true);
+  const [schedAccountId, setSchedAccountId] = useState('');
+  const [schedToAccountId, setSchedToAccountId] = useState('');
+  const [schedBudgetItemId, setSchedBudgetItemId] = useState('');
+  const [schedPersonId, setSchedPersonId] = useState('');
+  const [schedBusinessId, setSchedBusinessId] = useState('');
+  const [schedNote, setSchedNote] = useState('');
 
   const filteredItems = useMemo(
     () => budgetItems.filter((b) => b.category === tab),
@@ -155,7 +226,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     );
   }, [activeMonth, budgetItems, categoryLimits, transactions]);
 
-  const activeCategoryStat = tab !== 'income' ? categoryStats[tab] : null;
+  const activeCategoryStat = tab !== 'income' && tab !== 'recurring' ? categoryStats[tab] : null;
   const categoriesWithWarningsCount = useMemo(
     () =>
       BUDGET_CATEGORIES.filter((cat) => {
@@ -165,6 +236,24 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     [categoryStats],
   );
 
+  const upcomingReminders = useMemo(
+    () => getUpcomingRecurringReminders(recurringTransactions, getDateKey(), 2),
+    [recurringTransactions],
+  );
+  const urgentRecurringCount = useMemo(
+    () => upcomingReminders.filter((r) => r.urgency === 'overdue' || r.urgency === 'due_today').length,
+    [upcomingReminders],
+  );
+  const filteredRecurring = useMemo(
+    () =>
+      [...recurringTransactions]
+        .filter((r) => (freqFilter === 'all' ? true : r.frequency === freqFilter))
+        .sort((a, b) => Number(b.active) - Number(a.active) || a.nextDueDate.localeCompare(b.nextDueDate)),
+    [recurringTransactions, freqFilter],
+  );
+
+  const activeAccounts = useMemo(() => accounts.filter((a) => !a.archived), [accounts]);
+
   const monthChargesSummary = useMemo(
     () =>
       computeTransactionChargesSummary(
@@ -173,6 +262,101 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
       ),
     [transactions, activeMonth],
   );
+
+  const resetScheduleForm = () => {
+    const firstAcc = activeAccounts[0] || accounts[0];
+    const secondAcc = activeAccounts.find((a) => a.id !== firstAcc?.id) || activeAccounts[1] || firstAcc;
+    setEditingScheduleId(null);
+    setSchedTitle('');
+    setSchedType('expense');
+    setSchedAmount('');
+    setSchedCharge('');
+    setSchedFreq('monthly');
+    setSchedNextDueDate(getDateKey());
+    setSchedReminderDays(2);
+    setSchedAutoPost(true);
+    setSchedAccountId(firstAcc?.id || '');
+    setSchedToAccountId(secondAcc?.id || firstAcc?.id || '');
+    setSchedBudgetItemId('');
+    setSchedPersonId('');
+    setSchedBusinessId('');
+    setSchedNote('');
+  };
+
+  const openNewScheduleSheet = (presetFreq: RecurringFrequency = 'monthly') => {
+    resetScheduleForm();
+    setSchedFreq(presetFreq);
+    setScheduleSheetOpen(true);
+  };
+
+  const openEditScheduleSheet = (rec: RecurringTransaction) => {
+    setEditingScheduleId(rec.id);
+    setSchedTitle(rec.title);
+    setSchedType(rec.type);
+    setSchedAmount(String(rec.amount));
+    setSchedCharge(rec.chargeAmount ? String(rec.chargeAmount) : '');
+    setSchedFreq(rec.frequency);
+    setSchedNextDueDate(rec.nextDueDate);
+    setSchedReminderDays(rec.reminderDaysBefore ?? 2);
+    setSchedAutoPost(rec.autoPost);
+    setSchedAccountId(rec.accountId || activeAccounts[0]?.id || '');
+    setSchedToAccountId(rec.toAccountId || activeAccounts[1]?.id || activeAccounts[0]?.id || '');
+    setSchedBudgetItemId(rec.budgetItemId || '');
+    setSchedPersonId(rec.personId || '');
+    setSchedBusinessId(rec.businessId || '');
+    setSchedNote(rec.note || '');
+    setScheduleSheetOpen(true);
+  };
+
+  const handleSaveSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !schedTitle.trim() || !schedAccountId) return;
+    const amt = parseDecimalInput(schedAmount);
+    if (amt <= 0) return;
+    const chg = parseDecimalInput(schedCharge);
+    const existing = editingScheduleId
+      ? recurringTransactions.find((r) => r.id === editingScheduleId)
+      : undefined;
+
+    await saveSchedule(user.uid, {
+      id: editingScheduleId || undefined,
+      title: schedTitle.trim(),
+      type: schedType,
+      amount: amt,
+      accountId: schedAccountId,
+      toAccountId: schedType === 'transfer' ? schedToAccountId : undefined,
+      budgetItemId:
+        schedType === 'expense' || schedType === 'business_investment'
+          ? schedBudgetItemId || undefined
+          : undefined,
+      personId:
+        schedType === 'debt_borrowed' ||
+        schedType === 'debt_payment' ||
+        schedType === 'lent' ||
+        schedType === 'lent_repayment'
+          ? schedPersonId || undefined
+          : undefined,
+      businessId:
+        schedType === 'business_investment' || schedType === 'business_draw'
+          ? schedBusinessId || undefined
+          : undefined,
+      note: schedNote.trim() || undefined,
+      chargeAmount: chg > 0 ? chg : undefined,
+      frequency: schedFreq,
+      nextDueDate: schedNextDueDate,
+      reminderDaysBefore: schedReminderDays,
+      autoPost: schedAutoPost,
+      active: existing ? existing.active : true,
+    });
+    const savedLabel = schedTitle.trim();
+    const isEdit = Boolean(editingScheduleId);
+    resetScheduleForm();
+    setScheduleSheetOpen(false);
+    pushToast({
+      message: isEdit ? `Updated schedule: ${savedLabel}` : `Scheduled ${savedLabel} (${schedFreq})`,
+      tone: 'success',
+    });
+  };
 
   const openLimitEditor = (cat: BudgetCategory) => {
     const existing = categoryLimits[cat];
@@ -184,40 +368,44 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const handleSaveCategoryLimit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !limitSheetCat) return;
-    const parsed = parseInt(limitInput.trim() || '0', 10);
-    setSavingLimit(true);
+    const cat = limitSheetCat;
+    const parsed = parseDecimalInput(limitInput);
+    setLimitAction('save');
     try {
-      await updateCategoryLimit(
+      await setCategoryLimit(
         user.uid,
         activeMonth,
-        limitSheetCat,
-        !Number.isNaN(parsed) && parsed > 0 ? parsed : null,
+        cat,
+        parsed > 0 ? parsed : null,
       );
       pushToast({
         message:
-          !Number.isNaN(parsed) && parsed > 0
-            ? `${strings.budget.categories[limitSheetCat]} limit saved`
-            : `${strings.budget.categories[limitSheetCat]} limit cleared`,
+          parsed > 0
+            ? `${strings.budget.categories[cat]} limit saved`
+            : `${strings.budget.categories[cat]} limit cleared`,
         tone: 'success',
       });
+      setLimitInput('');
       setLimitSheetCat(null);
     } finally {
-      setSavingLimit(false);
+      setLimitAction(null);
     }
   };
 
   const handleClearCategoryLimit = async () => {
     if (!user || !limitSheetCat) return;
-    setSavingLimit(true);
+    const cat = limitSheetCat;
+    setLimitAction('clear');
     try {
-      await updateCategoryLimit(user.uid, activeMonth, limitSheetCat, null);
+      await setCategoryLimit(user.uid, activeMonth, cat, null);
       pushToast({
-        message: `${strings.budget.categories[limitSheetCat]} limit cleared`,
+        message: `${strings.budget.categories[cat]} limit cleared`,
         tone: 'neutral',
       });
+      setLimitInput('');
       setLimitSheetCat(null);
     } finally {
-      setSavingLimit(false);
+      setLimitAction(null);
     }
   };
 
@@ -232,7 +420,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
       ),
     );
     const prevItems = prevSnap.docs.map((d) => d.data() as BudgetItem);
-    const draft = buildNextMonthBudgetDraft({
+    const draft = prepareMonthDraft({
       ownerId: user.uid,
       fromMonth: prevMonth,
       toMonth: activeMonth,
@@ -246,29 +434,26 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
   const handleConfirmNewMonth = async () => {
     if (!user) return;
-    setCopying(true);
-    try {
-      await commitMonthBudgetDraft(user.uid, activeMonth, copyDraft);
-      setCopySheetOpen(false);
-      pushToast({ message: `Created budget for ${formatMonthLabel(activeMonth)}`, tone: 'success' });
-    } finally {
-      setCopying(false);
-    }
+    await confirmMonthDraft(user.uid, activeMonth, copyDraft);
+    setCopyDraft([]);
+    setCopySheetOpen(false);
+    pushToast({ message: `Created budget for ${formatMonthLabel(activeMonth)}`, tone: 'success' });
   };
 
   const handleCreateBudgetItem = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || tab === 'income' || !itemTitle.trim()) return;
-    await saveBudgetItem(user.uid, {
+    if (!user || tab === 'income' || tab === 'recurring' || !itemTitle.trim()) return;
+    await createBudgetItem(user.uid, {
       month: activeMonth,
       category: tab,
       title: itemTitle.trim(),
-      plannedAmount: Math.max(0, parseInt(itemPlanned || '0', 10) || 0),
+      plannedAmount: parseDecimalInput(itemPlanned),
       businessId: tab === 'investments' && itemBizId ? itemBizId : undefined,
       sortOrder: budgetItems.length,
     });
     setItemTitle('');
     setItemPlanned('');
+    setItemBizId('');
     setNewItemOpen(false);
     pushToast({ message: 'Budget item saved', tone: 'success' });
   };
@@ -284,31 +469,28 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const handleSaveSelectedItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !selectedItem || !editItemTitle.trim()) return;
-    setSavingItem(true);
-    try {
-      const updated = await saveBudgetItem(user.uid, {
-        id: selectedItem.id,
-        month: selectedItem.month,
-        category: selectedItem.category,
-        title: editItemTitle.trim(),
-        plannedAmount: Math.max(0, parseInt(editItemPlanned || '0', 10) || 0),
-        spentAmount: selectedItem.spentAmount,
-        personId: selectedItem.personId,
-        businessId: selectedItem.category === 'investments' && editItemBizId ? editItemBizId : undefined,
-        debtId: selectedItem.debtId,
-        carriedFromMonth: selectedItem.carriedFromMonth,
-        sortOrder: selectedItem.sortOrder,
-      });
-      setSelectedItem(updated);
-      setEditingItem(false);
-      pushToast({ message: 'Budget item updated', tone: 'success' });
-    } finally {
-      setSavingItem(false);
-    }
+    const updated = await updateBudgetItem(user.uid, {
+      id: selectedItem.id,
+      month: selectedItem.month,
+      category: selectedItem.category,
+      title: editItemTitle.trim(),
+      plannedAmount: parseDecimalInput(editItemPlanned),
+      spentAmount: selectedItem.spentAmount,
+      personId: selectedItem.personId,
+      businessId: selectedItem.category === 'investments' && editItemBizId ? editItemBizId : undefined,
+      debtId: selectedItem.debtId,
+      sortOrder: selectedItem.sortOrder,
+    });
+    setSelectedItem(updated);
+    setEditItemTitle('');
+    setEditItemPlanned('');
+    setEditItemBizId('');
+    setEditingItem(false);
+    pushToast({ message: 'Budget item updated', tone: 'success' });
   };
 
   const renderCategoryLimitCard = () => {
-    if (tab === 'income' || !activeCategoryStat) return null;
+    if (tab === 'income' || tab === 'recurring' || !activeCategoryStat) return null;
     const { spent, planned, progress } = activeCategoryStat;
     const hasLimit = progress.level !== 'none';
 
@@ -521,7 +703,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         {list.map((d: Debt) => {
           const expanded = expandedDebtId === d.id;
           const history = transactions.filter((t) => t.debtId === d.id);
-          const pct = d.principalTotal > 0 ? Math.min(100, Math.round((d.paidTotal / d.principalTotal) * 100)) : 100;
+          const pct = d.principalTotal > 0 ? Math.min(100, truncateTo2Decimals((d.paidTotal / d.principalTotal) * 100)) : 100;
           const isOverdue = d.status === 'open' && Boolean(d.dueDate && d.dueDate < today);
           const isDueSoon = d.status === 'open' && !isOverdue && Boolean(d.dueDate && d.dueDate <= in3Days);
 
@@ -645,29 +827,47 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                         <span>Due date</span>
                         <input
                           type="date"
+                          disabled={busyDebtId === d.id}
                           value={d.dueDate || ''}
                           onChange={async (e) => {
-                            await updateDebtMeta(user.uid, d, { dueDate: e.target.value || null });
-                            pushToast({ message: e.target.value ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                            const nextVal = e.target.value || null;
+                            setBusyDebtId(d.id);
+                            try {
+                              await updateDebtMeta(user.uid, d, { dueDate: nextVal });
+                              pushToast({ message: nextVal ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                            } finally {
+                              setBusyDebtId(null);
+                            }
                           }}
-                          className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200"
+                          className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200 disabled:opacity-50"
                         />
                       </label>
                       <button
                         type="button"
+                        disabled={busyDebtId === d.id}
                         onClick={async () => {
-                          await updateDebtMeta(user.uid, d, {
-                            settleNow: true,
-                            actionLabel: direction === 'iOwe' ? 'Settled' : 'Written off',
-                          });
-                          pushToast({
-                            message: direction === 'iOwe' ? 'Debt marked settled' : 'Receivable written off',
-                            tone: 'success',
-                          });
+                          setBusyDebtId(d.id);
+                          try {
+                            await updateDebtMeta(user.uid, d, {
+                              settleNow: true,
+                              actionLabel: direction === 'iOwe' ? 'Settled' : 'Written off',
+                            });
+                            pushToast({
+                              message: direction === 'iOwe' ? 'Debt marked settled' : 'Receivable written off',
+                              tone: 'success',
+                            });
+                          } finally {
+                            setBusyDebtId(null);
+                          }
                         }}
-                        className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+                        className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-50"
                       >
-                        {direction === 'iOwe' ? 'Mark settled' : 'Write off'}
+                        {busyDebtId === d.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {busyDebtId === d.id
+                          ? 'Updating...'
+                          : direction === 'iOwe'
+                            ? 'Mark settled'
+                            : 'Write off'}
                       </button>
                     </div>
                   )}
@@ -717,7 +917,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               .reduce((acc, t) => acc + t.amount, 0);
             const diff = actual - stream.expectedAmount;
             const pct =
-              stream.expectedAmount > 0 ? Math.min(100, Math.round((actual / stream.expectedAmount) * 100)) : 0;
+              stream.expectedAmount > 0 ? Math.min(100, truncateTo2Decimals((actual / stream.expectedAmount) * 100)) : 0;
             const sources = incomeSources.filter((s) => s.streamId === stream.id);
 
             return (
@@ -768,6 +968,307 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     );
   };
 
+  const renderRecurringTab = () => {
+    const monthlyCount = recurringTransactions.filter((r) => r.active && r.frequency === 'monthly').length;
+    const weeklyCount = recurringTransactions.filter(
+      (r) => r.active && (r.frequency === 'weekly' || r.frequency === 'biweekly'),
+    ).length;
+
+    return (
+      <div className="space-y-4">
+        {/* Upcoming & Due Automated Reminders */}
+        {upcomingReminders.length > 0 && (
+          <div className="rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/60 p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                <Bell className="w-3.5 h-3.5" />
+                Upcoming &amp; due reminders ({upcomingReminders.length})
+              </div>
+              <span className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                Auto-reminders active
+              </span>
+            </div>
+            <div className="space-y-2">
+              {upcomingReminders.map((rem) => {
+                const rec = rem.recurring;
+                const isRowBusy = busyRecurringId === rec.id;
+                const badgeText =
+                  rem.urgency === 'overdue'
+                    ? `${Math.abs(rem.daysUntilDue)}d overdue`
+                    : rem.urgency === 'due_today'
+                      ? 'Due today'
+                      : rem.daysUntilDue === 1
+                        ? 'Due tomorrow'
+                        : `In ${rem.daysUntilDue} days`;
+                const badgeTone =
+                  rem.urgency === 'overdue'
+                    ? 'text-red-700 dark:text-red-400'
+                    : rem.urgency === 'due_today'
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : 'text-[#0D7A5F] dark:text-emerald-400';
+
+                return (
+                  <div
+                    key={rec.id}
+                    className="rounded-xl bg-white dark:bg-[#131922] border border-amber-200/70 dark:border-slate-800 px-3 py-2.5 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {rec.title}
+                        </span>
+                        <span className={`text-[11px] font-semibold ${badgeTone}`}>{badgeText}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-money mt-0.5">
+                        {formatMoney(rec.amount, currency, { withSymbol: true })} · {rec.frequency} · {rec.nextDueDate}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 shrink-0 min-w-[136px]">
+                      <button
+                        type="button"
+                        disabled={isRowBusy}
+                        onClick={async () => {
+                          if (!user) return;
+                          await postScheduleNow(user.uid, rec, debts, tasks, currency);
+                          pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
+                        }}
+                        className="min-h-[34px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                      >
+                        {isRowBusy && busyRecurringAction === 'post' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Play className="w-3 h-3" />
+                        )}
+                        {isRowBusy && busyRecurringAction === 'post' ? 'Posting...' : 'Post'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRowBusy}
+                        onClick={async () => {
+                          if (!user) return;
+                          const nextDue = await skipScheduleNext(user.uid, rec);
+                          if (nextDue) pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
+                        }}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                      >
+                        {isRowBusy && busyRecurringAction === 'skip' ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <SkipForward className="w-3 h-3" />
+                        )}
+                        Skip
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Frequency Filter + Summary */}
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto">
+            {(
+              [
+                { key: 'all', label: `All (${recurringTransactions.length})` },
+                { key: 'monthly', label: `Monthly (${monthlyCount})` },
+                { key: 'weekly', label: `Weekly (${recurringTransactions.filter((r) => r.frequency === 'weekly').length})` },
+                { key: 'biweekly', label: `2 wks (${recurringTransactions.filter((r) => r.frequency === 'biweekly').length})` },
+                { key: 'yearly', label: 'Yearly' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.key}
+                type="button"
+                onClick={() => setFreqFilter(f.key)}
+                className={`min-h-[36px] px-3 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                  freqFilter === f.key
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                    : 'bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+          {weeklyCount + monthlyCount > 0 && (
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              {monthlyCount} monthly · {weeklyCount} weekly/2wk active
+            </span>
+          )}
+        </div>
+
+        {/* Scheduled List */}
+        {filteredRecurring.length === 0 ? (
+          <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center space-y-3">
+            <Repeat className="w-6 h-6 text-[#0D7A5F] mx-auto" />
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              No {freqFilter === 'all' ? 'scheduled recurring transactions' : `${freqFilter} schedules`} yet.
+            </p>
+            <div className="grid grid-cols-2 gap-2 max-w-xs mx-auto">
+              <button
+                type="button"
+                onClick={() => openNewScheduleSheet('monthly')}
+                className="min-h-[44px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
+              >
+                + Monthly schedule
+              </button>
+              <button
+                type="button"
+                onClick={() => openNewScheduleSheet('weekly')}
+                className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+              >
+                + Weekly schedule
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {filteredRecurring.map((rec) => {
+              const isRowBusy = busyRecurringId === rec.id;
+              const accName = accounts.find((a) => a.id === rec.accountId)?.name || 'Wallet';
+              const leadDays = rec.reminderDaysBefore ?? 2;
+              return (
+                <div
+                  key={rec.id}
+                  className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-4 space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {rec.title}
+                        </span>
+                        <span
+                          className={`text-[11px] font-medium ${
+                            rec.active
+                              ? 'text-[#0D7A5F] dark:text-emerald-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          · {rec.frequency} · {rec.active ? (rec.autoPost ? 'Auto-post' : 'Remind & prompt') : 'Paused'}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-money">
+                        {formatMoney(rec.amount, currency, { withSymbol: true })}
+                        {rec.chargeAmount && rec.chargeAmount > 0 ? ` (+${formatMoney(rec.chargeAmount, currency, { compact: true })} fee)` : ''}
+                        {' · '}
+                        {accName} · Next due {rec.nextDueDate}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500">
+                        {strings.add.types[rec.type]} · Reminder {leadDays === 0 ? 'on due date' : `${leadDays}d before`}
+                        {rec.lastProcessedDate ? ` · Last posted ${rec.lastProcessedDate}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      onClick={() => openEditScheduleSheet(rec)}
+                      aria-label={`Edit ${rec.title}`}
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0 disabled:opacity-50"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-5 gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      onClick={async () => {
+                        if (!user) return;
+                        await postScheduleNow(user.uid, rec, debts, tasks, currency);
+                        pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
+                      }}
+                      className="min-h-[36px] rounded-xl bg-[#0D7A5F] text-white text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                    >
+                      {isRowBusy && busyRecurringAction === 'post' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Play className="w-3 h-3" />
+                      )}
+                      Post
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      onClick={async () => {
+                        if (!user) return;
+                        const nextDue = await skipScheduleNext(user.uid, rec);
+                        if (nextDue) pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
+                      }}
+                      className="min-h-[36px] rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                    >
+                      {isRowBusy && busyRecurringAction === 'skip' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <SkipForward className="w-3 h-3" />
+                      )}
+                      Skip
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      onClick={async () => {
+                        if (!user) return;
+                        const nextAuto = await toggleScheduleAutoPost(user.uid, rec);
+                        pushToast({
+                          message: nextAuto ? 'Auto-post enabled' : 'Switched to manual prompt',
+                          tone: 'neutral',
+                        });
+                      }}
+                      className="min-h-[36px] rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                    >
+                      {isRowBusy && busyRecurringAction === 'auto' && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {rec.autoPost ? 'Auto' : 'Manual'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      onClick={async () => {
+                        if (!user) return;
+                        const nextActive = await toggleScheduleActive(user.uid, rec);
+                        pushToast({ message: nextActive ? 'Schedule resumed' : 'Schedule paused', tone: 'neutral' });
+                      }}
+                      className="min-h-[36px] rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                    >
+                      {isRowBusy && busyRecurringAction === 'toggle' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : rec.active ? (
+                        <Pause className="w-3 h-3" />
+                      ) : (
+                        <Play className="w-3 h-3" />
+                      )}
+                      {rec.active ? 'Pause' : 'Resume'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      aria-label="Delete schedule"
+                      onClick={async () => {
+                        if (!user) return;
+                        await deleteSchedule(user.uid, rec.id);
+                        pushToast({ message: `Deleted ${rec.title}`, tone: 'neutral' });
+                      }}
+                      className="min-h-[36px] rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-[11px] font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                    >
+                      {isRowBusy && busyRecurringAction === 'delete' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Month Switcher & Actions */}
@@ -794,7 +1295,11 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           </button>
         </div>
 
-        <div className={`grid gap-2 flex-1 sm:flex-initial ${tab !== 'income' ? 'grid-cols-3' : 'grid-cols-2'}`}>
+        <div
+          className={`grid gap-2 flex-1 sm:flex-initial ${
+            tab === 'recurring' ? 'grid-cols-2' : tab !== 'income' ? 'grid-cols-3' : 'grid-cols-2'
+          }`}
+        >
           <button
             type="button"
             onClick={() => setShowAllLimits((v) => !v)}
@@ -810,23 +1315,41 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => void openStartMonth()}
-            className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-          >
-            <CalendarPlus className="w-4 h-4 text-[#0D7A5F]" />
-            {strings.budget.startNewMonth}
-          </button>
-          {tab !== 'income' && (
+          {tab !== 'recurring' && (
             <button
               type="button"
-              onClick={() => setNewItemOpen(true)}
+              disabled={loadingMonthDraft}
+              onClick={() => void openStartMonth()}
+              className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+            >
+              {loadingMonthDraft ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[#0D7A5F]" />
+              ) : (
+                <CalendarPlus className="w-4 h-4 text-[#0D7A5F]" />
+              )}
+              {loadingMonthDraft ? 'Loading...' : strings.budget.startNewMonth}
+            </button>
+          )}
+          {tab === 'recurring' ? (
+            <button
+              type="button"
+              onClick={() => openNewScheduleSheet('monthly')}
               className="min-h-[42px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
-              {strings.budget.addItem}
+              New schedule
             </button>
+          ) : (
+            tab !== 'income' && (
+              <button
+                type="button"
+                onClick={() => setNewItemOpen(true)}
+                className="min-h-[42px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                {strings.budget.addItem}
+              </button>
+            )
           )}
         </div>
       </div>
@@ -835,11 +1358,27 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
       <CompactAiInsights data={data} activeMonth={activeMonth} />
 
+      {/* Due/Upcoming Recurring Reminder Banner when browsing other Budget tabs */}
+      {tab !== 'recurring' && urgentRecurringCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setTab('recurring')}
+          className="w-full rounded-xl bg-amber-50/80 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/60 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-left hover:bg-amber-100/70 dark:hover:bg-amber-950/40 transition-colors"
+        >
+          <span className="inline-flex items-center gap-2 font-medium text-amber-900 dark:text-amber-200 truncate">
+            <Bell className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            {urgentRecurringCount} scheduled {urgentRecurringCount === 1 ? 'transaction is' : 'transactions are'} due now
+          </span>
+          <span className="font-semibold text-[#0D7A5F] dark:text-emerald-400 shrink-0">Review →</span>
+        </button>
+      )}
+
       {/* Category Segmented Tabs (borderless, no visible scrollbar) */}
       <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-1">
         {TABS.map((t) => {
-          const stat = t.key !== 'income' ? categoryStats[t.key] : null;
+          const stat = t.key !== 'income' && t.key !== 'recurring' ? categoryStats[t.key] : null;
           const level = stat?.progress.level;
+          const hasDueRecurring = t.key === 'recurring' && upcomingReminders.length > 0;
           return (
             <button
               key={t.key}
@@ -864,6 +1403,20 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   className={`w-3.5 h-3.5 ${tab === t.key ? 'text-amber-300' : 'text-amber-500'}`}
                 />
               )}
+              {hasDueRecurring && (
+                <Bell
+                  aria-label="Upcoming scheduled reminders"
+                  className={`w-3.5 h-3.5 ${
+                    urgentRecurringCount > 0
+                      ? tab === t.key
+                        ? 'text-amber-300'
+                        : 'text-amber-500'
+                      : tab === t.key
+                        ? 'text-emerald-300'
+                        : 'text-[#0D7A5F]'
+                  }`}
+                />
+              )}
             </button>
           );
         })}
@@ -879,6 +1432,8 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         renderDebtSection('theyOwe')
       ) : tab === 'income' ? (
         renderIncomeTab()
+      ) : tab === 'recurring' ? (
+        renderRecurringTab()
       ) : filteredItems.length === 0 ? (
         <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
           <p className="text-sm text-slate-500 dark:text-slate-400">
@@ -894,10 +1449,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             </button>
             <button
               type="button"
+              disabled={loadingMonthDraft}
               onClick={() => void openStartMonth()}
-              className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium"
+              className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
             >
-              Copy previous
+              {loadingMonthDraft && <Loader2 className="w-4 h-4 animate-spin" />}
+              {loadingMonthDraft ? 'Loading...' : 'Copy previous'}
             </button>
           </div>
         </div>
@@ -995,8 +1552,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </div>
               <input
                 type="number"
-                inputMode="numeric"
+                inputMode="decimal"
                 min={0}
+                step="0.01"
                 value={limitInput}
                 onChange={(e) => setLimitInput(e.target.value)}
                 placeholder="150000"
@@ -1011,19 +1569,21 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               {categoryLimits[limitSheetCat] !== undefined && (
                 <button
                   type="button"
-                  disabled={savingLimit}
+                  disabled={savingCategoryLimit}
                   onClick={() => void handleClearCategoryLimit()}
-                  className="flex-1 min-h-[46px] px-4 rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-sm font-medium"
+                  className="flex-1 min-h-[46px] px-4 rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 text-sm font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
-                  Remove
+                  {savingCategoryLimit && limitAction === 'clear' && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {savingCategoryLimit && limitAction === 'clear' ? 'Removing...' : 'Remove'}
                 </button>
               )}
               <button
                 type="submit"
-                disabled={savingLimit}
-                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-60"
+                disabled={savingCategoryLimit}
+                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
               >
-                {savingLimit ? 'Saving...' : 'Save limit'}
+                {savingCategoryLimit && limitAction === 'save' && <Loader2 className="w-4 h-4 animate-spin" />}
+                {savingCategoryLimit && limitAction === 'save' ? 'Saving...' : 'Save limit'}
               </button>
             </div>
           </form>
@@ -1044,34 +1604,41 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={savingBudgetItem}
                 onClick={() => setEditingItem(false)}
-                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium"
+                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 form="edit-budget-item-form"
-                disabled={savingItem || !editItemTitle.trim()}
-                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+                disabled={savingBudgetItem || !editItemTitle.trim()}
+                className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
-                {savingItem ? 'Saving...' : 'Save changes'}
+                {savingBudgetItem && <Loader2 className="w-4 h-4 animate-spin" />}
+                {savingBudgetItem ? 'Saving...' : 'Save changes'}
               </button>
             </div>
           ) : (
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={deletingBudgetItemId === selectedItem.id}
                 onClick={async () => {
                   if (!user) return;
-                  await deleteBudgetItem(user.uid, selectedItem.month, selectedItem.id);
+                  await removeBudgetItem(user.uid, selectedItem.month, selectedItem.id);
                   setSelectedItem(null);
                   pushToast({ message: 'Budget item deleted (logged)', tone: 'neutral' });
                 }}
                 aria-label="Delete item"
-                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
+                {deletingBudgetItemId === selectedItem.id ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
               </button>
               <button
                 type="button"
@@ -1117,7 +1684,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount ({currency})</label>
                 <input
                   type="number"
-                  inputMode="numeric"
+                  inputMode="decimal"
+                  min={0}
+                  step="0.01"
                   required
                   value={editItemPlanned}
                   onChange={(e) => setEditItemPlanned(e.target.value)}
@@ -1197,7 +1766,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount ({currency})</label>
             <input
               type="number"
-              inputMode="numeric"
+              inputMode="decimal"
+              min={0}
+              step="0.01"
               required
               value={itemPlanned}
               onChange={(e) => setItemPlanned(e.target.value)}
@@ -1226,10 +1797,300 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           )}
           <button
             type="submit"
-            className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+            disabled={creatingBudgetItem || !itemTitle.trim()}
+            className="w-full min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
           >
-            Save item
+            {creatingBudgetItem && <Loader2 className="w-4 h-4 animate-spin" />}
+            {creatingBudgetItem ? 'Saving...' : 'Save item'}
           </button>
+        </form>
+      </BottomSheet>
+
+      {/* New / Edit Scheduled Recurring Transaction Sheet */}
+      <BottomSheet
+        open={scheduleSheetOpen}
+        onClose={() => {
+          setScheduleSheetOpen(false);
+          resetScheduleForm();
+        }}
+        title={editingScheduleId ? 'Edit scheduled transaction' : 'New scheduled transaction'}
+        footer={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={savingSchedule}
+              onClick={() => {
+                setScheduleSheetOpen(false);
+                resetScheduleForm();
+              }}
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="schedule-recurring-form"
+              disabled={savingSchedule || !schedTitle.trim() || !schedAccountId || parseDecimalInput(schedAmount) <= 0}
+              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              {savingSchedule && <Loader2 className="w-4 h-4 animate-spin" />}
+              {savingSchedule ? 'Saving...' : editingScheduleId ? 'Save schedule' : 'Create schedule'}
+            </button>
+          </div>
+        }
+      >
+        <form id="schedule-recurring-form" onSubmit={handleSaveSchedule} className="space-y-3.5">
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Schedule title</label>
+            <input
+              type="text"
+              required
+              value={schedTitle}
+              onChange={(e) => setSchedTitle(e.target.value)}
+              placeholder="e.g. Monthly rent, Weekly groceries"
+              className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Type</label>
+              <select
+                value={schedType}
+                onChange={(e) => setSchedType(e.target.value as TransactionType)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                {(Object.keys(strings.add.types) as TransactionType[]).map((tKey) => (
+                  <option key={tKey} value={tKey}>
+                    {strings.add.types[tKey]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Amount ({currency})</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min={0.01}
+                step="0.01"
+                required
+                value={schedAmount}
+                onChange={(e) => setSchedAmount(e.target.value)}
+                placeholder="50000"
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm font-money"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1.5">Repeat frequency</label>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              {SCHEDULE_FREQUENCIES.map((f) => (
+                <button
+                  key={f.value}
+                  type="button"
+                  onClick={() => setSchedFreq(f.value)}
+                  className={`min-h-[38px] rounded-xl border text-xs font-medium ${
+                    schedFreq === f.value
+                      ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Next due date</label>
+              <input
+                type="date"
+                required
+                value={schedNextDueDate}
+                onChange={(e) => setSchedNextDueDate(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Automated reminder</label>
+              <select
+                value={schedReminderDays}
+                onChange={(e) => setSchedReminderDays(Number(e.target.value))}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                {REMINDER_LEAD_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setSchedAutoPost(true)}
+              className={`min-h-[40px] rounded-xl border text-xs font-medium ${
+                schedAutoPost
+                  ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Auto-post on due date
+            </button>
+            <button
+              type="button"
+              onClick={() => setSchedAutoPost(false)}
+              className={`min-h-[40px] rounded-xl border text-xs font-medium ${
+                !schedAutoPost
+                  ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Remind &amp; ask first
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">
+                {schedType === 'transfer' ? 'From wallet' : 'Wallet'}
+              </label>
+              <select
+                required
+                value={schedAccountId}
+                onChange={(e) => setSchedAccountId(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                {(activeAccounts.length > 0 ? activeAccounts : accounts).map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {schedType === 'transfer' ? (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">To wallet</label>
+                <select
+                  value={schedToAccountId}
+                  onChange={(e) => setSchedToAccountId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  {(activeAccounts.length > 0 ? activeAccounts : accounts).map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (schedType === 'expense' || schedType === 'business_investment') ? (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Budget item (optional)</label>
+                <select
+                  value={schedBudgetItemId}
+                  onChange={(e) => setSchedBudgetItemId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  <option value="">Unbudgeted</option>
+                  {budgetItems.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Fee / charge (optional)</label>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  step="0.01"
+                  value={schedCharge}
+                  onChange={(e) => setSchedCharge(e.target.value)}
+                  placeholder="0"
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
+                />
+              </div>
+            )}
+          </div>
+
+          {(schedType === 'debt_borrowed' ||
+            schedType === 'debt_payment' ||
+            schedType === 'lent' ||
+            schedType === 'lent_repayment') && (
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Person (optional)</label>
+              <select
+                value={schedPersonId}
+                onChange={(e) => setSchedPersonId(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="">No person selected</option>
+                {people
+                  .filter((p) => !p.archived)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
+
+          {(schedType === 'business_investment' || schedType === 'business_draw') && businesses.length > 0 && (
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Business (optional)</label>
+              <select
+                value={schedBusinessId}
+                onChange={(e) => setSchedBusinessId(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="">No business</option>
+                {businesses
+                  .filter((b) => !b.archived)
+                  .map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-2">
+            {(schedType === 'transfer' || schedType === 'expense' || schedType === 'business_investment') && (
+              <div>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Fee / charge (optional)</label>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  step="0.01"
+                  value={schedCharge}
+                  onChange={(e) => setSchedCharge(e.target.value)}
+                  placeholder="0"
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs font-money"
+                />
+              </div>
+            )}
+            <div className={schedType === 'transfer' || schedType === 'expense' || schedType === 'business_investment' ? '' : 'col-span-2'}>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Note (optional)</label>
+              <input
+                type="text"
+                value={schedNote}
+                onChange={(e) => setSchedNote(e.target.value)}
+                placeholder="Reminder note..."
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+              />
+            </div>
+          </div>
         </form>
       </BottomSheet>
 
@@ -1241,11 +2102,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         footer={
           <button
             type="button"
-            disabled={copying}
+            disabled={confirmingMonthDraft}
             onClick={handleConfirmNewMonth}
-            className="w-full min-h-[48px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold"
+            className="w-full min-h-[48px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
           >
-            {copying ? 'Creating...' : `Confirm ${copyDraft.length} items`}
+            {confirmingMonthDraft && <Loader2 className="w-4 h-4 animate-spin" />}
+            {confirmingMonthDraft ? 'Creating...' : `Confirm ${copyDraft.length} items`}
           </button>
         }
       >
@@ -1264,11 +2126,13 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </div>
               <input
                 type="number"
-                inputMode="numeric"
+                inputMode="decimal"
+                min={0}
+                step="0.01"
                 value={item.plannedAmount}
                 onChange={(e) => {
                   const next = [...copyDraft];
-                  next[idx] = { ...next[idx], plannedAmount: Math.max(0, parseInt(e.target.value || '0', 10) || 0) };
+                  next[idx] = { ...next[idx], plannedAmount: parseDecimalInput(e.target.value) };
                   setCopyDraft(next);
                 }}
                 className="col-span-4 min-h-[38px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs font-money text-right"

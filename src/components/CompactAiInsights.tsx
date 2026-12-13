@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Loader2,
   RefreshCw,
   Sparkles,
 } from 'lucide-react';
@@ -178,9 +179,10 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
               type="button"
               disabled={loading}
               onClick={() => void runAnalysis(false)}
-              className="min-h-[30px] px-2.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-[11px] font-semibold disabled:opacity-50"
+              className="min-h-[30px] px-2.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-[11px] font-semibold disabled:opacity-50 inline-flex items-center gap-1"
             >
-              {loading ? '...' : 'Analyze'}
+              {loading && <Loader2 className="w-3 h-3 animate-spin" />}
+              {loading ? 'Analyzing...' : 'Analyze'}
             </button>
           ) : (
             <button
@@ -304,7 +306,9 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
                                 <Check className="w-3 h-3" /> Applied
                               </>
                             ) : applyingKey === key ? (
-                              '...'
+                              <>
+                                <Loader2 className="w-3 h-3 animate-spin" /> Applying...
+                              </>
                             ) : (
                               'Apply'
                             )}

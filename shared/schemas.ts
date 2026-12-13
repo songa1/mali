@@ -1,5 +1,16 @@
 import { z } from 'zod';
 
+const truncateTo2Decimals = (n: number): number => {
+  if (!Number.isFinite(n)) return 0;
+  const sign = n < 0 ? -1 : 1;
+  const truncated = Math.trunc(Math.abs(n) * 100 + 1e-9) / 100;
+  return truncated === 0 ? 0 : sign * truncated;
+};
+
+const moneySchema = z.number().finite().transform(truncateTo2Decimals);
+const moneyNonNegSchema = z.number().finite().min(0).transform(truncateTo2Decimals);
+const moneyPositiveSchema = z.number().finite().positive().transform(truncateTo2Decimals);
+
 export const ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 export const MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
 export const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -83,7 +94,7 @@ export const UserProfileSchema = z.object({
       z.object({
         title: z.string().min(1).max(80),
         category: BudgetCategorySchema,
-        plannedAmount: z.number().int().min(0),
+        plannedAmount: moneyNonNegSchema,
       }),
     )
     .max(50)
@@ -103,8 +114,8 @@ export const AccountSchema = z.object({
   name: z.string().min(1).max(60),
   type: AccountTypeSchema,
   currency: CurrencyCodeSchema.optional(),
-  openingBalance: z.number().int(),
-  currentBalance: z.number().int(),
+  openingBalance: moneySchema,
+  currentBalance: moneySchema,
   archived: z.boolean().optional(),
 });
 export type Account = z.infer<typeof AccountSchema> & {
@@ -141,7 +152,7 @@ export const IncomeStreamSchema = z.object({
   id: z.string().regex(ID_REGEX),
   ownerId: z.string().regex(ID_REGEX),
   name: z.string().min(1).max(80),
-  expectedAmount: z.number().int().min(0),
+  expectedAmount: moneyNonNegSchema,
   frequency: IncomeFrequencySchema,
   nextDueDate: z.string().regex(DATE_REGEX),
   active: z.boolean().default(true),
@@ -157,7 +168,7 @@ export const IncomeSourceSchema = z.object({
   streamId: z.string().regex(ID_REGEX),
   name: z.string().min(1).max(80),
   businessId: z.string().regex(ID_REGEX).optional(),
-  expectedAmount: z.number().int().min(0).optional(),
+  expectedAmount: moneyNonNegSchema.optional(),
 });
 export type IncomeSource = z.infer<typeof IncomeSourceSchema> & {
   createdAt?: unknown;
@@ -165,12 +176,12 @@ export type IncomeSource = z.infer<typeof IncomeSourceSchema> & {
 };
 
 export const CategoryLimitsSchema = z.object({
-  necessities: z.number().int().min(0).optional(),
-  debts: z.number().int().min(0).optional(),
-  receivables: z.number().int().min(0).optional(),
-  purchases: z.number().int().min(0).optional(),
-  investments: z.number().int().min(0).optional(),
-  savings: z.number().int().min(0).optional(),
+  necessities: moneyNonNegSchema.optional(),
+  debts: moneyNonNegSchema.optional(),
+  receivables: moneyNonNegSchema.optional(),
+  purchases: moneyNonNegSchema.optional(),
+  investments: moneyNonNegSchema.optional(),
+  savings: moneyNonNegSchema.optional(),
 });
 export type CategoryLimits = z.infer<typeof CategoryLimitsSchema>;
 
@@ -190,8 +201,8 @@ export const BudgetItemSchema = z.object({
   month: z.string().regex(MONTH_REGEX),
   category: BudgetCategorySchema,
   title: z.string().min(1).max(100),
-  plannedAmount: z.number().int().min(0),
-  spentAmount: z.number().int().min(0).default(0),
+  plannedAmount: moneyNonNegSchema,
+  spentAmount: moneyNonNegSchema.default(0),
   personId: z.string().regex(ID_REGEX).optional(),
   businessId: z.string().regex(ID_REGEX).optional(),
   debtId: z.string().regex(ID_REGEX).optional(),
@@ -211,9 +222,9 @@ export const DebtSchema = z.object({
   personName: z.string().min(1).max(100),
   direction: z.enum(['iOwe', 'theyOwe']),
   businessId: z.string().regex(ID_REGEX).optional(),
-  principalTotal: z.number().int().min(0),
-  paidTotal: z.number().int().min(0),
-  remainingBalance: z.number().int().min(0),
+  principalTotal: moneyNonNegSchema,
+  paidTotal: moneyNonNegSchema,
+  remainingBalance: moneyNonNegSchema,
   status: z.enum(['open', 'settled']),
   originMonth: z.string().regex(MONTH_REGEX),
   lastActivityMonth: z.string().regex(MONTH_REGEX),
@@ -231,7 +242,7 @@ export const TransactionSchema = z.object({
   month: z.string().regex(MONTH_REGEX),
   date: z.string().regex(DATE_REGEX),
   type: TransactionTypeSchema,
-  amount: z.number().int().positive(),
+  amount: moneyPositiveSchema,
   accountId: z.string().regex(ID_REGEX),
   toAccountId: z.string().regex(ID_REGEX).optional(),
   budgetItemId: z.string().regex(ID_REGEX).optional(),
@@ -246,7 +257,7 @@ export const TransactionSchema = z.object({
   incomeStreamId: z.string().regex(ID_REGEX).optional(),
   incomeSourceId: z.string().regex(ID_REGEX).optional(),
   expectedIncomeEventId: z.string().regex(ID_REGEX).optional(),
-  chargeAmount: z.number().int().positive().optional(),
+  chargeAmount: moneyPositiveSchema.optional(),
   chargeTransactionId: z.string().regex(ID_REGEX).optional(),
   relatedTransactionId: z.string().regex(ID_REGEX).optional(),
   isCharge: z.boolean().optional(),
@@ -263,7 +274,7 @@ export const TransactionGroupSchema = z.object({
   taskId: z.string().regex(ID_REGEX).optional(),
   businessId: z.string().regex(ID_REGEX).optional(),
   transactionIds: z.array(z.string().regex(ID_REGEX)).min(1).max(100),
-  totalAmount: z.number().int().min(0),
+  totalAmount: moneyNonNegSchema,
 });
 export type TransactionGroup = z.infer<typeof TransactionGroupSchema> & {
   createdAt?: unknown;
@@ -278,7 +289,7 @@ export const RecurringTransactionSchema = z.object({
   ownerId: z.string().regex(ID_REGEX),
   title: z.string().min(1).max(100),
   type: TransactionTypeSchema,
-  amount: z.number().int().positive(),
+  amount: moneyPositiveSchema,
   accountId: z.string().regex(ID_REGEX),
   toAccountId: z.string().regex(ID_REGEX).optional(),
   budgetItemId: z.string().regex(ID_REGEX).optional(),
@@ -289,12 +300,13 @@ export const RecurringTransactionSchema = z.object({
   incomeSourceId: z.string().regex(ID_REGEX).optional(),
   taskId: z.string().regex(ID_REGEX).optional(),
   note: z.string().max(240).optional(),
-  chargeAmount: z.number().int().positive().optional(),
+  chargeAmount: moneyPositiveSchema.optional(),
   frequency: RecurringFrequencySchema,
   nextDueDate: z.string().regex(DATE_REGEX),
   lastProcessedDate: z.string().regex(DATE_REGEX).optional(),
   autoPost: z.boolean().default(true),
   active: z.boolean().default(true),
+  reminderDaysBefore: z.number().int().min(0).max(30).optional(),
 });
 export type RecurringTransaction = z.infer<typeof RecurringTransactionSchema> & {
   createdAt?: unknown;
@@ -315,7 +327,7 @@ export const TaskSchema = z.object({
   title: z.string().min(1).max(160),
   description: z.string().max(500).optional(),
   status: TaskStatusSchema.default('todo'),
-  progress: z.number().int().min(0).max(100).default(0),
+  progress: z.number().finite().min(0).max(100).transform(truncateTo2Decimals).default(0),
   priority: TaskPrioritySchema.default('med'),
   dueDate: z.string().regex(DATE_REGEX).optional(),
   associationType: z.enum(['none', 'business', 'project', 'person']).default('none'),
@@ -325,7 +337,7 @@ export const TaskSchema = z.object({
   subtasks: z.array(SubtaskSchema).max(50).default([]),
   linkedTransactionIds: z.array(z.string().regex(ID_REGEX)).max(100).default([]),
   linkedGroupIds: z.array(z.string().regex(ID_REGEX)).max(50).default([]),
-  totalSpent: z.number().int().min(0).default(0),
+  totalSpent: moneyNonNegSchema.default(0),
 });
 export type Task = z.infer<typeof TaskSchema> & {
   createdAt?: unknown;
@@ -339,8 +351,8 @@ export const ExpectedIncomeEventSchema = z.object({
   streamName: z.string().min(1).max(80),
   dueDate: z.string().regex(DATE_REGEX),
   month: z.string().regex(MONTH_REGEX),
-  expectedAmount: z.number().int().min(0),
-  actualAmount: z.number().int().min(0).default(0),
+  expectedAmount: moneyNonNegSchema,
+  actualAmount: moneyNonNegSchema.default(0),
   status: z.enum(['pending', 'received', 'partial', 'missed']).default('pending'),
   sourceId: z.string().regex(ID_REGEX).optional(),
   accountId: z.string().regex(ID_REGEX).optional(),
@@ -354,7 +366,16 @@ export type ExpectedIncomeEvent = z.infer<typeof ExpectedIncomeEventSchema> & {
 export const NotificationItemSchema = z.object({
   id: z.string().regex(ID_REGEX),
   ownerId: z.string().regex(ID_REGEX),
-  type: z.enum(['overspend', 'near_limit', 'not_earning', 'income_due', 'debt_reminder', 'month_start', 'system']),
+  type: z.enum([
+    'overspend',
+    'near_limit',
+    'not_earning',
+    'income_due',
+    'debt_reminder',
+    'recurring_reminder',
+    'month_start',
+    'system',
+  ]),
   title: z.string().min(1).max(120),
   body: z.string().min(1).max(400),
   read: z.boolean().default(false),

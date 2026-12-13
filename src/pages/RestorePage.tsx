@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, Download, RotateCcw, Upload } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Download, Loader2, RotateCcw, Upload } from 'lucide-react';
 import { getDateKey } from '@shared/finance';
 import type { MaliUserData } from '../hooks/useMaliUser';
 import { restoreUserDataFromSnapshot, type MaliUserSnapshot } from '../lib/maliData';
@@ -133,7 +133,10 @@ export const RestorePage: React.FC<{ data: MaliUserData }> = ({ data }) => {
         </div>
 
         {loading ? (
-          <div className="py-8 text-center text-sm text-slate-500">Loading 30-day archive...</div>
+          <div className="py-8 text-center text-sm text-slate-500 flex flex-col items-center gap-2">
+            <Loader2 className="w-5 h-5 animate-spin text-[#0D7A5F]" />
+            <span>Loading 30-day archive...</span>
+          </div>
         ) : restoredDone ? (
           <div className="space-y-4 py-4">
             <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400">
@@ -186,7 +189,7 @@ export const RestorePage: React.FC<{ data: MaliUserData }> = ({ data }) => {
                     onClick={() => void handleRestoreNow()}
                     className="min-h-[44px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
                   >
-                    <RotateCcw className="w-4 h-4" />
+                    {restoring ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
                     {restoring ? 'Restoring...' : 'Restore now'}
                   </button>
                 </div>

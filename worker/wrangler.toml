@@ -24,3 +24,16 @@ max_batch_timeout = 10
 [triggers]
 # Daily at 06:00 UTC: income reminders, inactivity checks, scheduled reports, and 30-day R2 purge
 crons = ["0 6 * * *"]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true

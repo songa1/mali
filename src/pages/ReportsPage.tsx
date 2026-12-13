@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowDownRight, ArrowUpRight, Download, Mail } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, Download, Loader2, Mail } from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -22,6 +22,7 @@ import {
   getMonthKey,
   isChargeTransaction,
   shiftMonth,
+  truncateTo2Decimals,
 } from '@shared/finance';
 import { CompactAiInsights } from '../components/CompactAiInsights';
 import { useMaliUser } from '../hooks/useMaliUser';
@@ -74,21 +75,25 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
 
   const headlines = useMemo(() => {
     const calc = (list: typeof transactions) => {
-      const earned = list
-        .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
-        .reduce((a, t) => a + t.amount, 0);
-      const spent = list
-        .filter((t) => t.type === 'expense' || t.type === 'business_investment')
-        .reduce((a, t) => a + t.amount, 0);
-      return { earned, spent, net: earned - spent };
+      const earned = truncateTo2Decimals(
+        list
+          .filter((t) => t.type === 'income' || (t.type === 'business_draw' && t.businessDrawKind === 'income'))
+          .reduce((a, t) => a + t.amount, 0),
+      );
+      const spent = truncateTo2Decimals(
+        list
+          .filter((t) => t.type === 'expense' || t.type === 'business_investment')
+          .reduce((a, t) => a + t.amount, 0),
+      );
+      return { earned, spent, net: truncateTo2Decimals(earned - spent) };
     };
     const curr = calc(periodTxs);
     const prev = calc(prevPeriodTxs);
     return {
       curr,
-      deltaEarned: curr.earned - prev.earned,
-      deltaSpent: curr.spent - prev.spent,
-      deltaNet: curr.net - prev.net,
+      deltaEarned: truncateTo2Decimals(curr.earned - prev.earned),
+      deltaSpent: truncateTo2Decimals(curr.spent - prev.spent),
+      deltaNet: truncateTo2Decimals(curr.net - prev.net),
     };
   }, [periodTxs, prevPeriodTxs]);
 
@@ -132,10 +137,10 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
     () => computeTransactionChargesSummary(prevPeriodTxs, transactions),
     [prevPeriodTxs, transactions],
   );
-  const chargesDelta = chargesSummary.totalCharged - prevChargesSummary.totalCharged;
+  const chargesDelta = truncateTo2Decimals(chargesSummary.totalCharged - prevChargesSummary.totalCharged);
   const chargesPctOfSpent =
     headlines.curr.spent > 0
-      ? Math.round((chargesSummary.totalCharged / headlines.curr.spent) * 1000) / 10
+      ? truncateTo2Decimals((chargesSummary.totalCharged / headlines.curr.spent) * 100)
       : 0;
 
   const cashFlowTrend = useMemo(() => {
@@ -274,9 +279,10 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
               type="button"
               disabled={sendingReport}
               onClick={() => void handleSendEmailReport()}
-              className="flex-1 sm:flex-initial min-h-[40px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5"
+              className="flex-1 sm:flex-initial min-h-[40px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              <Mail className="w-3.5 h-3.5" /> Email me
+              {sendingReport ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />}
+              {sendingReport ? 'Sending...' : 'Email me'}
             </button>
           </div>
         </div>

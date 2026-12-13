@@ -9,6 +9,7 @@ import {
   Check,
   Delete,
   HandCoins,
+  Loader2,
   Plus,
   Receipt,
   Repeat,
@@ -20,6 +21,9 @@ import {
   computeBudgetProgress,
   formatMoney,
   getDateKey,
+  parseDecimalInput,
+  sanitizeDecimalInput,
+  truncateTo2Decimals,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import type {
@@ -103,13 +107,16 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const [note, setNote] = useState('');
   const [search, setSearch] = useState('');
   const [newPersonName, setNewPersonName] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [addingPerson, setAddingPerson] = useState(false);
+  const [busyMode, setBusyMode] = useState<'save' | 'delete' | null>(null);
+  const saving = busyMode !== null;
 
   // Recurring schedule fields
   const [repeatEnabled, setRepeatEnabled] = useState(false);
   const [repeatFrequency, setRepeatFrequency] = useState<RecurringFrequency>('monthly');
   const [repeatTitle, setRepeatTitle] = useState('');
   const [repeatAutoPost, setRepeatAutoPost] = useState(true);
+  const [repeatReminderDays, setRepeatReminderDays] = useState<number>(2);
 
   const selectableAccounts = useMemo(
     () => accounts.filter((a) => !a.archived || a.id === accountId || a.id === toAccountId),
@@ -149,10 +156,12 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       const linkedDebt = editingTransaction.debtId ? debts.find((d) => d.id === editingTransaction.debtId) : undefined;
       setDebtDueDate(linkedDebt?.dueDate || '');
       setSearch('');
+      setNewPersonName('');
       setRepeatEnabled(false);
       setRepeatFrequency('monthly');
       setRepeatTitle('');
       setRepeatAutoPost(true);
+      setRepeatReminderDays(2);
       return;
     }
 
@@ -171,12 +180,14 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setDate(getDateKey());
     setDebtDueDate('');
     setSearch('');
+    setNewPersonName('');
     setStreamId(incomeStreams[0]?.id || '');
     setSourceId('');
     setRepeatEnabled(Boolean(preset?.repeat));
     setRepeatFrequency('monthly');
     setRepeatTitle('');
     setRepeatAutoPost(true);
+    setRepeatReminderDays(2);
   }, [open, preset, editingTransaction, accounts, incomeStreams, debts, currency]);
 
   const activeAccount = accounts.find((a) => a.id === accountId);
@@ -186,7 +197,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const crossCurrencyTransfer =
     type === 'transfer' && Boolean(accountId && toAccountId) && walletCurrency !== toWalletCurrency;
 
-  const amount = parseInt(amountStr || '0', 10) || 0;
+  const amount = parseDecimalInput(amountStr);
   const supportsCharge =
     !editingTransaction?.isCharge &&
     (type === 'transfer' ||
@@ -195,9 +206,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       type === 'lent' ||
       type === 'business_investment' ||
       type === 'business_draw');
-  const chargeAmount = supportsCharge
-    ? Math.max(0, parseInt(chargeStr.replace(/[^0-9]/g, ''), 10) || 0)
-    : 0;
+  const chargeAmount = supportsCharge ? parseDecimalInput(chargeStr) : 0;
   const chargesBudgetItem = useMemo(
     () =>
       budgetItems.find((b) =>
@@ -275,33 +284,75 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       setAmountStr((s) => s.slice(0, -1));
       return;
     }
-    if (amountStr.length >= 10) return;
-    if (amountStr === '' && (k === '0' || k === '000')) return;
-    setAmountStr((s) => s + k);
+    if (k === '.') {
+      setAmountStr((s) => {
+        if (s.includes('.')) return s;
+        return s === '' ? '0.' : `${s}.`;
+      });
+      return;
+    }
+    setAmountStr((s) => {
+      const dotIdx = s.indexOf('.');
+      if (dotIdx !== -1) {
+        if (s.length - dotIdx - 1 >= 2) return s;
+        return s + k;
+      }
+      if (s.length >= 10) return s;
+      if (s === '0') return k;
+      return s + k;
+    });
+  };
+
+  const resetFormState = () => {
+    setStep(1);
+    setAmountStr('');
+    setChargeStr('');
+    setBudgetItemId('');
+    setPersonId('');
+    setBusinessId('');
+    setBusinessDrawKind('income');
+    setSourceId('');
+    setTaskId('');
+    setDate(getDateKey());
+    setDebtDueDate('');
+    setNote('');
+    setSearch('');
+    setNewPersonName('');
+    setRepeatEnabled(false);
+    setRepeatFrequency('monthly');
+    setRepeatTitle('');
+    setRepeatAutoPost(true);
+    setRepeatReminderDays(2);
   };
 
   const handleQuickAddPerson = async () => {
-    if (!user || !newPersonName.trim()) return;
-    const p = await savePerson(user.uid, { name: newPersonName.trim() });
-    setPersonId(p.id);
-    setNewPersonName('');
+    if (!user || !newPersonName.trim() || addingPerson) return;
+    setAddingPerson(true);
+    try {
+      const p = await savePerson(user.uid, { name: newPersonName.trim() });
+      setPersonId(p.id);
+      setNewPersonName('');
+    } finally {
+      setAddingPerson(false);
+    }
   };
 
   const handleDeleteExisting = async () => {
-    if (!user || !editingTransaction) return;
-    setSaving(true);
+    if (!user || !editingTransaction || saving) return;
+    setBusyMode('delete');
     try {
       await deleteTransaction(user.uid, editingTransaction);
+      resetFormState();
       closeAddSheet();
       pushToast({ message: 'Entry deleted (logged)', tone: 'neutral' });
     } finally {
-      setSaving(false);
+      setBusyMode(null);
     }
   };
 
   const handleSave = async () => {
-    if (!user || amount <= 0 || !accountId || crossCurrencyTransfer) return;
-    setSaving(true);
+    if (!user || saving || amount <= 0 || !accountId || crossCurrencyTransfer) return;
+    setBusyMode('save');
     try {
       const selectedPerson = people.find((p) => p.id === personId);
       const selectedBusiness = businesses.find((b) => b.id === businessId);
@@ -338,6 +389,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           debts,
           tasks,
         );
+        resetFormState();
         closeAddSheet();
         pushToast({
           message:
@@ -377,9 +429,11 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
           frequency: repeatFrequency,
           nextDueDate: date,
+          reminderDaysBefore: repeatReminderDays,
           autoPost: repeatAutoPost,
           active: true,
         });
+        resetFormState();
         closeAddSheet();
         pushToast({
           message: `Scheduled ${scheduleLabel} for ${date}`,
@@ -436,11 +490,14 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           frequency: repeatFrequency,
           nextDueDate,
           lastProcessedDate: date,
+          reminderDaysBefore: repeatReminderDays,
           autoPost: repeatAutoPost,
           active: true,
         });
       }
 
+      const repeatFreqLabel = repeatFrequency;
+      resetFormState();
       closeAddSheet();
       const baseMsg =
         res.budgetTitle && res.budgetRemaining !== undefined
@@ -454,7 +511,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           : baseMsg;
 
       pushToast({
-        message: repeatEnabled ? `${withFeeMsg} · Repeats ${repeatFrequency}` : withFeeMsg,
+        message: repeatEnabled ? `${withFeeMsg} · Repeats ${repeatFreqLabel}` : withFeeMsg,
         tone: res.overspentBy && res.overspentBy > 0 ? 'warning' : 'success',
         undoLabel: 'Undo',
         onUndo: async () => {
@@ -463,7 +520,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         },
       });
     } finally {
-      setSaving(false);
+      setBusyMode(null);
     }
   };
 
@@ -490,14 +547,19 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               aria-label="Delete entry"
               className="min-h-[48px] min-w-[48px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
             >
-              <Trash2 className="w-4 h-4" />
+              {busyMode === 'delete' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Trash2 className="w-4 h-4" />
+              )}
             </button>
           )}
           {step > 1 && (
             <button
               type="button"
+              disabled={saving}
               onClick={() => setStep((step - 1) as 1 | 2)}
-              className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300"
+              className="flex-1 min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-700 dark:text-slate-300 disabled:opacity-40"
             >
               Back
             </button>
@@ -516,9 +578,10 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               type="button"
               disabled={saving || amount <= 0 || !accountId || crossCurrencyTransfer}
               onClick={handleSave}
-              className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold transition-colors"
+              className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
             >
-              {saving ? 'Saving...' : saveLabel}
+              {busyMode === 'save' && <Loader2 className="w-4 h-4 animate-spin" />}
+              {busyMode === 'save' ? 'Saving...' : saveLabel}
             </button>
           )}
         </div>
@@ -534,7 +597,13 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           onClick={() => setStep(1)}
           className="mt-1 font-money text-4xl font-bold tracking-tight text-slate-900 dark:text-slate-100 hover:text-[#0D7A5F] transition-colors"
         >
-          {formatMoney(amount, walletCurrency)}
+          {amountStr.includes('.')
+            ? (() => {
+                const [intRaw, decRaw = ''] = amountStr.split('.');
+                const intNum = parseInt(intRaw || '0', 10) || 0;
+                return `${formatMoney(intNum, walletCurrency)}.${decRaw}`;
+              })()
+            : formatMoney(amount, walletCurrency)}
         </button>
         {isEditing && (
           <div className="mt-1.5 flex items-center justify-center gap-2">
@@ -561,7 +630,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       {step === 1 && (
         <div className="mt-4">
           <div className="grid grid-cols-3 gap-2">
-            {['1', '2', '3', '4', '5', '6', '7', '8', '9', '000', '0', 'back'].map((k) => (
+            {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'back'].map((k) => (
               <button
                 key={k}
                 type="button"
@@ -577,7 +646,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               <button
                 key={q}
                 type="button"
-                onClick={() => setAmountStr(String(amount + q))}
+                onClick={() => setAmountStr(String(truncateTo2Decimals(amount + q)))}
                 className="min-h-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-money text-slate-600 dark:text-slate-300"
               >
                 +{formatMoney(q, walletCurrency, { compact: true })}
@@ -788,10 +857,16 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 />
                 <button
                   type="button"
+                  disabled={addingPerson || !newPersonName.trim()}
                   onClick={handleQuickAddPerson}
-                  className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium inline-flex items-center gap-1"
+                  className="min-h-[40px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
                 >
-                  <Plus className="w-3.5 h-3.5" /> Add
+                  {addingPerson ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  {addingPerson ? 'Adding...' : 'Add'}
                 </button>
               </div>
               {(type === 'debt_borrowed' || type === 'lent') && (
@@ -983,9 +1058,9 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                   <input
                     id="tx-charge-input"
                     type="text"
-                    inputMode="numeric"
+                    inputMode="decimal"
                     value={chargeStr}
-                    onChange={(e) => setChargeStr(e.target.value.replace(/[^0-9]/g, '').slice(0, 9))}
+                    onChange={(e) => setChargeStr(sanitizeDecimalInput(e.target.value, { maxIntDigits: 9 }))}
                     placeholder="0"
                     className="w-28 min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-right text-xs font-money"
                   />
@@ -1100,6 +1175,24 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                     >
                       Prompt on Home
                     </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="tx-repeat-reminder" className="text-[11px] text-slate-500">
+                      Automated reminder
+                    </label>
+                    <select
+                      id="tx-repeat-reminder"
+                      value={repeatReminderDays}
+                      onChange={(e) => setRepeatReminderDays(Number(e.target.value))}
+                      className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                    >
+                      <option value={0}>On due date</option>
+                      <option value={1}>1 day before</option>
+                      <option value={2}>2 days before</option>
+                      <option value={3}>3 days before</option>
+                      <option value={7}>1 week before</option>
+                    </select>
                   </div>
 
                   {isFutureSchedule && (

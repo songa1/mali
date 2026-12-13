@@ -258,6 +258,21 @@ const InsightsResponseSchema = {
   required: ['headline', 'summary', 'habits', 'adjustments'],
 };
 
+function truncateTo2Decimals(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  const sign = n < 0 ? -1 : 1;
+  const truncated = Math.trunc(Math.abs(n) * 100 + 1e-9) / 100;
+  return truncated === 0 ? 0 : sign * truncated;
+}
+
+function stripJsonCodeFences(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
 function sanitizeInsightsPayload(
   raw: RawAiInsightsResponse,
   req: z.infer<typeof AiInsightsRequestSchema>,
@@ -297,11 +312,11 @@ function sanitizeInsightsPayload(
 
       const suggestedAmount =
         typeof adj.suggestedAmount === 'number' && Number.isFinite(adj.suggestedAmount)
-          ? Math.max(0, Math.round(adj.suggestedAmount))
+          ? Math.max(0, truncateTo2Decimals(adj.suggestedAmount))
           : undefined;
       const currentAmount =
         typeof adj.currentAmount === 'number' && Number.isFinite(adj.currentAmount)
-          ? Math.max(0, Math.round(adj.currentAmount))
+          ? Math.max(0, truncateTo2Decimals(adj.currentAmount))
           : undefined;
 
       return {
@@ -397,8 +412,8 @@ async function startServer() {
         'Keep every string concise so the insights fit in a compact card.',
         'Provide 2 to 3 specific habit observations grounded strictly in the provided numbers.',
         'Provide 1 to 3 realistic personalized budget adjustments.',
-        'When recommending a change to a specific item from budgetItems, set targetType="budget_item", copy the exact id into targetId, and provide integer currentAmount and suggestedAmount.',
-        'When recommending a monthly category cap change (necessities, debts, receivables, purchases, investments, or savings), set targetType="category_limit", set category, and provide integer currentAmount and suggestedAmount.',
+        'When recommending a change to a specific item from budgetItems, set targetType="budget_item", copy the exact id into targetId, and provide numeric currentAmount and suggestedAmount (up to 2 decimal places).',
+        'When recommending a monthly category cap change (necessities, debts, receivables, purchases, investments, or savings), set targetType="category_limit", set category, and provide numeric currentAmount and suggestedAmount (up to 2 decimal places).',
         'If transfer/withdrawal charges (totalCharges) are notable relative to spent, include a brief fee-reduction tip.',
         'Never invent IDs or numbers not supported by the summary.',
       ].join(' ');
@@ -421,7 +436,7 @@ async function startServer() {
           return;
         }
 
-        const json = JSON.parse(rawText) as RawAiInsightsResponse;
+        const json = JSON.parse(stripJsonCodeFences(rawText)) as RawAiInsightsResponse;
         const clean = sanitizeInsightsPayload(json, payload);
         res.json({
           ...clean,
@@ -435,6 +450,20 @@ async function startServer() {
       }
     },
   );
+
+  // Ensure /api/* middleware/JSON parser errors return JSON instead of HTML 500
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('API middleware error:', err);
+    const status =
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      typeof (err as { status?: unknown }).status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    res.status(status).json({ error: message });
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

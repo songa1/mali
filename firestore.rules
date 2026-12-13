@@ -93,7 +93,7 @@ service cloud.firestore {
           data.recurringTemplate[0] is map
           && data.recurringTemplate[0].title is string
           && data.recurringTemplate[0].category in ['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings']
-          && data.recurringTemplate[0].plannedAmount is int
+          && data.recurringTemplate[0].plannedAmount is number && data.recurringTemplate[0].plannedAmount >= 0
         ))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -107,8 +107,8 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 60
         && data.type in ['cash', 'mobile_money', 'bank', 'other']
         && (!('currency' in data) || data.currency in ['RWF', 'USD', 'EUR', 'KES', 'UGX', 'GBP'])
-        && data.openingBalance is int
-        && data.currentBalance is int
+        && data.openingBalance is number
+        && data.currentBalance is number
         && (!('archived' in data) || data.archived is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -145,7 +145,7 @@ service cloud.firestore {
         && data.id == streamId
         && data.ownerId == userId
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && data.expectedAmount is int && data.expectedAmount >= 0
+        && data.expectedAmount is number && data.expectedAmount >= 0
         && data.frequency in ['weekly', 'biweekly', 'monthly', 'yearly', 'one_off']
         && isValidDate(data.nextDueDate)
         && data.active is bool
@@ -161,7 +161,7 @@ service cloud.firestore {
         && isValidId(data.streamId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && (!('businessId' in data) || isValidId(data.businessId))
-        && (!('expectedAmount' in data) || (data.expectedAmount is int && data.expectedAmount >= 0))
+        && (!('expectedAmount' in data) || (data.expectedAmount is number && data.expectedAmount >= 0))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -169,12 +169,12 @@ service cloud.firestore {
     function isValidCategoryLimits(limits) {
       return limits is map
         && limits.keys().hasOnly(['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings'])
-        && (!('necessities' in limits) || (limits.necessities is int && limits.necessities >= 0))
-        && (!('debts' in limits) || (limits.debts is int && limits.debts >= 0))
-        && (!('receivables' in limits) || (limits.receivables is int && limits.receivables >= 0))
-        && (!('purchases' in limits) || (limits.purchases is int && limits.purchases >= 0))
-        && (!('investments' in limits) || (limits.investments is int && limits.investments >= 0))
-        && (!('savings' in limits) || (limits.savings is int && limits.savings >= 0));
+        && (!('necessities' in limits) || (limits.necessities is number && limits.necessities >= 0))
+        && (!('debts' in limits) || (limits.debts is number && limits.debts >= 0))
+        && (!('receivables' in limits) || (limits.receivables is number && limits.receivables >= 0))
+        && (!('purchases' in limits) || (limits.purchases is number && limits.purchases >= 0))
+        && (!('investments' in limits) || (limits.investments is number && limits.investments >= 0))
+        && (!('savings' in limits) || (limits.savings is number && limits.savings >= 0));
     }
 
     function isValidMonthContainer(data, userId, monthId) {
@@ -197,8 +197,8 @@ service cloud.firestore {
         && isValidMonth(data.month)
         && data.category in ['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
-        && data.plannedAmount is int && data.plannedAmount >= 0
-        && data.spentAmount is int && data.spentAmount >= 0
+        && data.plannedAmount is number && data.plannedAmount >= 0
+        && data.spentAmount is number && data.spentAmount >= 0
         && (!('personId' in data) || isValidId(data.personId))
         && (!('businessId' in data) || isValidId(data.businessId))
         && (!('debtId' in data) || isValidId(data.debtId))
@@ -218,9 +218,9 @@ service cloud.firestore {
         && data.personName is string && data.personName.size() >= 1 && data.personName.size() <= 100
         && data.direction in ['iOwe', 'theyOwe']
         && (!('businessId' in data) || isValidId(data.businessId))
-        && data.principalTotal is int && data.principalTotal >= 0
-        && data.paidTotal is int && data.paidTotal >= 0
-        && data.remainingBalance is int && data.remainingBalance >= 0
+        && data.principalTotal is number && data.principalTotal >= 0
+        && data.paidTotal is number && data.paidTotal >= 0
+        && data.remainingBalance is number && data.remainingBalance >= 0
         && data.status in ['open', 'settled']
         && isValidMonth(data.originMonth)
         && isValidMonth(data.lastActivityMonth)
@@ -244,7 +244,7 @@ service cloud.firestore {
         && isValidMonth(data.month)
         && isValidDate(data.date)
         && data.type in ['expense', 'income', 'debt_borrowed', 'debt_payment', 'lent', 'lent_repayment', 'business_investment', 'business_draw', 'transfer']
-        && data.amount is int && data.amount > 0
+        && data.amount is number && data.amount > 0
         && isValidId(data.accountId)
         && (!('toAccountId' in data) || isValidId(data.toAccountId))
         && (!('budgetItemId' in data) || isValidId(data.budgetItemId))
@@ -259,7 +259,7 @@ service cloud.firestore {
         && (!('incomeStreamId' in data) || isValidId(data.incomeStreamId))
         && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
         && (!('expectedIncomeEventId' in data) || isValidId(data.expectedIncomeEventId))
-        && (!('chargeAmount' in data) || (data.chargeAmount is int && data.chargeAmount > 0))
+        && (!('chargeAmount' in data) || (data.chargeAmount is number && data.chargeAmount > 0))
         && (!('chargeTransactionId' in data) || isValidId(data.chargeTransactionId))
         && (!('relatedTransactionId' in data) || isValidId(data.relatedTransactionId))
         && (!('isCharge' in data) || data.isCharge is bool)
@@ -277,7 +277,7 @@ service cloud.firestore {
         && (!('businessId' in data) || isValidId(data.businessId))
         && data.transactionIds is list && data.transactionIds.size() >= 1 && data.transactionIds.size() <= 100
         && isValidId(data.transactionIds[0])
-        && data.totalAmount is int && data.totalAmount >= 0
+        && data.totalAmount is number && data.totalAmount >= 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -288,14 +288,14 @@ service cloud.firestore {
           'id', 'ownerId', 'title', 'type', 'amount', 'accountId', 'toAccountId',
           'budgetItemId', 'personId', 'businessId', 'businessDrawKind',
           'incomeStreamId', 'incomeSourceId', 'taskId', 'note', 'chargeAmount',
-          'frequency', 'nextDueDate', 'lastProcessedDate', 'autoPost', 'active',
+          'frequency', 'nextDueDate', 'lastProcessedDate', 'reminderDaysBefore', 'autoPost', 'active',
           'createdAt', 'updatedAt'
         ])
         && data.id == recId
         && data.ownerId == userId
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
         && data.type in ['expense', 'income', 'debt_borrowed', 'debt_payment', 'lent', 'lent_repayment', 'business_investment', 'business_draw', 'transfer']
-        && data.amount is int && data.amount > 0
+        && data.amount is number && data.amount > 0
         && isValidId(data.accountId)
         && (!('toAccountId' in data) || isValidId(data.toAccountId))
         && (!('budgetItemId' in data) || isValidId(data.budgetItemId))
@@ -306,10 +306,11 @@ service cloud.firestore {
         && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
         && (!('taskId' in data) || isValidId(data.taskId))
         && (!('note' in data) || (data.note is string && data.note.size() <= 240))
-        && (!('chargeAmount' in data) || (data.chargeAmount is int && data.chargeAmount > 0))
+        && (!('chargeAmount' in data) || (data.chargeAmount is number && data.chargeAmount > 0))
         && data.frequency in ['weekly', 'biweekly', 'monthly', 'yearly']
         && isValidDate(data.nextDueDate)
         && (!('lastProcessedDate' in data) || isValidDate(data.lastProcessedDate))
+        && (!('reminderDaysBefore' in data) || (data.reminderDaysBefore is int && data.reminderDaysBefore >= 0 && data.reminderDaysBefore <= 30))
         && data.autoPost is bool
         && data.active is bool
         && data.createdAt is timestamp
@@ -324,7 +325,7 @@ service cloud.firestore {
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
         && (!('description' in data) || (data.description is string && data.description.size() <= 500))
         && data.status in ['todo', 'doing', 'done']
-        && data.progress is int && data.progress >= 0 && data.progress <= 100
+        && data.progress is number && data.progress >= 0 && data.progress <= 100
         && data.priority in ['low', 'med', 'high', 'urgent']
         && (!('dueDate' in data) || isValidDate(data.dueDate))
         && data.associationType in ['none', 'business', 'project', 'person']
@@ -342,7 +343,7 @@ service cloud.firestore {
         && (data.linkedTransactionIds.size() == 0 || isValidId(data.linkedTransactionIds[0]))
         && data.linkedGroupIds is list && data.linkedGroupIds.size() <= 50
         && (data.linkedGroupIds.size() == 0 || isValidId(data.linkedGroupIds[0]))
-        && data.totalSpent is int && data.totalSpent >= 0
+        && data.totalSpent is number && data.totalSpent >= 0
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -356,8 +357,8 @@ service cloud.firestore {
         && data.streamName is string && data.streamName.size() >= 1 && data.streamName.size() <= 80
         && isValidDate(data.dueDate)
         && isValidMonth(data.month)
-        && data.expectedAmount is int && data.expectedAmount >= 0
-        && data.actualAmount is int && data.actualAmount >= 0
+        && data.expectedAmount is number && data.expectedAmount >= 0
+        && data.actualAmount is number && data.actualAmount >= 0
         && data.status in ['pending', 'received', 'partial', 'missed']
         && (!('sourceId' in data) || isValidId(data.sourceId))
         && (!('accountId' in data) || isValidId(data.accountId))
@@ -371,7 +372,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['id', 'ownerId', 'type', 'title', 'body', 'read', 'actionRoute', 'dedupeKey', 'createdAt'])
         && data.id == notifId
         && data.ownerId == userId
-        && data.type in ['overspend', 'near_limit', 'not_earning', 'income_due', 'debt_reminder', 'month_start', 'system']
+        && data.type in ['overspend', 'near_limit', 'not_earning', 'income_due', 'debt_reminder', 'recurring_reminder', 'month_start', 'system']
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
         && data.body is string && data.body.size() >= 1 && data.body.size() <= 400
         && data.read is bool
@@ -655,7 +656,13 @@ service cloud.firestore {
           && immutableBasics(userId)
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['nextDueDate', 'lastProcessedDate', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'accountId', 'toAccountId', 'budgetItemId', 'note', 'chargeAmount', 'frequency', 'nextDueDate', 'lastProcessedDate', 'autoPost', 'active', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'type', 'amount', 'accountId', 'toAccountId', 'budgetItemId',
+              'personId', 'businessId', 'businessDrawKind', 'incomeStreamId',
+              'incomeSourceId', 'taskId', 'note', 'chargeAmount', 'frequency',
+              'nextDueDate', 'lastProcessedDate', 'reminderDaysBefore', 'autoPost',
+              'active', 'updatedAt'
+            ])
           );
         allow delete: if isValidId(userId) && isValidId(recId) && isOwner(userId);
       }

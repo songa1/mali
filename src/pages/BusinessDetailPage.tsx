@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Pencil, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Loader2, Pencil, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import { computeBusinessPosition, formatMoney, formatMonthLabel } from '@shared/finance';
 import { strings } from '@shared/i18n';
@@ -23,7 +23,7 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
   const [editOpen, setEditOpen] = useState(false);
   const [editName, setEditName] = useState('');
   const [editNote, setEditNote] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | null>(null);
 
   const pos = useMemo(
     () => (id ? computeBusinessPosition(id, transactions, debts) : null),
@@ -69,44 +69,46 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
 
   const handleSaveBusiness = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !editName.trim()) return;
-    setSaving(true);
+    if (!user || !editName.trim() || busyAction) return;
+    setBusyAction('save');
     try {
       await saveBusiness(user.uid, {
         id: biz.id,
         name: editName.trim(),
         note: editNote.trim() || undefined,
       });
+      setEditName('');
+      setEditNote('');
       setEditOpen(false);
       pushToast({ message: 'Business updated', tone: 'success' });
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
   const handleToggleArchive = async () => {
-    if (!user) return;
-    setSaving(true);
+    if (!user || busyAction) return;
+    setBusyAction('archive');
     try {
       const next = !biz.archived;
       await archiveBusiness(user.uid, biz.id, next);
       setEditOpen(false);
       pushToast({ message: next ? 'Business archived' : 'Business restored', tone: next ? 'neutral' : 'success' });
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
   const handleDeleteBusiness = async () => {
-    if (!user) return;
-    setSaving(true);
+    if (!user || busyAction) return;
+    setBusyAction('delete');
     try {
       await deleteBusiness(user.uid, biz.id);
       setEditOpen(false);
       pushToast({ message: 'Business deleted (logged)', tone: 'neutral' });
       navigate('/me');
     } finally {
-      setSaving(false);
+      setBusyAction(null);
     }
   };
 
@@ -282,30 +284,43 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
             {refCount === 0 && (
               <button
                 type="button"
-                disabled={saving}
+                disabled={busyAction !== null}
                 onClick={() => void handleDeleteBusiness()}
                 aria-label="Delete business"
-                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600"
+                className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 disabled:opacity-50"
               >
-                <Trash2 className="w-4 h-4" />
+                {busyAction === 'delete' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
               </button>
             )}
             <button
               type="button"
-              disabled={saving}
+              disabled={busyAction !== null}
               onClick={() => void handleToggleArchive()}
-              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              {biz.archived ? <ArchiveRestore className="w-4 h-4" /> : <Archive className="w-4 h-4" />}
-              {biz.archived ? 'Restore' : 'Archive'}
+              {busyAction === 'archive' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : biz.archived ? (
+                <ArchiveRestore className="w-4 h-4" />
+              ) : (
+                <Archive className="w-4 h-4" />
+              )}
+              {busyAction === 'archive'
+                ? biz.archived
+                  ? 'Restoring...'
+                  : 'Archiving...'
+                : biz.archived
+                  ? 'Restore'
+                  : 'Archive'}
             </button>
             <button
               type="submit"
               form="edit-biz-form"
-              disabled={saving || !editName.trim()}
-              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50"
+              disabled={busyAction !== null || !editName.trim()}
+              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-2"
             >
-              {saving ? 'Saving...' : 'Save'}
+              {busyAction === 'save' && <Loader2 className="w-4 h-4 animate-spin" />}
+              {busyAction === 'save' ? 'Saving...' : 'Save'}
             </button>
           </div>
         }

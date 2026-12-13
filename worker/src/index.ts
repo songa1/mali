@@ -72,9 +72,96 @@ type QueueJob =
 type Variables = {
   uid: string;
   email: string;
+  requestId: string;
 };
 
+function truncateTo2Decimals(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  const sign = n < 0 ? -1 : 1;
+  const truncated = Math.trunc(Math.abs(n) * 100 + 1e-9) / 100;
+  return truncated === 0 ? 0 : sign * truncated;
+}
+
+function logEvent(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  data: Record<string, unknown> = {},
+): void {
+  const payload = JSON.stringify({
+    ts: new Date().toISOString(),
+    level,
+    event,
+    ...data,
+  });
+  if (level === 'error') console.error(payload);
+  else if (level === 'warn') console.warn(payload);
+  else console.log(payload);
+}
+
 const app = new Hono<{ Bindings: Env; Variables: Variables }>();
+
+// Request tracing and observability middleware
+app.use('*', async (c, next) => {
+  const requestId = c.req.header('cf-ray') || crypto.randomUUID();
+  const startMs = Date.now();
+  c.set('requestId', requestId);
+  await next();
+  c.header('X-Request-Id', requestId);
+  if (c.req.path !== '/health') {
+    logEvent(c.res.status >= 500 ? 'error' : c.res.status >= 400 ? 'warn' : 'info', 'http_request', {
+      requestId,
+      method: c.req.method,
+      path: c.req.path,
+      status: c.res.status,
+      durationMs: Date.now() - startMs,
+      uid: c.get('uid') || undefined,
+    });
+  }
+});
+
+// Global JSON error handler so unhandled exceptions never return opaque plain-text 500s
+app.onError((err, c) => {
+  const requestId = c.get('requestId') || c.req.header('cf-ray') || crypto.randomUUID();
+  c.header('X-Request-Id', requestId);
+
+  if (err instanceof z.ZodError) {
+    logEvent('warn', 'validation_error', {
+      requestId,
+      path: c.req.path,
+      issues: err.issues.slice(0, 5),
+    });
+    return c.json(
+      {
+        error: 'Invalid request payload',
+        details: err.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).slice(0, 3),
+        requestId,
+      },
+      400,
+    );
+  }
+
+  if (err instanceof SyntaxError) {
+    logEvent('warn', 'json_parse_error', { requestId, path: c.req.path, message: err.message });
+    return c.json({ error: 'Invalid JSON request body', requestId }, 400);
+  }
+
+  logEvent('error', 'unhandled_worker_error', {
+    requestId,
+    path: c.req.path,
+    method: c.req.method,
+    uid: c.get('uid') || undefined,
+    message: err instanceof Error ? err.message : String(err),
+    stack: err instanceof Error ? err.stack : undefined,
+  });
+
+  return c.json(
+    {
+      error: err instanceof Error ? err.message : 'Internal server error',
+      requestId,
+    },
+    500,
+  );
+});
 
 function resolveAllowedOrigin(origin: string | undefined, env: Env): string {
   if (!origin) return '';
@@ -121,12 +208,24 @@ app.use(
   }),
 );
 
-async function checkRateLimit(kv: KVNamespace, key: string, maxRequests: number, windowSeconds: number): Promise<boolean> {
-  const raw = await kv.get(key);
-  const count = raw ? parseInt(raw, 10) : 0;
-  if (count >= maxRequests) return false;
-  await kv.put(key, String(count + 1), { expirationTtl: windowSeconds });
-  return true;
+async function checkRateLimit(kv: KVNamespace | undefined, key: string, maxRequests: number, windowSeconds: number): Promise<boolean> {
+  if (!kv) {
+    logEvent('warn', 'kv_missing_for_rate_limit', { key });
+    return true;
+  }
+  try {
+    const raw = await kv.get(key);
+    const count = raw ? parseInt(raw, 10) : 0;
+    if (count >= maxRequests) return false;
+    await kv.put(key, String(count + 1), { expirationTtl: windowSeconds });
+    return true;
+  } catch (err) {
+    logEvent('warn', 'kv_rate_limit_error', {
+      key,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    return true;
+  }
 }
 
 // Auth middleware for protected /api/* routes
@@ -143,6 +242,11 @@ app.use('/api/*', async (c, next) => {
     c.set('email', verified.email || '');
     return next();
   } catch (err) {
+    logEvent('warn', 'auth_failed', {
+      requestId: c.get('requestId'),
+      path: c.req.path,
+      message: err instanceof Error ? err.message : 'Invalid token',
+    });
     return c.json({ error: err instanceof Error ? err.message : 'Invalid token' }, 401);
   }
 });
@@ -376,18 +480,87 @@ const WorkerAiInsightsSchema = z.object({
     .max(6),
 });
 
+const WORKER_INSIGHTS_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    headline: { type: 'STRING' },
+    summary: { type: 'STRING' },
+    habits: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          detail: { type: 'STRING' },
+          tone: { type: 'STRING', enum: ['good', 'warn', 'tip'] },
+        },
+        required: ['title', 'detail', 'tone'],
+      },
+    },
+    adjustments: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          targetType: { type: 'STRING', enum: ['budget_item', 'category_limit', 'general'] },
+          targetId: { type: 'STRING' },
+          category: {
+            type: 'STRING',
+            enum: ['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings'],
+          },
+          title: { type: 'STRING' },
+          currentAmount: { type: 'NUMBER' },
+          suggestedAmount: { type: 'NUMBER' },
+          reason: { type: 'STRING' },
+        },
+        required: ['targetType', 'title', 'reason'],
+      },
+    },
+  },
+  required: ['headline', 'summary', 'habits', 'adjustments'],
+};
+
+function stripJsonCodeFences(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
 app.post('/api/ai/insights', async (c) => {
   const uid = c.get('uid');
+  const requestId = c.get('requestId');
+
   if (!c.env.GEMINI_API_KEY) {
+    logEvent('warn', 'ai_missing_api_key', { requestId, uid });
     return c.json({ error: 'Gemini API key is not configured.' }, 503);
   }
   const allowed = await checkRateLimit(c.env.MALI_KV, `rl:ai:${uid}`, 20, 600);
   if (!allowed) return c.json({ error: 'Too many AI requests. Try again shortly.' }, 429);
 
-  const payload = WorkerAiInsightsSchema.parse(await c.req.json());
-  const systemInstruction =
-    'You are a practical personal finance coach analyzing a monthly spending and budget summary. Keep responses concise. Output JSON with headline, summary, habits (2-3 items with title, detail, tone: good|warn|tip), and adjustments (1-3 items with targetType: budget_item|category_limit|general, exact targetId for budget_item, category for category_limit, title, currentAmount, suggestedAmount, reason). Note notable transfer/withdrawal charges if present.';
+  let bodyJson: unknown;
+  try {
+    bodyJson = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON body', requestId }, 400);
+  }
 
+  const parsedPayload = WorkerAiInsightsSchema.safeParse(bodyJson);
+  if (!parsedPayload.success) {
+    logEvent('warn', 'ai_invalid_payload', {
+      requestId,
+      uid,
+      issues: parsedPayload.error.issues.slice(0, 4),
+    });
+    return c.json({ error: 'Invalid financial summary payload', requestId }, 400);
+  }
+
+  const payload = parsedPayload.data;
+  const systemInstruction =
+    'You are a practical personal finance coach analyzing a monthly spending and budget summary. Keep responses concise. Output JSON with headline, summary, habits (2-3 items with title, detail, tone: good|warn|tip), and adjustments (1-3 items with targetType: budget_item|category_limit|general, exact targetId for budget_item, category for category_limit, title, numeric currentAmount and suggestedAmount with up to 2 decimals, reason). Note notable transfer/withdrawal charges if present.';
+
+  const geminiStart = Date.now();
   const geminiRes = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent?key=${encodeURIComponent(c.env.GEMINI_API_KEY)}`,
     {
@@ -406,24 +579,58 @@ app.post('/api/ai/insights', async (c) => {
         ],
         generationConfig: {
           responseMimeType: 'application/json',
+          responseSchema: WORKER_INSIGHTS_RESPONSE_SCHEMA,
           thinkingConfig: { thinkingLevel: 'LOW' },
         },
       }),
     },
   );
 
+  const geminiLatencyMs = Date.now() - geminiStart;
   if (!geminiRes.ok) {
     const errText = await geminiRes.text();
-    return c.json({ error: errText || 'Gemini request failed' }, 502);
+    let upstreamMessage = errText || 'Gemini request failed';
+    try {
+      const errJson = JSON.parse(errText) as { error?: { message?: string } };
+      if (errJson?.error?.message) upstreamMessage = errJson.error.message;
+    } catch {
+      // keep raw text snippet
+    }
+    logEvent('error', 'ai_gemini_upstream_error', {
+      requestId,
+      uid,
+      upstreamStatus: geminiRes.status,
+      latencyMs: geminiLatencyMs,
+      message: upstreamMessage.slice(0, 300),
+    });
+    return c.json({ error: upstreamMessage.slice(0, 240), requestId }, 502);
   }
 
   const result = (await geminiRes.json()) as {
-    candidates?: { content?: { parts?: { text?: string }[] } }[];
+    candidates?: {
+      finishReason?: string;
+      content?: { parts?: { text?: string; thought?: boolean }[] };
+    }[];
   };
-  const text = result.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  if (!text) return c.json({ error: 'Empty response from Gemini' }, 502);
+  const parts = result.candidates?.[0]?.content?.parts || [];
+  const rawText = parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text as string)
+    .join('')
+    .trim();
 
-  const raw = JSON.parse(text) as {
+  if (!rawText) {
+    logEvent('error', 'ai_gemini_empty_response', {
+      requestId,
+      uid,
+      latencyMs: geminiLatencyMs,
+      finishReason: result.candidates?.[0]?.finishReason,
+      partCount: parts.length,
+    });
+    return c.json({ error: 'Empty response from Gemini', requestId }, 502);
+  }
+
+  let raw: {
     headline?: string;
     summary?: string;
     habits?: { title?: string; detail?: string; tone?: string }[];
@@ -437,6 +644,26 @@ app.post('/api/ai/insights', async (c) => {
       reason?: string;
     }[];
   };
+
+  try {
+    raw = JSON.parse(stripJsonCodeFences(rawText));
+  } catch (parseErr) {
+    logEvent('error', 'ai_gemini_json_parse_error', {
+      requestId,
+      uid,
+      latencyMs: geminiLatencyMs,
+      message: parseErr instanceof Error ? parseErr.message : String(parseErr),
+      preview: rawText.slice(0, 200),
+    });
+    return c.json({ error: 'AI service returned malformed JSON', requestId }, 502);
+  }
+
+  logEvent('info', 'ai_insights_success', {
+    requestId,
+    uid,
+    latencyMs: geminiLatencyMs,
+    month: payload.month,
+  });
 
   const validItemIds = new Set(payload.budgetItems.map((b) => b.id));
   const validCategories = new Set(['necessities', 'debts', 'receivables', 'purchases', 'investments', 'savings']);
@@ -476,10 +703,10 @@ app.post('/api/ai/insights', async (c) => {
         ...(category ? { category } : {}),
         title: String(adj.title || '').slice(0, 80),
         ...(typeof adj.suggestedAmount === 'number' && Number.isFinite(adj.suggestedAmount)
-          ? { suggestedAmount: Math.max(0, Math.round(adj.suggestedAmount)) }
+          ? { suggestedAmount: Math.max(0, truncateTo2Decimals(adj.suggestedAmount)) }
           : {}),
         ...(typeof adj.currentAmount === 'number' && Number.isFinite(adj.currentAmount)
-          ? { currentAmount: Math.max(0, Math.round(adj.currentAmount)) }
+          ? { currentAmount: Math.max(0, truncateTo2Decimals(adj.currentAmount)) }
           : {}),
         reason: String(adj.reason || '').slice(0, 160),
       };
@@ -594,7 +821,11 @@ export default {
           }
         }
         msg.ack();
-      } catch {
+      } catch (err) {
+        logEvent('error', 'queue_job_failed', {
+          kind: job.kind,
+          message: err instanceof Error ? err.message : String(err),
+        });
         msg.retry();
       }
     }
@@ -605,6 +836,8 @@ export default {
     const now = new Date();
     const nowMs = now.getTime();
     const todayIso = now.toISOString().slice(0, 10);
+    let dispatchedCount = 0;
+    let purgedCount = 0;
 
     // 1. Dispatch scheduled weekly/monthly digests stored in KV
     let kvCursor: string | undefined;
@@ -631,9 +864,13 @@ export default {
             });
             schedule.lastSentDate = todayIso;
             await env.MALI_KV.put(entry.name, JSON.stringify(schedule));
+            dispatchedCount++;
           }
-        } catch {
-          // Skip malformed KV entry
+        } catch (err) {
+          logEvent('warn', 'cron_schedule_entry_failed', {
+            key: entry.name,
+            message: err instanceof Error ? err.message : String(err),
+          });
         }
       }
       kvCursor = page.list_complete ? undefined : page.cursor;
@@ -648,6 +885,7 @@ export default {
         if (purgeAfter > 0 && nowMs >= purgeAfter) {
           const email = obj.customMetadata?.email;
           await env.MALI_ARCHIVE.delete(obj.key);
+          purgedCount++;
           if (email) {
             await env.MALI_QUEUE.send({
               kind: 'send_reset_email',
@@ -660,5 +898,11 @@ export default {
       }
       r2Cursor = listed.truncated ? listed.cursor : undefined;
     } while (r2Cursor);
+
+    logEvent('info', 'cron_completed', {
+      todayIso,
+      dispatchedCount,
+      purgedCount,
+    });
   },
 };

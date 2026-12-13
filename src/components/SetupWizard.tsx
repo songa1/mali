@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { ArrowRight, Check, Plus, Sparkles, Trash2 } from 'lucide-react';
-import { getDateKey, getMonthKey } from '@shared/finance';
+import { ArrowRight, Check, Loader2, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { getDateKey, getMonthKey, parseDecimalInput } from '@shared/finance';
 import {
   CURRENCY_META,
   type Account,
@@ -30,7 +30,7 @@ interface SetupWizardProps {
 export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
   const pushToast = useUiStore((s) => s.pushToast);
   const [step, setStep] = useState(0);
-  const [saving, setSaving] = useState(false);
+  const [wizardAction, setWizardAction] = useState<'demo' | 'finish' | null>(null);
 
   const [currency, setCurrency] = useState<CurrencyCode>(profile.currency || 'RWF');
   const [accountsDraft, setAccountsDraft] = useState<Array<{ name: string; type: Account['type']; balance: string }>>([
@@ -59,17 +59,19 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
   const steps = ['Currency', 'Money now', 'Businesses', 'Income', 'Necessities', 'Ready'];
 
   const handleLoadDemo = async () => {
-    setSaving(true);
+    if (wizardAction) return;
+    setWizardAction('demo');
     try {
       await loadDemoData(uid);
       pushToast({ message: 'Demo workspace loaded', tone: 'success' });
     } finally {
-      setSaving(false);
+      setWizardAction(null);
     }
   };
 
   const handleFinish = async () => {
-    setSaving(true);
+    if (wizardAction) return;
+    setWizardAction('finish');
     try {
       const validAccounts = accountsDraft.filter((a) => a.name.trim());
       if (validAccounts.length === 0) {
@@ -79,7 +81,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
           await createOrUpdateAccount(uid, {
             name: a.name.trim(),
             type: a.type,
-            openingBalance: parseInt(a.balance || '0', 10) || 0,
+            openingBalance: parseDecimalInput(a.balance, { allowNegative: true }),
           });
         }
       }
@@ -95,7 +97,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
         if (s.name.trim()) {
           const created = await saveIncomeStream(uid, {
             name: s.name.trim(),
-            expectedAmount: parseInt(s.expected || '0', 10) || 0,
+            expectedAmount: parseDecimalInput(s.expected),
             frequency: s.frequency,
             nextDueDate: today,
           });
@@ -103,7 +105,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
             await saveIncomeSource(uid, {
               streamId: created.id,
               name: s.sourceName.trim(),
-              expectedAmount: parseInt(s.expected || '0', 10) || 0,
+              expectedAmount: parseDecimalInput(s.expected),
             });
           }
         }
@@ -114,7 +116,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
         .map((n) => ({
           title: n.title.trim().slice(0, 80),
           category: 'necessities' as const,
-          plannedAmount: Math.max(0, parseInt(n.planned || '0', 10) || 0),
+          plannedAmount: parseDecimalInput(n.planned),
         }));
 
       const currentMonth = getMonthKey();
@@ -141,7 +143,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
       });
       pushToast({ message: 'Mali is ready', tone: 'success' });
     } finally {
-      setSaving(false);
+      setWizardAction(null);
     }
   };
 
@@ -192,12 +194,16 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
               </div>
               <button
                 type="button"
-                disabled={saving}
+                disabled={wizardAction !== null}
                 onClick={handleLoadDemo}
-                className="mt-6 w-full min-h-[44px] rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 inline-flex items-center justify-center gap-2"
+                className="mt-6 w-full min-h-[44px] rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 inline-flex items-center justify-center gap-2 disabled:opacity-60"
               >
-                <Sparkles className="w-4 h-4 text-[#0D7A5F]" />
-                Load Rwanda sample data instead
+                {wizardAction === 'demo' ? (
+                  <Loader2 className="w-4 h-4 text-[#0D7A5F] animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4 text-[#0D7A5F]" />
+                )}
+                {wizardAction === 'demo' ? 'Loading...' : 'Load Rwanda sample data instead'}
               </button>
             </div>
           )}
@@ -238,7 +244,8 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
                     </select>
                     <input
                       type="number"
-                      inputMode="numeric"
+                      inputMode="decimal"
+                      step="0.01"
                       value={acc.balance}
                       onChange={(e) => {
                         const copy = [...accountsDraft];
@@ -338,7 +345,9 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
                       />
                       <input
                         type="number"
-                        inputMode="numeric"
+                        inputMode="decimal"
+                        min={0}
+                        step="0.01"
                         value={s.expected}
                         onChange={(e) => {
                           const c = [...streamsDraft];
@@ -417,7 +426,9 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
                     />
                     <input
                       type="number"
-                      inputMode="numeric"
+                      inputMode="decimal"
+                      min={0}
+                      step="0.01"
                       value={n.planned}
                       onChange={(e) => {
                         const c = [...necessitiesDraft];
@@ -491,12 +502,12 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
           ) : (
             <button
               type="button"
-              disabled={saving}
+              disabled={wizardAction !== null}
               onClick={handleFinish}
               className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
             >
-              <Check className="w-4 h-4" />
-              {saving ? 'Generating...' : 'Generate month'}
+              {wizardAction === 'finish' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+              {wizardAction === 'finish' ? 'Generating...' : 'Generate month'}
             </button>
           )}
         </div>
