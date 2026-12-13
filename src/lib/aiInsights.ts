@@ -14,6 +14,7 @@ import type {
   Transaction,
 } from '@shared/schemas';
 import { auth } from './firebase';
+import { saveAiAnalysisLog } from './maliData';
 
 export interface AiHabitInsight {
   title: string;
@@ -22,6 +23,7 @@ export interface AiHabitInsight {
 }
 
 export interface AiBudgetAdjustment {
+  id?: string;
   targetType: 'budget_item' | 'category_limit' | 'general';
   targetId?: string;
   category?: BudgetCategory;
@@ -32,6 +34,7 @@ export interface AiBudgetAdjustment {
 }
 
 export interface AiInsightsResult {
+  analysisId?: string;
   headline: string;
   summary: string;
   habits: AiHabitInsight[];
@@ -206,7 +209,7 @@ export function getCachedAiInsights(
 export async function fetchAiInsights(
   uid: string,
   payload: AiInsightsPayload,
-  options?: { forceRefresh?: boolean },
+  options?: { forceRefresh?: boolean; source?: 'budget' | 'reports' },
 ): Promise<AiInsightsResult> {
   if (!options?.forceRefresh) {
     const cached = getCachedAiInsights(uid, payload);
@@ -251,12 +254,46 @@ export async function fetchAiInsights(
     }
   }
 
+  const normalizedAdjustments = (result.adjustments ?? []).slice(0, 6).map((adj, idx) => ({
+    ...adj,
+    id: adj.id || `adj_${idx}`,
+  }));
+  let finalResult: AiInsightsResult = {
+    ...result,
+    adjustments: normalizedAdjustments,
+  };
+
+  try {
+    const saved = await saveAiAnalysisLog(uid, {
+      month: payload.month,
+      currency: payload.currency,
+      source: options?.source ?? 'budget',
+      headline: finalResult.headline,
+      summary: finalResult.summary,
+      habits: finalResult.habits ?? [],
+      adjustments: normalizedAdjustments,
+      snapshot: {
+        earned: payload.earned,
+        spent: payload.spent,
+        totalCharges: payload.totalCharges,
+        savingsRatePct: payload.savingsRatePct,
+      },
+    });
+    finalResult = {
+      ...finalResult,
+      analysisId: saved.id,
+      adjustments: saved.adjustments,
+    };
+  } catch {
+    // Keep live AI result usable even if Firestore log write fails temporarily
+  }
+
   if (typeof window !== 'undefined') {
     try {
-      sessionStorage.setItem(getCacheKey(uid, payload), JSON.stringify(result));
+      sessionStorage.setItem(getCacheKey(uid, payload), JSON.stringify(finalResult));
     } catch {
       // Ignore storage quota issues
     }
   }
-  return result;
+  return finalResult;
 }

@@ -13,6 +13,7 @@ import {
 import type {
   Account,
   ActivityLog,
+  AiAnalysisLog,
   BudgetItem,
   Business,
   Debt,
@@ -23,6 +24,7 @@ import type {
   NotificationItem,
   Person,
   RecurringTransaction,
+  SavingsGoal,
   Task,
   Transaction,
   TransactionGroup,
@@ -55,9 +57,11 @@ export interface MaliUserData {
   transactionGroups: TransactionGroup[];
   recurringTransactions: RecurringTransaction[];
   tasks: Task[];
+  savingsGoals: SavingsGoal[];
   expectedIncomeEvents: ExpectedIncomeEvent[];
   notifications: NotificationItem[];
   activityLogs: ActivityLog[];
+  aiAnalyses: AiAnalysisLog[];
   referralCount: number;
 }
 
@@ -85,9 +89,11 @@ export function useMaliUser(): MaliUserData {
   const [transactionGroups, setTransactionGroups] = useState<TransactionGroup[]>([]);
   const [recurringTransactions, setRecurringTransactions] = useState<RecurringTransaction[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [savingsGoals, setSavingsGoals] = useState<SavingsGoal[]>([]);
   const [expectedIncomeEvents, setExpectedIncomeEvents] = useState<ExpectedIncomeEvent[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [activityLogs, setActivityLogs] = useState<ActivityLog[]>([]);
+  const [aiAnalyses, setAiAnalyses] = useState<AiAnalysisLog[]>([]);
   const [referralCount, setReferralCount] = useState(0);
 
   useEffect(() => {
@@ -121,9 +127,11 @@ export function useMaliUser(): MaliUserData {
         setTransactionGroups([]);
         setRecurringTransactions([]);
         setTasks([]);
+        setSavingsGoals([]);
         setExpectedIncomeEvents([]);
         setNotifications([]);
         setActivityLogs([]);
+        setAiAnalyses([]);
         setReferralCount(0);
         resetBudgetStore();
       }
@@ -177,6 +185,7 @@ export function useMaliUser(): MaliUserData {
     watchCollection<TransactionGroup>('transactionGroups', setTransactionGroups, 100);
     watchCollection<RecurringTransaction>('recurringTransactions', setRecurringTransactions, 100);
     watchCollection<Task>('tasks', setTasks, 150);
+    watchCollection<SavingsGoal>('savingsGoals', setSavingsGoals, 100);
     watchCollection<ExpectedIncomeEvent>('expectedIncomeEvents', setExpectedIncomeEvents, 50);
     watchCollection<NotificationItem>('notifications', setNotifications, 50);
 
@@ -199,6 +208,28 @@ export function useMaliUser(): MaliUserData {
           setActivityLogs(list);
         },
         (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/activityLogs`),
+      ),
+    );
+
+    unsubs.push(
+      onSnapshot(
+        query(collection(db, 'users', uid, 'aiAnalyses'), where('ownerId', '==', uid), limit(60)),
+        (snap) => {
+          const list = snap.docs.map((d) => d.data() as AiAnalysisLog);
+          const toMs = (ts: unknown) => {
+            if (!ts) return 0;
+            if (typeof ts === 'object' && ts !== null && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+              return (ts as { toMillis: () => number }).toMillis();
+            }
+            if (typeof ts === 'object' && ts !== null && 'seconds' in ts) {
+              return Number((ts as { seconds: number }).seconds) * 1000;
+            }
+            return 0;
+          };
+          list.sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
+          setAiAnalyses(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/aiAnalyses`),
       ),
     );
 
@@ -306,9 +337,11 @@ export function useMaliUser(): MaliUserData {
     transactionGroups,
     recurringTransactions,
     tasks,
+    savingsGoals,
     expectedIncomeEvents,
     notifications,
     activityLogs,
+    aiAnalyses,
     referralCount,
   };
 }

@@ -11,6 +11,8 @@ import {
   Layers,
   Loader2,
   PieChart,
+  PiggyBank,
+  Plus,
   Repeat,
   Search,
   TrendingUp,
@@ -20,11 +22,13 @@ import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
   computeBudgetProgress,
   computeNetSummary,
+  computeSavingsGoalProgress,
   formatMoney,
   getDateKey,
   getMonthKey,
   getUpcomingRecurringReminders,
   isChargeTransaction,
+  isSavingsTransaction,
   isSpendTransactionType,
   parseDecimalInput,
   truncateTo2Decimals,
@@ -51,6 +55,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     transactions,
     recurringTransactions,
     tasks,
+    savingsGoals,
     expectedIncomeEvents,
   } = data;
 
@@ -91,6 +96,13 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     () => debts.filter((d) => d.direction === 'theyOwe' && d.status === 'open' && d.remainingBalance > 0),
     [debts],
   );
+  const homeSavingsSummary = useMemo(() => {
+    const active = savingsGoals.filter((g) => g.status !== 'archived');
+    const totalSaved = truncateTo2Decimals(active.reduce((acc, g) => acc + g.savedAmount, 0));
+    const totalTarget = truncateTo2Decimals(active.reduce((acc, g) => acc + g.targetAmount, 0));
+    const prog = computeSavingsGoalProgress(totalSaved, totalTarget);
+    return { goals: active, totalSaved, totalTarget, pct: prog.pct };
+  }, [savingsGoals]);
 
   const monthStats = useMemo(() => {
     const monthTxs = transactions.filter((t) => t.month === currentMonth);
@@ -321,6 +333,12 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
 
   const getEntryDisplay = (tx: Transaction) => {
     const txCurrency = accounts.find((a) => a.id === tx.accountId)?.currency || currency;
+    const isSaving = isSavingsTransaction(tx, budgetItems);
+    const linkedBi = tx.budgetItemId ? budgetItems.find((b) => b.id === tx.budgetItemId) : undefined;
+    const goalId = tx.savingsGoalId || linkedBi?.savingsGoalId;
+    const linkedGoal = goalId ? savingsGoals.find((g) => g.id === goalId) : undefined;
+    const savingTag = linkedGoal ? `Saving · ${linkedGoal.title}` : 'Saving';
+
     switch (tx.type) {
       case 'income':
         return {
@@ -369,19 +387,19 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         return {
           text: formatMoney(tx.amount, txCurrency),
           cls: 'text-slate-600 dark:text-slate-300',
-          tag: 'Transfer',
+          tag: isSaving ? savingTag : 'Transfer',
         };
       case 'business_investment':
         return {
           text: formatMoney(-tx.amount, txCurrency, { signed: true }),
           cls: 'text-slate-900 dark:text-slate-100',
-          tag: 'Biz in',
+          tag: isSaving ? savingTag : 'Biz in',
         };
       default:
         return {
           text: formatMoney(-tx.amount, txCurrency, { signed: true }),
           cls: 'text-slate-900 dark:text-slate-100',
-          tag: isChargeTransaction(tx) ? 'Item charges' : null,
+          tag: isChargeTransaction(tx) ? 'Item charges' : isSaving ? savingTag : null,
         };
     }
   };
@@ -736,6 +754,92 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         </section>
       )}
 
+      {/* Savings Goals Snapshot */}
+      {homeSavingsSummary.goals.length > 0 && (
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <PiggyBank className="w-4 h-4 text-[#0D7A5F] shrink-0" />
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Savings goals
+                </h2>
+                <p className="text-xs font-money text-slate-500 dark:text-slate-400">
+                  {formatMoney(homeSavingsSummary.totalSaved, currency)} /{' '}
+                  {formatMoney(homeSavingsSummary.totalTarget, currency, { withSymbol: true })} ({homeSavingsSummary.pct}%)
+                </p>
+              </div>
+            </div>
+            <Link
+              to="/budget?tab=savings"
+              className="text-xs font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline inline-flex items-center gap-1 shrink-0"
+            >
+              Manage <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {homeSavingsSummary.goals.slice(0, 4).map((g) => {
+              const gp = computeSavingsGoalProgress(g.savedAmount, g.targetAmount, g.allocatedFromBudget);
+              const linkedBiz = g.businessId ? businesses.find((b) => b.id === g.businessId) : undefined;
+              return (
+                <div
+                  key={g.id}
+                  className="rounded-xl border border-slate-100 dark:border-slate-800 p-3 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {g.title}
+                      </div>
+                      {linkedBiz && (
+                        <Link
+                          to={`/business/${linkedBiz.id}`}
+                          className="text-[11px] font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+                        >
+                          <Briefcase className="w-3 h-3" />
+                          {linkedBiz.name}
+                        </Link>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAddSheet({
+                          type: 'expense',
+                          savingsGoalId: g.id,
+                          budgetItemId: g.budgetItemId,
+                          businessId: g.businessId,
+                          note: g.title,
+                        })
+                      }
+                      aria-label={`Contribute to ${g.title}`}
+                      className="min-h-[30px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Save
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${gp.completed ? 'bg-emerald-600' : 'bg-[#0D7A5F]'}`}
+                      style={{ width: `${gp.pct}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-money text-slate-500 dark:text-slate-400">
+                    <span>
+                      {formatMoney(gp.saved, currency, { compact: true })} /{' '}
+                      {formatMoney(gp.target, currency, { compact: true })}
+                    </span>
+                    <span>{gp.rawPct}%</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Alerts + 7-Day Spending */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <section className="lg:col-span-6 rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
@@ -1071,11 +1175,19 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                               className={
                                 tx.type === 'debt_borrowed' || (tx.type === 'business_draw' && tx.businessDrawKind === 'loan')
                                   ? 'text-amber-700 dark:text-amber-400 font-medium'
-                                  : ''
+                                  : isSavingsTransaction(tx, budgetItems)
+                                    ? 'text-[#0D7A5F] dark:text-emerald-400 font-medium'
+                                    : ''
                               }
                             >
                               {display.tag}
                             </span>
+                          </>
+                        )}
+                        {tx.businessId && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{businesses.find((b) => b.id === tx.businessId)?.name || 'Business'}</span>
                           </>
                         )}
                         {tx.taskId && (

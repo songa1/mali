@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowDownRight, ArrowUpRight, Download, Loader2, Mail } from 'lucide-react';
+import { ArrowDownRight, ArrowRight, ArrowUpRight, Download, Loader2, Mail, PiggyBank } from 'lucide-react';
 import {
   Bar,
   BarChart,
@@ -16,11 +16,13 @@ import {
 } from 'recharts';
 import {
   computeBusinessPosition,
+  computeSavingsGoalProgress,
   computeTransactionChargesSummary,
   formatMoney,
   formatMonthLabel,
   getMonthKey,
   isChargeTransaction,
+  isSavingsTransaction,
   shiftMonth,
   truncateTo2Decimals,
 } from '@shared/finance';
@@ -42,6 +44,7 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
     debts,
     businesses,
     tasks,
+    savingsGoals,
     transactionGroups,
   } = data;
 
@@ -161,6 +164,27 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
     const paid = periodTxs.filter((t) => t.type === 'debt_payment').reduce((a, t) => a + t.amount, 0);
     return { iOwe, theyOwe, paid };
   }, [debts, periodTxs]);
+
+  const savingsReport = useMemo(() => {
+    const activeGoals = savingsGoals.filter((g) => g.status !== 'archived');
+    const totalSaved = truncateTo2Decimals(activeGoals.reduce((a, g) => a + g.savedAmount, 0));
+    const totalTarget = truncateTo2Decimals(activeGoals.reduce((a, g) => a + g.targetAmount, 0));
+    const progress = computeSavingsGoalProgress(totalSaved, totalTarget);
+    const periodSavingsTxs = periodTxs.filter(
+      (t) => t.type !== 'income' && isSavingsTransaction(t, budgetItems),
+    );
+    const periodSavedSpent = truncateTo2Decimals(
+      periodSavingsTxs.reduce((a, t) => a + t.amount, 0),
+    );
+    return {
+      goals: activeGoals,
+      totalSaved,
+      totalTarget,
+      pct: progress.pct,
+      periodSavedSpent,
+      periodCount: periodSavingsTxs.length,
+    };
+  }, [savingsGoals, periodTxs, budgetItems]);
 
   const exportCsv = () => {
     const header = 'date,type,amount,accountId,note,businessId,taskId\n';
@@ -319,7 +343,7 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
       </div>
 
       {/* Compact AI Spending & Budget Insights */}
-      <CompactAiInsights data={data} activeMonth={activeMonth} />
+      <CompactAiInsights data={data} activeMonth={activeMonth} source="reports" />
 
       {/* Income Planned vs Actual + Category Donut */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -488,6 +512,61 @@ export const ReportsPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = (
           </div>
         )}
       </section>
+
+      {/* Savings Goals & Contributions Report */}
+      {(savingsReport.goals.length > 0 || savingsReport.periodCount > 0) && (
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <PiggyBank className="w-4 h-4 text-[#0D7A5F]" />
+                Savings goals &amp; contributions
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {savingsReport.periodCount} savings {savingsReport.periodCount === 1 ? 'entry' : 'entries'} this period (
+                <span className="font-money font-semibold">
+                  {formatMoney(savingsReport.periodSavedSpent, currency, { withSymbol: true })}
+                </span>
+                )
+              </p>
+            </div>
+            <Link
+              to="/budget?tab=savings"
+              className="text-xs font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+            >
+              Savings tracker <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+
+          {savingsReport.goals.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              {savingsReport.goals.map((g) => {
+                const gp = computeSavingsGoalProgress(g.savedAmount, g.targetAmount, g.allocatedFromBudget);
+                const biz = g.businessId ? businesses.find((b) => b.id === g.businessId) : undefined;
+                return (
+                  <div key={g.id} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                        {g.title}
+                        {biz ? ` · ${biz.name}` : ''}
+                      </span>
+                      <span className="font-money font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                        {formatMoney(gp.saved, currency, { compact: true })} / {formatMoney(gp.target, currency, { compact: true })} ({gp.rawPct}%)
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${gp.completed ? 'bg-emerald-600' : 'bg-[#0D7A5F]'}`}
+                        style={{ width: `${gp.pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Debts, Businesses & Task Costs */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

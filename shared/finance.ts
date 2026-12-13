@@ -789,3 +789,45 @@ export function computeTransactionChargesSummary(
   return { totalCharged, count, byParentType, byAccount, entries };
 }
 
+export function computeSavingsGoalProgress(
+  savedAmount: number,
+  targetAmount: number,
+  allocatedFromBudget = 0,
+): {
+  saved: number;
+  target: number;
+  allocated: number;
+  remaining: number;
+  pct: number;
+  rawPct: number;
+  completed: boolean;
+} {
+  const saved = Math.max(0, truncateTo2Decimals(savedAmount));
+  const target = Math.max(0, truncateTo2Decimals(targetAmount));
+  const allocated = Math.max(0, truncateTo2Decimals(allocatedFromBudget));
+  const remaining = Math.max(0, truncateTo2Decimals(target - saved));
+  const rawPct = target > 0 ? truncateTo2Decimals((saved / target) * 100) : saved > 0 ? 100 : 0;
+  const pct = Math.min(100, rawPct);
+  return {
+    saved,
+    target,
+    allocated,
+    remaining,
+    pct,
+    rawPct,
+    completed: target > 0 && saved >= target,
+  };
+}
+
+export function isSavingsTransaction(
+  tx: Pick<Transaction, 'savingsGoalId' | 'budgetItemId' | 'type' | 'freeCategory'>,
+  budgetItems: Array<Pick<BudgetItem, 'id' | 'category'>> = [],
+): boolean {
+  if (tx.savingsGoalId) return true;
+  if (tx.freeCategory?.toLowerCase() === 'savings') return true;
+  if (tx.budgetItemId) {
+    const bi = budgetItems.find((b) => b.id === tx.budgetItemId);
+    if (bi?.category === 'savings') return true;
+  }
+  return false;
+}

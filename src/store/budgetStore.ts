@@ -93,6 +93,7 @@ interface BudgetStoreState {
       title: string;
       plannedAmount: number;
       businessId?: string;
+      savingsGoalId?: string;
       sortOrder?: number;
     },
   ) => Promise<BudgetItem>;
@@ -109,6 +110,7 @@ interface BudgetStoreState {
       personId?: string;
       businessId?: string;
       debtId?: string;
+      savingsGoalId?: string;
       sortOrder?: number;
     },
   ) => Promise<BudgetItem>;

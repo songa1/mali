@@ -1,23 +1,38 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
   CheckCircle2,
   Circle,
   Flag,
+  History,
   Layers,
   Loader2,
   Pencil,
   Plus,
   Search,
+  StickyNote,
   Trash2,
 } from 'lucide-react';
 import { computeTaskProgress, formatMoney, getDateKey } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { Subtask, Task, TaskPriority, TaskStatus } from '@shared/schemas';
+import type {
+  Subtask,
+  Task,
+  TaskHistoryAction,
+  TaskPriority,
+  TaskStatus,
+} from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
-import { attachSpendToTask, deleteTask, makeId, saveTask } from '../lib/maliData';
+import {
+  addTaskNote,
+  attachSpendToTask,
+  deleteTask,
+  deleteTaskNote,
+  makeId,
+  saveTask,
+} from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
 type TaskFilter = 'active' | 'today' | 'upcoming' | 'priority' | 'association' | 'done';
@@ -36,8 +51,48 @@ const PRIORITY_RANK: Record<TaskPriority, number> = {
   low: 3,
 };
 
+const HISTORY_ACTION_LABELS: Record<TaskHistoryAction, string> = {
+  created: 'Created',
+  status: 'Status',
+  edited: 'Edited',
+  subtask_added: 'Subtask',
+  subtask_toggled: 'Subtask',
+  note_added: 'Note',
+  note_deleted: 'Note',
+  spend_linked: 'Spend',
+};
+
+function formatTaskTimestamp(raw: string | unknown): string {
+  if (!raw) return '';
+  let d: Date | null = null;
+  if (typeof raw === 'string') {
+    d = new Date(raw);
+  } else if (typeof raw === 'object' && raw !== null && 'toDate' in raw && typeof (raw as { toDate: () => Date }).toDate === 'function') {
+    d = (raw as { toDate: () => Date }).toDate();
+  }
+  if (!d || Number.isNaN(d.getTime())) return typeof raw === 'string' ? raw : '';
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function toTimestampMs(raw: string | unknown): number {
+  if (!raw) return 0;
+  if (typeof raw === 'string') {
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof raw === 'object' && raw !== null && 'toDate' in raw && typeof (raw as { toDate: () => Date }).toDate === 'function') {
+    return (raw as { toDate: () => Date }).toDate().getTime();
+  }
+  return 0;
+}
+
 export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
-  const { user, profile, tasks, people, businesses, transactions, transactionGroups } = data;
+  const { user, profile, tasks, people, businesses, transactions, transactionGroups, activityLogs } = data;
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -76,9 +131,49 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
 
   // Detail & Spend Prompt state
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
+  const [newNoteText, setNewNoteText] = useState('');
+  const [addingNote, setAddingNote] = useState(false);
+  const [deletingNoteId, setDeletingNoteId] = useState<string | null>(null);
   const [spendPromptTask, setSpendPromptTask] = useState<Task | null>(null);
   const [attachTxIds, setAttachTxIds] = useState<string[]>([]);
   const [attachGroupIds, setAttachGroupIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!selectedTask) return;
+    const live = tasks.find((t) => t.id === selectedTask.id);
+    if (live) setSelectedTask(live);
+  }, [tasks]);
+
+  const timelineEntries = useMemo(() => {
+    if (!selectedTask) return [];
+    const base = (selectedTask.history ?? []).map((h) => ({
+      id: h.id,
+      action: h.action,
+      summary: h.summary,
+      detail: h.detail,
+      timestamp: h.timestamp,
+      ms: toTimestampMs(h.timestamp),
+    }));
+    const earliestBaseMs =
+      base.length > 0 ? Math.min(...base.map((b) => b.ms || Date.now())) : Number.POSITIVE_INFINITY;
+
+    const legacyLogs = activityLogs
+      .filter((log) => log.entityType === 'task' && log.entityId === selectedTask.id)
+      .map((log) => {
+        const ms = toTimestampMs(log.createdAt);
+        return {
+          id: log.id,
+          action: 'edited' as TaskHistoryAction,
+          summary: log.summary,
+          detail: log.after || log.before,
+          timestamp: log.createdAt,
+          ms,
+        };
+      })
+      .filter((l) => base.length === 0 || (l.ms > 0 && l.ms < earliestBaseMs - 5000));
+
+    return [...base, ...legacyLogs].sort((a, b) => b.ms - a.ms);
+  }, [selectedTask, activityLogs]);
 
   const filteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -165,7 +260,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
     const nextProgress = computeTaskProgress(nextSubs, task.progress);
     const updated: Task = { ...task, subtasks: nextSubs, progress: nextProgress };
     setSelectedTask(updated);
-    await saveTask(user.uid, updated);
+    const saved = await saveTask(user.uid, updated);
+    setSelectedTask(saved);
   };
 
   const addSubtask = async () => {
@@ -180,15 +276,43 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       const updated: Task = { ...selectedTask, subtasks: nextSubs, progress: nextProgress };
       setSelectedTask(updated);
       setNewSubtaskTitle('');
-      await saveTask(user.uid, updated);
+      const saved = await saveTask(user.uid, updated);
+      setSelectedTask(saved);
     } finally {
       setAddingSubtask(false);
+    }
+  };
+
+  const handleAddNote = async () => {
+    if (!user || !selectedTask || !newNoteText.trim() || addingNote) return;
+    setAddingNote(true);
+    try {
+      const saved = await addTaskNote(user.uid, selectedTask, newNoteText);
+      setSelectedTask(saved);
+      setNewNoteText('');
+      pushToast({ message: 'Note added', tone: 'success' });
+    } finally {
+      setAddingNote(false);
+    }
+  };
+
+  const handleDeleteNote = async (noteId: string) => {
+    if (!user || !selectedTask || deletingNoteId) return;
+    setDeletingNoteId(noteId);
+    try {
+      const saved = await deleteTaskNote(user.uid, selectedTask, noteId);
+      setSelectedTask(saved);
+      pushToast({ message: 'Note removed', tone: 'neutral' });
+    } finally {
+      setDeletingNoteId(null);
     }
   };
 
   const openTaskDetail = (task: Task) => {
     setSelectedTask(task);
     setEditingTask(false);
+    setNewNoteText('');
+    setNewSubtaskTitle('');
     setEditTitle(task.title);
     setEditDesc(task.description || '');
     setEditPriority(task.priority);
@@ -324,6 +448,14 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
               <>
                 <span aria-hidden="true">·</span>
                 <span>with: {collabNames.join(', ')}</span>
+              </>
+            )}
+            {(task.notes?.length ?? 0) > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {task.notes.length} {task.notes.length === 1 ? 'note' : 'notes'}
+                </span>
               </>
             )}
           </div>
@@ -765,7 +897,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                     setSelectedTask(updated);
                     setUpdatingStatus(true);
                     try {
-                      await saveTask(user.uid, updated);
+                      const saved = await saveTask(user.uid, updated);
+                      setSelectedTask(saved);
                     } finally {
                       setUpdatingStatus(false);
                     }
@@ -831,6 +964,68 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                 </div>
               </div>
 
+              {/* Notes inside task */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-500 inline-flex items-center gap-1.5">
+                    <StickyNote className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                    Notes ({(selectedTask.notes ?? []).length})
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  <textarea
+                    rows={2}
+                    value={newNoteText}
+                    onChange={(e) => setNewNoteText(e.target.value)}
+                    placeholder="Add progress note, update, or blocker..."
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent p-2.5 text-xs"
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      disabled={addingNote || !newNoteText.trim()}
+                      onClick={() => void handleAddNote()}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {addingNote && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {addingNote ? 'Saving...' : 'Add note'}
+                    </button>
+                  </div>
+                </div>
+                {(selectedTask.notes ?? []).length > 0 && (
+                  <div className="space-y-2 max-h-48 overflow-y-auto">
+                    {[...(selectedTask.notes ?? [])].reverse().map((n) => (
+                      <div
+                        key={n.id}
+                        className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 p-2.5 flex items-start justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words">
+                            {n.text}
+                          </p>
+                          <div className="mt-1 text-[10px] text-slate-400">
+                            {formatTaskTimestamp(n.createdAt)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={deletingNoteId === n.id}
+                          onClick={() => void handleDeleteNote(n.id)}
+                          aria-label="Delete note"
+                          className="min-h-[32px] min-w-[32px] shrink-0 flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-50"
+                        >
+                          {deletingNoteId === n.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {/* Linked Spending */}
               <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
                 <div className="text-xs font-semibold text-slate-500">Linked spending</div>
@@ -870,6 +1065,43 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Task History Timeline */}
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
+                <div className="text-xs font-semibold text-slate-500 inline-flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                  History ({timelineEntries.length})
+                </div>
+                {timelineEntries.length === 0 ? (
+                  <p className="text-xs text-slate-400">No recorded activity yet.</p>
+                ) : (
+                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                    {timelineEntries.map((entry) => (
+                      <div key={entry.id} className="flex items-start gap-2.5 text-xs">
+                        <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-[#0D7A5F] shrink-0" aria-hidden="true" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="font-medium text-slate-800 dark:text-slate-200">
+                              <span className="text-[#0D7A5F] dark:text-emerald-400 font-semibold mr-1.5">
+                                {HISTORY_ACTION_LABELS[entry.action]}
+                              </span>
+                              {entry.summary}
+                            </span>
+                            <span className="text-[10px] text-slate-400 shrink-0">
+                              {formatTaskTimestamp(entry.timestamp)}
+                            </span>
+                          </div>
+                          {entry.detail && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {entry.detail}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           ))}

@@ -34,6 +34,8 @@ import {
 import {
   AccountSchema,
   ActivityLogSchema,
+  AiAnalysisActionEntrySchema,
+  AiAnalysisLogSchema,
   BudgetItemSchema,
   BusinessSchema,
   CategoryLimitsSchema,
@@ -44,12 +46,18 @@ import {
   MonthContainerSchema,
   PersonSchema,
   RecurringTransactionSchema,
+  SavingsGoalSchema,
+  TaskHistoryEntrySchema,
+  TaskNoteSchema,
   TaskSchema,
   TransactionGroupSchema,
   TransactionSchema,
   type Account,
   type ActivityLogAction,
   type ActivityLogEntity,
+  type AiAnalysisActionEntry,
+  type AiAnalysisActionType,
+  type AiAnalysisLog,
   type BudgetCategory,
   type BudgetItem,
   type Business,
@@ -65,7 +73,11 @@ import {
   type Person,
   type RecurringFrequency,
   type RecurringTransaction,
+  type SavingsGoal,
   type Task,
+  type TaskHistoryAction,
+  type TaskHistoryEntry,
+  type TaskNote,
   type Transaction,
   type TransactionGroup,
   type TransactionType,
@@ -697,6 +709,7 @@ export async function saveBudgetItem(
     personId?: string;
     businessId?: string;
     debtId?: string;
+    savingsGoalId?: string;
     status?: BudgetItem['status'];
     carriedFromMonth?: string;
     sortOrder?: number;
@@ -719,6 +732,7 @@ export async function saveBudgetItem(
       personId: input.personId || undefined,
       businessId: input.businessId || undefined,
       debtId: input.debtId || undefined,
+      savingsGoalId: input.savingsGoalId || undefined,
       status: input.status ?? prog.status,
       carriedFromMonth: input.carriedFromMonth || undefined,
       sortOrder: input.sortOrder ?? 0,
@@ -740,6 +754,7 @@ export async function saveBudgetItem(
         personId: parsed.personId !== undefined ? parsed.personId : deleteField(),
         businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
         debtId: parsed.debtId !== undefined ? parsed.debtId : deleteField(),
+        savingsGoalId: parsed.savingsGoalId !== undefined ? parsed.savingsGoalId : deleteField(),
         updatedAt: serverTimestamp(),
       });
       await logActivity(uid, {
@@ -888,6 +903,7 @@ export interface RecordTransactionInput {
   businessName?: string;
   businessDrawKind?: 'income' | 'loan';
   taskId?: string;
+  savingsGoalId?: string;
   incomeStreamId?: string;
   incomeSourceId?: string;
   expectedIncomeEventId?: string;
@@ -896,6 +912,15 @@ export interface RecordTransactionInput {
   chargesBudgetItemId?: string;
   currency?: CurrencyCode;
   notificationPrefs?: NotificationPrefs;
+}
+
+function isSavingsFundingType(type: TransactionType): boolean {
+  return type === 'expense' || type === 'transfer' || type === 'business_investment';
+}
+
+function resolveSavingsGoalStatus(savedAmount: number, targetAmount: number, currentStatus: SavingsGoal['status']): SavingsGoal['status'] {
+  if (currentStatus === 'archived') return 'archived';
+  return truncateTo2Decimals(savedAmount) >= truncateTo2Decimals(targetAmount) ? 'completed' : 'active';
 }
 
 function buildChargeNote(input: {
@@ -1003,6 +1028,7 @@ export async function recordTransaction(
       businessId: resolvedBusinessId || undefined,
       businessDrawKind: input.businessDrawKind || undefined,
       taskId: input.taskId || undefined,
+      savingsGoalId: input.savingsGoalId || undefined,
       incomeStreamId: input.incomeStreamId || undefined,
       incomeSourceId: input.incomeSourceId || undefined,
       expectedIncomeEventId: input.expectedIncomeEventId || undefined,
@@ -1075,6 +1101,13 @@ export async function recordTransaction(
       if (taskRef) {
         taskSnap = await trx.get(taskRef);
       }
+
+      const linkedBi = txParsed.budgetItemId ? (budgetSnaps.get(txParsed.budgetItemId)?.data() as BudgetItem | undefined) : undefined;
+      const resolvedGoalId = isSavingsFundingType(txParsed.type)
+        ? txParsed.savingsGoalId || linkedBi?.savingsGoalId
+        : undefined;
+      const goalRef = resolvedGoalId ? doc(db, 'users', uid, 'savingsGoals', resolvedGoalId) : null;
+      const goalSnap = goalRef ? await trx.get(goalRef) : null;
 
       // 1. Account balance deltas (parent + linked charge combined per account)
       const deltas = getAccountDeltas(txParsed);
@@ -1172,22 +1205,43 @@ export async function recordTransaction(
         }
       }
 
-      // 4. Task spend link
+      // 4. Task spend link + history
       if (taskRef && taskSnap?.exists()) {
         const t = taskSnap.data() as Task;
         const nextLinked = t.linkedTransactionIds.includes(txId)
           ? t.linkedTransactionIds
           : [...t.linkedTransactionIds, txId].slice(0, 100);
+        const nextHistory = appendTaskHistory(t.history, {
+          action: 'spend_linked',
+          summary: `Recorded spend (${amount})`,
+          detail: txParsed.note || txParsed.type,
+        });
         trx.update(taskRef, {
           linkedTransactionIds: nextLinked,
           totalSpent: truncateTo2Decimals(t.totalSpent + amount),
+          history: nextHistory,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // 4b. Savings goal contribution update
+      if (goalRef && goalSnap?.exists()) {
+        const g = goalSnap.data() as SavingsGoal;
+        const nextSaved = truncateTo2Decimals(g.savedAmount + amount);
+        trx.update(goalRef, {
+          savedAmount: nextSaved,
+          status: resolveSavingsGoalStatus(nextSaved, g.targetAmount, g.status),
           updatedAt: serverTimestamp(),
         });
       }
 
       // 5. Write transaction doc (+ linked charge expense doc if present)
-      trx.set(doc(db, 'users', uid, 'transactions', txId), {
+      const finalTxDoc = stripUndefined({
         ...txParsed,
+        savingsGoalId: resolvedGoalId || txParsed.savingsGoalId || undefined,
+      });
+      trx.set(doc(db, 'users', uid, 'transactions', txId), {
+        ...finalTxDoc,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -1333,6 +1387,7 @@ export async function updateTransaction(
       businessDrawKind: input.type === 'business_draw' ? input.businessDrawKind || undefined : undefined,
       taskId: input.taskId || undefined,
       groupId: oldTx.groupId || undefined,
+      savingsGoalId: isSavingsFundingType(input.type) ? input.savingsGoalId || undefined : undefined,
       incomeStreamId: input.type === 'income' ? input.incomeStreamId || undefined : undefined,
       incomeSourceId: input.type === 'income' ? input.incomeSourceId || undefined : undefined,
       expectedIncomeEventId: oldTx.expectedIncomeEventId || undefined,
@@ -1455,6 +1510,24 @@ export async function updateTransaction(
       const taskSnaps = new Map<string, DocumentSnapshot>();
       for (const tId of taskIds) {
         taskSnaps.set(tId, await trx.get(doc(db, 'users', uid, 'tasks', tId)));
+      }
+
+      const oldBiData = oldTx.budgetItemId
+        ? (budgetSnaps.get(`${oldTx.month}::${oldTx.budgetItemId}`)?.data() as BudgetItem | undefined)
+        : undefined;
+      const newBiData = txParsed.budgetItemId
+        ? (budgetSnaps.get(`${month}::${txParsed.budgetItemId}`)?.data() as BudgetItem | undefined)
+        : undefined;
+      const oldGoalId = isSavingsFundingType(oldTx.type)
+        ? oldTx.savingsGoalId || oldBiData?.savingsGoalId
+        : undefined;
+      const newGoalId = isSavingsFundingType(txParsed.type)
+        ? txParsed.savingsGoalId || newBiData?.savingsGoalId
+        : undefined;
+      const goalIds = Array.from(new Set([oldGoalId, newGoalId].filter((x): x is string => Boolean(x))));
+      const goalSnaps = new Map<string, DocumentSnapshot>();
+      for (const gId of goalIds) {
+        goalSnaps.set(gId, await trx.get(doc(db, 'users', uid, 'savingsGoals', gId)));
       }
 
       // === PHASE 2: COMPUTE & WRITE ===
@@ -1609,7 +1682,7 @@ export async function updateTransaction(
         }
       }
 
-      // 4. Tasks spend links
+      // 4. Tasks spend links + history
       const taskState = new Map<string, Task>();
       for (const tId of taskIds) {
         const snap = taskSnaps.get(tId);
@@ -1618,25 +1691,71 @@ export async function updateTransaction(
       if (oldTx.taskId && taskState.has(oldTx.taskId)) {
         const t = taskState.get(oldTx.taskId)!;
         const hadLink = t.linkedTransactionIds.includes(oldTx.id);
+        const removingFromOldTask = oldTx.taskId !== txParsed.taskId;
+        const amountDelta = removingFromOldTask
+          ? hadLink
+            ? -oldTx.amount
+            : 0
+          : hadLink
+            ? amount - oldTx.amount
+            : amount;
         taskState.set(oldTx.taskId, {
           ...t,
-          linkedTransactionIds: t.linkedTransactionIds.filter((id) => id !== oldTx.id),
-          totalSpent: hadLink ? Math.max(0, truncateTo2Decimals(t.totalSpent - oldTx.amount)) : t.totalSpent,
+          linkedTransactionIds: removingFromOldTask
+            ? t.linkedTransactionIds.filter((id) => id !== oldTx.id)
+            : t.linkedTransactionIds,
+          totalSpent: Math.max(0, truncateTo2Decimals(t.totalSpent + amountDelta)),
+          history:
+            removingFromOldTask || amountDelta !== 0
+              ? appendTaskHistory(t.history, {
+                  action: 'spend_linked',
+                  summary: removingFromOldTask
+                    ? `Unlinked spend (${oldTx.amount})`
+                    : `Updated linked spend (${oldTx.amount} -> ${amount})`,
+                  detail: txParsed.note || txParsed.type,
+                })
+              : t.history,
         });
       }
-      if (txParsed.taskId && taskState.has(txParsed.taskId)) {
+      if (txParsed.taskId && txParsed.taskId !== oldTx.taskId && taskState.has(txParsed.taskId)) {
         const t = taskState.get(txParsed.taskId)!;
         const hasLink = t.linkedTransactionIds.includes(txParsed.id);
         taskState.set(txParsed.taskId, {
           ...t,
           linkedTransactionIds: hasLink ? t.linkedTransactionIds : [...t.linkedTransactionIds, txParsed.id].slice(0, 100),
           totalSpent: hasLink ? t.totalSpent : truncateTo2Decimals(t.totalSpent + amount),
+          history: appendTaskHistory(t.history, {
+            action: 'spend_linked',
+            summary: `Linked spend (${amount})`,
+            detail: txParsed.note || txParsed.type,
+          }),
         });
       }
       for (const [tId, updatedTask] of taskState.entries()) {
         trx.update(doc(db, 'users', uid, 'tasks', tId), {
           linkedTransactionIds: updatedTask.linkedTransactionIds,
           totalSpent: updatedTask.totalSpent,
+          history: updatedTask.history ?? [],
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // 4b. Savings goals deltas
+      const goalDeltas = new Map<string, number>();
+      if (oldGoalId) {
+        goalDeltas.set(oldGoalId, truncateTo2Decimals((goalDeltas.get(oldGoalId) ?? 0) - oldTx.amount));
+      }
+      if (newGoalId) {
+        goalDeltas.set(newGoalId, truncateTo2Decimals((goalDeltas.get(newGoalId) ?? 0) + amount));
+      }
+      for (const [gId, gDelta] of goalDeltas.entries()) {
+        const snap = goalSnaps.get(gId);
+        if (!snap?.exists() || gDelta === 0) continue;
+        const g = snap.data() as SavingsGoal;
+        const nextSaved = Math.max(0, truncateTo2Decimals(g.savedAmount + gDelta));
+        trx.update(doc(db, 'users', uid, 'savingsGoals', gId), {
+          savedAmount: nextSaved,
+          status: resolveSavingsGoalStatus(nextSaved, g.targetAmount, g.status),
           updatedAt: serverTimestamp(),
         });
       }
@@ -1652,6 +1771,7 @@ export async function updateTransaction(
         'businessId',
         'businessDrawKind',
         'taskId',
+        'savingsGoalId',
         'incomeStreamId',
         'incomeSourceId',
         'chargeAmount',
@@ -1659,6 +1779,10 @@ export async function updateTransaction(
         'relatedTransactionId',
         'isCharge',
       ] as const;
+
+      if (newGoalId && !txParsed.savingsGoalId) {
+        txParsed.savingsGoalId = newGoalId;
+      }
 
       const txUpdatePayload: Record<string, unknown> = {
         month: txParsed.month,
@@ -1783,6 +1907,15 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
       const taskRef = tx.taskId ? doc(db, 'users', uid, 'tasks', tx.taskId) : null;
       const taskSnap = taskRef ? await trx.get(taskRef) : null;
 
+      const biData = tx.budgetItemId
+        ? (budgetSnaps.get(`${tx.month}::${tx.budgetItemId}`)?.data() as BudgetItem | undefined)
+        : undefined;
+      const goalIdToReverse = isSavingsFundingType(tx.type)
+        ? tx.savingsGoalId || biData?.savingsGoalId
+        : undefined;
+      const goalRef = goalIdToReverse ? doc(db, 'users', uid, 'savingsGoals', goalIdToReverse) : null;
+      const goalSnap = goalRef ? await trx.get(goalRef) : null;
+
       // === PHASE 2: WRITES ===
       const deltas = getAccountDeltas(tx);
       const chargeDeltas = chargeTx ? getAccountDeltas(chargeTx) : {};
@@ -1846,6 +1979,23 @@ export async function deleteTransaction(uid: string, tx: Transaction): Promise<v
         trx.update(taskRef, {
           linkedTransactionIds: t.linkedTransactionIds.filter((id) => id !== tx.id),
           totalSpent: hadLink ? Math.max(0, truncateTo2Decimals(t.totalSpent - tx.amount)) : t.totalSpent,
+          history: hadLink
+            ? appendTaskHistory(t.history, {
+                action: 'spend_linked',
+                summary: `Removed linked spend (${tx.amount})`,
+                detail: tx.note || tx.type,
+              })
+            : t.history ?? [],
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (goalRef && goalSnap?.exists()) {
+        const g = goalSnap.data() as SavingsGoal;
+        const nextSaved = Math.max(0, truncateTo2Decimals(g.savedAmount - tx.amount));
+        trx.update(goalRef, {
+          savedAmount: nextSaved,
+          status: resolveSavingsGoalStatus(nextSaved, g.targetAmount, g.status),
           updatedAt: serverTimestamp(),
         });
       }
@@ -1915,13 +2065,81 @@ export async function createTransactionGroup(
   }
 }
 
+export function appendTaskHistory(
+  existingHistory: TaskHistoryEntry[] | undefined,
+  entry: Omit<TaskHistoryEntry, 'id' | 'timestamp'>,
+): TaskHistoryEntry[] {
+  const nextEntry = TaskHistoryEntrySchema.parse({
+    id: makeId('th'),
+    action: entry.action,
+    summary: entry.summary.trim().slice(0, 240) || 'Updated task',
+    detail: entry.detail?.trim() ? entry.detail.trim().slice(0, 400) : undefined,
+    timestamp: new Date().toISOString(),
+  });
+  return [...(existingHistory ?? []), nextEntry].slice(-200);
+}
+
+function describeTaskDiff(prev: Task, next: Task): Array<Omit<TaskHistoryEntry, 'id' | 'timestamp'>> {
+  const entries: Array<Omit<TaskHistoryEntry, 'id' | 'timestamp'>> = [];
+
+  if (prev.status !== next.status) {
+    entries.push({
+      action: 'status',
+      summary: `Status changed: ${prev.status} -> ${next.status}`,
+    });
+  }
+
+  const prevSubMap = new Map(prev.subtasks.map((s) => [s.id, s]));
+  for (const s of next.subtasks) {
+    const oldSub = prevSubMap.get(s.id);
+    if (!oldSub) {
+      entries.push({
+        action: 'subtask_added',
+        summary: `Added subtask: ${s.title}`,
+      });
+    } else if (oldSub.done !== s.done) {
+      entries.push({
+        action: 'subtask_toggled',
+        summary: `${s.done ? 'Completed' : 'Reopened'} subtask: ${s.title}`,
+      });
+    }
+  }
+
+  const changedFields: string[] = [];
+  if (prev.title !== next.title) changedFields.push(`title "${next.title}"`);
+  if ((prev.description || '') !== (next.description || '')) changedFields.push('description');
+  if (prev.priority !== next.priority) changedFields.push(`priority ${prev.priority} -> ${next.priority}`);
+  if ((prev.dueDate || '') !== (next.dueDate || '')) changedFields.push(`due date ${next.dueDate || 'cleared'}`);
+  if (prev.associationType !== next.associationType || (prev.associationLabel || '') !== (next.associationLabel || '')) {
+    changedFields.push(`link ${next.associationLabel || next.associationType}`);
+  }
+  if ((prev.collaborators ?? []).join(',') !== (next.collaborators ?? []).join(',')) {
+    changedFields.push(`collaborators (${next.collaborators.length})`);
+  }
+
+  if (changedFields.length > 0) {
+    entries.push({
+      action: 'edited',
+      summary: `Edited ${changedFields.slice(0, 3).join(', ')}`,
+      detail: changedFields.length > 3 ? changedFields.join(', ') : undefined,
+    });
+  }
+
+  return entries;
+}
+
 export async function saveTask(
   uid: string,
-  input: Omit<Task, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'> & { id?: string },
+  input: Omit<Task, 'id' | 'ownerId' | 'createdAt' | 'updatedAt' | 'notes' | 'history'> & {
+    id?: string;
+    notes?: TaskNote[];
+    history?: TaskHistoryEntry[];
+  },
+  options?: { historyEntry?: Omit<TaskHistoryEntry, 'id' | 'timestamp'> | null },
 ): Promise<Task> {
   const id = input.id || makeId('tsk');
   const progress = computeTaskProgress(input.subtasks ?? [], input.progress ?? 0);
-  const parsed = TaskSchema.parse(
+  const parsedBase = TaskSchema.parse(
     stripUndefined({
       id,
       ownerId: uid,
@@ -1939,6 +2157,8 @@ export async function saveTask(
       linkedTransactionIds: (input.linkedTransactionIds ?? []).slice(0, 100),
       linkedGroupIds: (input.linkedGroupIds ?? []).slice(0, 50),
       totalSpent: Math.max(0, truncateTo2Decimals(input.totalSpent ?? 0)),
+      notes: (input.notes ?? []).slice(-100),
+      history: (input.history ?? []).slice(-200),
     }),
   );
 
@@ -1947,42 +2167,141 @@ export async function saveTask(
     if (input.id) {
       const prevSnap = await getDoc(ref);
       const prev = prevSnap.exists() ? (prevSnap.data() as Task) : null;
+      const mergedNotes = input.notes !== undefined ? parsedBase.notes : (prev?.notes ?? []);
+      let mergedHistory = input.history !== undefined ? parsedBase.history : (prev?.history ?? []);
+
+      if (options?.historyEntry !== null) {
+        if (options?.historyEntry) {
+          mergedHistory = appendTaskHistory(mergedHistory, options.historyEntry);
+        } else if (prev) {
+          const diffs = describeTaskDiff(prev, parsedBase);
+          for (const d of diffs) {
+            mergedHistory = appendTaskHistory(mergedHistory, d);
+          }
+        }
+      }
+
+      const finalTask: Task = { ...parsedBase, notes: mergedNotes, history: mergedHistory };
       await updateDoc(ref, {
-        title: parsed.title,
-        description: parsed.description !== undefined ? parsed.description : deleteField(),
-        status: parsed.status,
-        progress: parsed.progress,
-        priority: parsed.priority,
-        dueDate: parsed.dueDate !== undefined ? parsed.dueDate : deleteField(),
-        associationType: parsed.associationType,
-        associationId: parsed.associationId !== undefined ? parsed.associationId : deleteField(),
-        associationLabel: parsed.associationLabel !== undefined ? parsed.associationLabel : deleteField(),
-        collaborators: parsed.collaborators,
-        subtasks: parsed.subtasks,
-        linkedTransactionIds: parsed.linkedTransactionIds,
-        linkedGroupIds: parsed.linkedGroupIds,
-        totalSpent: parsed.totalSpent,
+        title: finalTask.title,
+        description: finalTask.description !== undefined ? finalTask.description : deleteField(),
+        status: finalTask.status,
+        progress: finalTask.progress,
+        priority: finalTask.priority,
+        dueDate: finalTask.dueDate !== undefined ? finalTask.dueDate : deleteField(),
+        associationType: finalTask.associationType,
+        associationId: finalTask.associationId !== undefined ? finalTask.associationId : deleteField(),
+        associationLabel: finalTask.associationLabel !== undefined ? finalTask.associationLabel : deleteField(),
+        collaborators: finalTask.collaborators,
+        subtasks: finalTask.subtasks,
+        linkedTransactionIds: finalTask.linkedTransactionIds,
+        linkedGroupIds: finalTask.linkedGroupIds,
+        totalSpent: finalTask.totalSpent,
+        notes: finalTask.notes,
+        history: finalTask.history,
         updatedAt: serverTimestamp(),
       });
       await logActivity(uid, {
         entityType: 'task',
         entityId: id,
         action: 'edited',
-        title: parsed.title,
-        summary: `Edited task ${parsed.title}`,
+        title: finalTask.title,
+        summary: `Edited task ${finalTask.title}`,
         before: prev ? `${prev.title} · ${prev.status} · ${prev.priority}` : undefined,
-        after: `${parsed.title} · ${parsed.status} · ${parsed.priority}`,
+        after: `${finalTask.title} · ${finalTask.status} · ${finalTask.priority}`,
       });
+      return finalTask;
     } else {
+      const initialHistory =
+        parsedBase.history.length > 0
+          ? parsedBase.history
+          : appendTaskHistory([], {
+              action: 'created',
+              summary: 'Created task',
+              detail: parsedBase.associationLabel
+                ? `Linked to ${parsedBase.associationLabel} · ${parsedBase.priority}`
+                : `Priority ${parsedBase.priority}`,
+            });
+      const finalTask: Task = { ...parsedBase, history: initialHistory };
       await setDoc(ref, {
-        ...parsed,
+        ...finalTask,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      return finalTask;
     }
-    return parsed;
   } catch (err) {
     handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/tasks/${id}`);
+  }
+}
+
+export async function addTaskNote(uid: string, task: Task, text: string): Promise<Task> {
+  const clean = text.trim().slice(0, 500);
+  if (!clean) throw new Error('Note cannot be empty');
+  const note = TaskNoteSchema.parse({
+    id: makeId('tn'),
+    text: clean,
+    createdAt: new Date().toISOString(),
+  });
+  const ref = doc(db, 'users', uid, 'tasks', task.id);
+  try {
+    const snap = await getDoc(ref);
+    const current = snap.exists() ? (snap.data() as Task) : task;
+    const nextNotes = [...(current.notes ?? []), note].slice(-100);
+    const preview = clean.length > 72 ? `${clean.slice(0, 72)}...` : clean;
+    const nextHistory = appendTaskHistory(current.history, {
+      action: 'note_added',
+      summary: 'Added progress note',
+      detail: preview,
+    });
+    await updateDoc(ref, {
+      notes: nextNotes,
+      history: nextHistory,
+      updatedAt: serverTimestamp(),
+    });
+    await logActivity(uid, {
+      entityType: 'task',
+      entityId: task.id,
+      action: 'edited',
+      title: current.title,
+      summary: `Added note to ${current.title}`,
+      after: preview,
+    });
+    return { ...current, notes: nextNotes, history: nextHistory };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/tasks/${task.id}`);
+  }
+}
+
+export async function deleteTaskNote(uid: string, task: Task, noteId: string): Promise<Task> {
+  const ref = doc(db, 'users', uid, 'tasks', task.id);
+  try {
+    const snap = await getDoc(ref);
+    const current = snap.exists() ? (snap.data() as Task) : task;
+    const removed = (current.notes ?? []).find((n) => n.id === noteId);
+    const nextNotes = (current.notes ?? []).filter((n) => n.id !== noteId);
+    const preview = removed ? (removed.text.length > 72 ? `${removed.text.slice(0, 72)}...` : removed.text) : undefined;
+    const nextHistory = appendTaskHistory(current.history, {
+      action: 'note_deleted',
+      summary: 'Removed note',
+      detail: preview,
+    });
+    await updateDoc(ref, {
+      notes: nextNotes,
+      history: nextHistory,
+      updatedAt: serverTimestamp(),
+    });
+    await logActivity(uid, {
+      entityType: 'task',
+      entityId: task.id,
+      action: 'edited',
+      title: current.title,
+      summary: `Removed note on ${current.title}`,
+      before: preview,
+    });
+    return { ...current, notes: nextNotes, history: nextHistory };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/tasks/${task.id}`);
   }
 }
 
@@ -2028,8 +2347,26 @@ export async function attachSpendToTask(
     .filter((g) => !task.linkedGroupIds.includes(g.id))
     .reduce((acc, g) => acc + g.totalAmount, 0);
 
-  const totalSpent = truncateTo2Decimals(task.totalSpent + addedTxSpend + addedGroupSpend);
+  const addedTotal = truncateTo2Decimals(addedTxSpend + addedGroupSpend);
+  const totalSpent = truncateTo2Decimals(task.totalSpent + addedTotal);
   const bizId = task.associationType === 'business' ? task.associationId : undefined;
+
+  let nextHistory = task.history ?? [];
+  const parts: string[] = [];
+  if (options.transactionsToAdd.length > 0) parts.push(`${options.transactionsToAdd.length} entries`);
+  if (options.groupsToAdd.length > 0) parts.push(`${options.groupsToAdd.length} groups`);
+  if (parts.length > 0) {
+    nextHistory = appendTaskHistory(nextHistory, {
+      action: 'spend_linked',
+      summary: `Attached ${parts.join(' + ')} (${addedTotal})`,
+    });
+  }
+  if (options.markDone && task.status !== 'done') {
+    nextHistory = appendTaskHistory(nextHistory, {
+      action: 'status',
+      summary: `Status changed: ${task.status} -> done`,
+    });
+  }
 
   try {
     const batch = writeBatch(db);
@@ -2037,6 +2374,7 @@ export async function attachSpendToTask(
       linkedTransactionIds: newTxIds,
       linkedGroupIds: newGroupIds,
       totalSpent,
+      history: nextHistory,
       ...(options.markDone ? { status: 'done', progress: 100 } : {}),
       updatedAt: serverTimestamp(),
     });
@@ -2058,6 +2396,387 @@ export async function attachSpendToTask(
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/tasks/${task.id}`);
+  }
+}
+
+export async function saveSavingsGoal(
+  uid: string,
+  input: {
+    id?: string;
+    title: string;
+    targetAmount: number;
+    savedAmount?: number;
+    allocatedFromBudget?: number;
+    budgetItemId?: string;
+    businessId?: string;
+    targetDate?: string;
+    note?: string;
+    status?: SavingsGoal['status'];
+  },
+): Promise<SavingsGoal> {
+  const id = input.id || makeId('sg');
+  const targetAmount = truncateTo2Decimals(input.targetAmount);
+  if (targetAmount <= 0) throw new Error('Target amount must be greater than 0');
+  const savedAmount = Math.max(0, truncateTo2Decimals(input.savedAmount ?? 0));
+  const allocatedFromBudget = Math.max(0, truncateTo2Decimals(input.allocatedFromBudget ?? 0));
+  const requestedStatus = input.status ?? 'active';
+  const resolvedStatus = resolveSavingsGoalStatus(savedAmount, targetAmount, requestedStatus);
+
+  const parsed = SavingsGoalSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      title: input.title.trim().slice(0, 100),
+      targetAmount,
+      savedAmount,
+      allocatedFromBudget,
+      budgetItemId: input.budgetItemId || undefined,
+      businessId: input.businessId || undefined,
+      targetDate: input.targetDate || undefined,
+      note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
+      status: resolvedStatus,
+    }),
+  );
+
+  const ref = doc(db, 'users', uid, 'savingsGoals', id);
+  try {
+    if (input.id) {
+      const prevSnap = await getDoc(ref);
+      const prev = prevSnap.exists() ? (prevSnap.data() as SavingsGoal) : null;
+      await updateDoc(ref, {
+        title: parsed.title,
+        targetAmount: parsed.targetAmount,
+        savedAmount: parsed.savedAmount,
+        allocatedFromBudget: parsed.allocatedFromBudget,
+        budgetItemId: parsed.budgetItemId !== undefined ? parsed.budgetItemId : deleteField(),
+        businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
+        targetDate: parsed.targetDate !== undefined ? parsed.targetDate : deleteField(),
+        note: parsed.note !== undefined ? parsed.note : deleteField(),
+        status: parsed.status,
+        updatedAt: serverTimestamp(),
+      });
+      await logActivity(uid, {
+        entityType: 'savings_goal',
+        entityId: id,
+        action: parsed.status === 'archived' && prev?.status !== 'archived' ? 'archived' : 'edited',
+        title: parsed.title,
+        summary: `Updated savings goal ${parsed.title}`,
+        before: prev ? `${prev.title} · target ${prev.targetAmount} · saved ${prev.savedAmount}` : undefined,
+        after: `${parsed.title} · target ${parsed.targetAmount} · saved ${parsed.savedAmount}`,
+      });
+    } else {
+      await setDoc(ref, {
+        ...parsed,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/savingsGoals/${id}`);
+  }
+}
+
+export async function deleteSavingsGoal(uid: string, id: string): Promise<void> {
+  const ref = doc(db, 'users', uid, 'savingsGoals', id);
+  try {
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as SavingsGoal) : null;
+    await deleteDoc(ref);
+    await logActivity(uid, {
+      entityType: 'savings_goal',
+      entityId: id,
+      action: 'deleted',
+      title: prev?.title || 'Savings goal',
+      summary: `Deleted savings goal ${prev?.title || id}`,
+      before: prev ? `${prev.title} · saved ${prev.savedAmount} / ${prev.targetAmount}` : undefined,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/savingsGoals/${id}`);
+  }
+}
+
+export async function allocateBudgetToSavingsGoal(
+  uid: string,
+  params: {
+    goal: SavingsGoal;
+    month: string;
+    amount: number;
+    existingBudgetItem?: BudgetItem;
+  },
+): Promise<{ budgetItemId: string; allocatedTotal: number }> {
+  const addAmount = truncateTo2Decimals(params.amount);
+  if (addAmount <= 0) throw new Error('Allocation amount must be greater than 0');
+
+  await ensureMonthContainer(uid, params.month);
+  const targetBiId = params.existingBudgetItem?.id || makeId('bi');
+  const biRef = doc(db, 'users', uid, 'months', params.month, 'budgetItems', targetBiId);
+  const goalRef = doc(db, 'users', uid, 'savingsGoals', params.goal.id);
+
+  let nextAllocatedTotal = truncateTo2Decimals((params.goal.allocatedFromBudget ?? 0) + addAmount);
+
+  try {
+    await runTransaction(db, async (trx) => {
+      const goalSnap = await trx.get(goalRef);
+      if (!goalSnap.exists()) throw new Error('Savings goal not found');
+      const liveGoal = goalSnap.data() as SavingsGoal;
+      const biSnap = await trx.get(biRef);
+
+      nextAllocatedTotal = truncateTo2Decimals((liveGoal.allocatedFromBudget ?? 0) + addAmount);
+
+      if (biSnap.exists()) {
+        const bi = biSnap.data() as BudgetItem;
+        const nextPlanned = truncateTo2Decimals(bi.plannedAmount + addAmount);
+        const prog = computeBudgetProgress(nextPlanned, bi.spentAmount, bi.status === 'carried');
+        trx.update(
+          biRef,
+          stripUndefined({
+            plannedAmount: nextPlanned,
+            savingsGoalId: liveGoal.id,
+            businessId: bi.businessId || liveGoal.businessId || undefined,
+            status: prog.status,
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      } else {
+        const parsedBi = BudgetItemSchema.parse(
+          stripUndefined({
+            id: targetBiId,
+            ownerId: uid,
+            month: params.month,
+            category: 'savings',
+            title: liveGoal.title.slice(0, 100),
+            plannedAmount: addAmount,
+            spentAmount: 0,
+            businessId: liveGoal.businessId || undefined,
+            savingsGoalId: liveGoal.id,
+            status: 'planned',
+            sortOrder: 99,
+          }),
+        );
+        trx.set(biRef, {
+          ...parsedBi,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      trx.update(goalRef, {
+        allocatedFromBudget: nextAllocatedTotal,
+        budgetItemId: targetBiId,
+        updatedAt: serverTimestamp(),
+      });
+
+      writeActivityLogInTrx(trx, uid, {
+        entityType: 'savings_goal',
+        entityId: liveGoal.id,
+        action: 'edited',
+        title: liveGoal.title,
+        summary: `Allocated ${addAmount} from ${params.month} budget to ${liveGoal.title}`,
+        before: `allocated ${liveGoal.allocatedFromBudget ?? 0}`,
+        after: `allocated ${nextAllocatedTotal} (budget item ${targetBiId})`,
+      });
+    });
+
+    return { budgetItemId: targetBiId, allocatedTotal: nextAllocatedTotal };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/savingsGoals/${params.goal.id}`);
+  }
+}
+
+export async function saveAiAnalysisLog(
+  uid: string,
+  input: {
+    month: string;
+    currency: CurrencyCode;
+    source: 'budget' | 'reports';
+    headline: string;
+    summary: string;
+    habits: Array<{ title: string; detail: string; tone: 'good' | 'warn' | 'tip' }>;
+    adjustments: Array<{
+      id?: string;
+      targetType: 'budget_item' | 'category_limit' | 'general';
+      targetId?: string;
+      category?: BudgetCategory;
+      title: string;
+      currentAmount?: number;
+      suggestedAmount?: number;
+      reason: string;
+    }>;
+    snapshot: {
+      earned: number;
+      spent: number;
+      totalCharges: number;
+      savingsRatePct: number;
+    };
+  },
+): Promise<AiAnalysisLog> {
+  const id = makeId('ai');
+  const parsed = AiAnalysisLogSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      month: input.month,
+      currency: input.currency,
+      source: input.source,
+      headline: input.headline.trim().slice(0, 160) || 'Spending insights',
+      summary: input.summary.trim().slice(0, 600) || 'Monthly spending review',
+      habits: input.habits.slice(0, 6).map((h) => ({
+        title: h.title.trim().slice(0, 120) || 'Habit',
+        detail: h.detail.trim().slice(0, 300) || 'Tracked spending insight',
+        tone: h.tone,
+      })),
+      adjustments: input.adjustments.slice(0, 6).map((adj, idx) =>
+        stripUndefined({
+          id: adj.id && /^[a-zA-Z0-9_-]{1,128}$/.test(adj.id) ? adj.id : `adj_${idx}`,
+          targetType: adj.targetType,
+          targetId: adj.targetId ? adj.targetId.slice(0, 128) : undefined,
+          category: adj.category,
+          title: adj.title.trim().slice(0, 120) || 'Adjustment',
+          currentAmount:
+            typeof adj.currentAmount === 'number' && Number.isFinite(adj.currentAmount)
+              ? Math.max(0, truncateTo2Decimals(adj.currentAmount))
+              : undefined,
+          suggestedAmount:
+            typeof adj.suggestedAmount === 'number' && Number.isFinite(adj.suggestedAmount)
+              ? Math.max(0, truncateTo2Decimals(adj.suggestedAmount))
+              : undefined,
+          reason: adj.reason.trim().slice(0, 300) || 'Suggested budget tweak',
+          status: 'pending' as const,
+        }),
+      ),
+      snapshot: {
+        earned: Math.max(0, truncateTo2Decimals(input.snapshot.earned)),
+        spent: Math.max(0, truncateTo2Decimals(input.snapshot.spent)),
+        totalCharges: Math.max(0, truncateTo2Decimals(input.snapshot.totalCharges)),
+        savingsRatePct: truncateTo2Decimals(input.snapshot.savingsRatePct),
+      },
+      actionsTaken: [],
+      reviewed: false,
+    }),
+  );
+
+  const ref = doc(db, 'users', uid, 'aiAnalyses', id);
+  try {
+    await setDoc(ref, {
+      ...parsed,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${uid}/aiAnalyses/${id}`);
+  }
+}
+
+export async function recordAiAnalysisAction(
+  uid: string,
+  analysisId: string,
+  input: {
+    action: AiAnalysisActionType;
+    adjustmentId?: string;
+    adjustmentStatus?: 'applied' | 'dismissed';
+    summary: string;
+    detail?: string;
+    actionNote?: string;
+  },
+): Promise<AiAnalysisLog | null> {
+  const ref = doc(db, 'users', uid, 'aiAnalyses', analysisId);
+  try {
+    let updatedLog: AiAnalysisLog | null = null;
+    await runTransaction(db, async (trx) => {
+      const snap = await trx.get(ref);
+      if (!snap.exists()) return;
+      const current = snap.data() as AiAnalysisLog;
+      const nowIso = new Date().toISOString();
+
+      const nextAdjustments = (current.adjustments ?? []).map((adj) => {
+        if (!input.adjustmentId || adj.id !== input.adjustmentId || !input.adjustmentStatus) {
+          return adj;
+        }
+        return stripUndefined({
+          ...adj,
+          status: input.adjustmentStatus,
+          actedAt: nowIso,
+          actionNote: input.actionNote?.trim() ? input.actionNote.trim().slice(0, 240) : undefined,
+        });
+      });
+
+      const actionEntry: AiAnalysisActionEntry = AiAnalysisActionEntrySchema.parse(
+        stripUndefined({
+          id: makeId('aia'),
+          action: input.action,
+          adjustmentId: input.adjustmentId ? input.adjustmentId.slice(0, 128) : undefined,
+          summary: input.summary.trim().slice(0, 240) || 'Action recorded',
+          detail: input.detail?.trim() ? input.detail.trim().slice(0, 300) : undefined,
+          timestamp: nowIso,
+        }),
+      );
+
+      const nextActionsTaken = [...(current.actionsTaken ?? []), actionEntry].slice(-30);
+      const nextReviewed = true;
+      const nextReviewedAt = current.reviewedAt || nowIso;
+
+      const parsed = AiAnalysisLogSchema.parse(
+        stripUndefined({
+          id: current.id,
+          ownerId: uid,
+          month: current.month,
+          currency: current.currency,
+          source: current.source ?? 'budget',
+          headline: current.headline,
+          summary: current.summary,
+          habits: current.habits ?? [],
+          adjustments: nextAdjustments,
+          snapshot: current.snapshot,
+          actionsTaken: nextActionsTaken,
+          reviewed: nextReviewed,
+          reviewedAt: nextReviewedAt,
+        }),
+      );
+
+      trx.update(ref, {
+        adjustments: parsed.adjustments,
+        actionsTaken: parsed.actionsTaken,
+        reviewed: parsed.reviewed,
+        reviewedAt: parsed.reviewedAt,
+        updatedAt: serverTimestamp(),
+      });
+
+      writeActivityLogInTrx(trx, uid, {
+        entityType: 'ai_analysis',
+        entityId: analysisId,
+        action: 'edited',
+        title: current.headline,
+        summary: actionEntry.summary,
+        after: actionEntry.detail || actionEntry.summary,
+      });
+
+      updatedLog = parsed;
+    });
+
+    return updatedLog;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/aiAnalyses/${analysisId}`);
+  }
+}
+
+export async function deleteAiAnalysisLog(uid: string, analysisId: string): Promise<void> {
+  const ref = doc(db, 'users', uid, 'aiAnalyses', analysisId);
+  try {
+    const snap = await getDoc(ref);
+    const prev = snap.exists() ? (snap.data() as AiAnalysisLog) : null;
+    await deleteDoc(ref);
+    await logActivity(uid, {
+      entityType: 'ai_analysis',
+      entityId: analysisId,
+      action: 'deleted',
+      title: prev?.headline || 'AI analysis',
+      summary: `Deleted AI analysis (${prev?.month || analysisId})`,
+      before: prev ? `${prev.month} · ${prev.headline}` : undefined,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/aiAnalyses/${analysisId}`);
   }
 }
 
@@ -2175,6 +2894,7 @@ export async function saveRecurringTransaction(
     incomeStreamId?: string;
     incomeSourceId?: string;
     taskId?: string;
+    savingsGoalId?: string;
     note?: string;
     chargeAmount?: number;
     frequency: RecurringFrequency;
@@ -2209,6 +2929,7 @@ export async function saveRecurringTransaction(
       incomeStreamId: input.incomeStreamId || undefined,
       incomeSourceId: input.incomeSourceId || undefined,
       taskId: input.taskId || undefined,
+      savingsGoalId: input.savingsGoalId || undefined,
       note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
       chargeAmount,
       frequency: input.frequency,
@@ -2236,6 +2957,7 @@ export async function saveRecurringTransaction(
         incomeStreamId: parsed.incomeStreamId !== undefined ? parsed.incomeStreamId : deleteField(),
         incomeSourceId: parsed.incomeSourceId !== undefined ? parsed.incomeSourceId : deleteField(),
         taskId: parsed.taskId !== undefined ? parsed.taskId : deleteField(),
+        savingsGoalId: parsed.savingsGoalId !== undefined ? parsed.savingsGoalId : deleteField(),
         note: parsed.note !== undefined ? parsed.note : deleteField(),
         chargeAmount: parsed.chargeAmount !== undefined ? parsed.chargeAmount : deleteField(),
         frequency: parsed.frequency,
@@ -2373,6 +3095,7 @@ export async function executeRecurringTransaction(
       businessId: rec.businessId || undefined,
       businessDrawKind: rec.businessDrawKind || undefined,
       taskId: rec.taskId || undefined,
+      savingsGoalId: rec.savingsGoalId || undefined,
       incomeStreamId: rec.incomeStreamId || undefined,
       incomeSourceId: rec.incomeSourceId || undefined,
       chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
@@ -2443,6 +3166,13 @@ export async function executeRecurringTransaction(
       const taskRef = linkedTask ? doc(db, 'users', uid, 'tasks', linkedTask.id) : null;
       const taskSnap = taskRef ? await trx.get(taskRef) : null;
 
+      const biGoalId = budgetSnap?.exists() ? (budgetSnap.data() as BudgetItem).savingsGoalId : undefined;
+      const resolvedGoalId = isSavingsFundingType(txParsed.type)
+        ? txParsed.savingsGoalId || biGoalId
+        : undefined;
+      const goalRef = resolvedGoalId ? doc(db, 'users', uid, 'savingsGoals', resolvedGoalId) : null;
+      const goalSnap = goalRef ? await trx.get(goalRef) : null;
+
       const deltas = getAccountDeltas(txParsed);
       const chargeDeltas = chargeTxParsed ? getAccountDeltas(chargeTxParsed) : {};
       const accData = accSnap.data() as Account;
@@ -2511,15 +3241,35 @@ export async function executeRecurringTransaction(
         const nextLinked = t.linkedTransactionIds.includes(txId)
           ? t.linkedTransactionIds
           : [...t.linkedTransactionIds, txId].slice(0, 100);
+        const nextHistory = appendTaskHistory(t.history, {
+          action: 'spend_linked',
+          summary: `Recurring spend posted (${txParsed.amount})`,
+          detail: rec.title,
+        });
         trx.update(taskRef, {
           linkedTransactionIds: nextLinked,
           totalSpent: truncateTo2Decimals(t.totalSpent + txParsed.amount),
+          history: nextHistory,
           updatedAt: serverTimestamp(),
         });
       }
 
-      trx.set(txRef, {
+      if (goalRef && goalSnap?.exists()) {
+        const g = goalSnap.data() as SavingsGoal;
+        const nextSaved = truncateTo2Decimals(g.savedAmount + txParsed.amount);
+        trx.update(goalRef, {
+          savedAmount: nextSaved,
+          status: resolveSavingsGoalStatus(nextSaved, g.targetAmount, g.status),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const finalRecTx = stripUndefined({
         ...txParsed,
+        savingsGoalId: resolvedGoalId || txParsed.savingsGoalId || undefined,
+      });
+      trx.set(txRef, {
+        ...finalRecTx,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -2751,13 +3501,46 @@ export async function loadDemoData(uid: string): Promise<void> {
     { id: 'bi_debt_eq', category: 'debts', title: 'Equity Bank', plannedAmount: 60000, spentAmount: 20000, personId: 'per_equity', debtId: 'debt_equity', status: 'partial', carriedFromMonth: prevMonth1, sortOrder: 8 },
     { id: 'bi_rec_kwi', category: 'receivables', title: 'Kwizera', plannedAmount: 15000, spentAmount: 0, personId: 'per_kwizera', debtId: 'debt_kwizera', status: 'carried', carriedFromMonth: prevMonth1, sortOrder: 9 },
     { id: 'bi_inv_roast', category: 'investments', title: 'Kigali Roast Co', plannedAmount: 80000, spentAmount: 50000, businessId: 'biz_roast', status: 'partial', sortOrder: 10 },
-    { id: 'bi_sav_emg', category: 'savings', title: 'Emergency fund', plannedAmount: 40000, spentAmount: 40000, status: 'done', sortOrder: 11 },
+    { id: 'bi_sav_emg', category: 'savings', title: 'Emergency fund', plannedAmount: 40000, spentAmount: 40000, savingsGoalId: 'sg_emergency', status: 'done', sortOrder: 11 },
   ];
   for (const bi of demoBudget) {
     batch.set(doc(db, 'users', uid, 'months', nowMonth, 'budgetItems', bi.id), {
       ...bi,
       ownerId: uid,
       month: nowMonth,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  const demoSavingsGoals = [
+    {
+      id: 'sg_emergency',
+      title: 'Emergency fund',
+      targetAmount: 250000,
+      savedAmount: 120000,
+      allocatedFromBudget: 40000,
+      budgetItemId: 'bi_sav_emg',
+      targetDate: `${shiftMonth(nowMonth, 4)}-28`,
+      note: '6-week personal cash reserve',
+      status: 'active',
+    },
+    {
+      id: 'sg_roaster',
+      title: 'Espresso Machine Upgrade',
+      targetAmount: 300000,
+      savedAmount: 50000,
+      allocatedFromBudget: 0,
+      businessId: 'biz_roast',
+      targetDate: `${shiftMonth(nowMonth, 6)}-15`,
+      note: 'Dual-boiler upgrade for Kigali Roast Co bar',
+      status: 'active',
+    },
+  ];
+  for (const sg of demoSavingsGoals) {
+    batch.set(doc(db, 'users', uid, 'savingsGoals', sg.id), {
+      ...sg,
+      ownerId: uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -2881,6 +3664,14 @@ export async function loadDemoData(uid: string): Promise<void> {
       linkedTransactionIds: ['tx_d6', 'tx_d7', 'tx_d8', 'tx_d9'],
       linkedGroupIds: ['grp_event'],
       totalSpent: 21500,
+      notes: [
+        { id: 'tn_evt1', text: 'Met 3 cafe owners interested in weekly wholesale beans.', createdAt: `${nowMonth}-07T16:30:00.000Z` },
+      ],
+      history: [
+        { id: 'th_evt1', action: 'created', summary: 'Created task', detail: 'Linked to Kigali Roast Co · high', timestamp: `${nowMonth}-05T09:00:00.000Z` },
+        { id: 'th_evt2', action: 'spend_linked', summary: 'Attached 4 entries + 1 group (21500)', timestamp: `${nowMonth}-07T17:10:00.000Z` },
+        { id: 'th_evt3', action: 'status', summary: 'Status changed: doing -> done', timestamp: `${nowMonth}-07T18:00:00.000Z` },
+      ],
     },
     {
       id: 'tsk_tax',
@@ -2900,6 +3691,14 @@ export async function loadDemoData(uid: string): Promise<void> {
       linkedTransactionIds: [],
       linkedGroupIds: [],
       totalSpent: 0,
+      notes: [
+        { id: 'tn_tax1', text: 'Waiting for one supplier EBM receipt before final submission.', createdAt: `${today}T08:45:00.000Z` },
+      ],
+      history: [
+        { id: 'th_tax1', action: 'created', summary: 'Created task', detail: 'Linked to Kigali Roast Co · urgent', timestamp: `${today}T07:30:00.000Z` },
+        { id: 'th_tax2', action: 'subtask_toggled', summary: 'Completed subtask: Export invoices', timestamp: `${today}T08:40:00.000Z` },
+        { id: 'th_tax3', action: 'note_added', summary: 'Added progress note', detail: 'Waiting for one supplier EBM receipt before final submission.', timestamp: `${today}T08:45:00.000Z` },
+      ],
     },
     {
       id: 'tsk_kwizera',
@@ -2981,6 +3780,8 @@ export async function wipeUserDataForReset(uid: string): Promise<void> {
     'transactionGroups',
     'recurringTransactions',
     'tasks',
+    'savingsGoals',
+    'aiAnalyses',
     'expectedIncomeEvents',
     'notifications',
   ];
@@ -3039,6 +3840,7 @@ export interface MaliUserSnapshot {
   transactionGroups: TransactionGroup[];
   recurringTransactions: RecurringTransaction[];
   tasks: Task[];
+  savingsGoals?: SavingsGoal[];
   expectedIncomeEvents: ExpectedIncomeEvent[];
   months: Array<{
     month: MonthContainer;
@@ -3097,6 +3899,7 @@ export async function exportUserSnapshot(uid: string): Promise<MaliUserSnapshot>
     transactionGroups: await fetchCol<TransactionGroup>('transactionGroups'),
     recurringTransactions: await fetchCol<RecurringTransaction>('recurringTransactions'),
     tasks: await fetchCol<Task>('tasks'),
+    savingsGoals: await fetchCol<SavingsGoal>('savingsGoals'),
     expectedIncomeEvents: await fetchCol<ExpectedIncomeEvent>('expectedIncomeEvents'),
     months,
   };
@@ -3194,6 +3997,7 @@ export async function restoreUserDataFromSnapshot(
   queueParsed('transactionGroups', snapshot.transactionGroups, TransactionGroupSchema);
   queueParsed('recurringTransactions', snapshot.recurringTransactions, RecurringTransactionSchema);
   queueParsed('tasks', snapshot.tasks, TaskSchema);
+  queueParsed('savingsGoals', snapshot.savingsGoals, SavingsGoalSchema);
   queueParsed('expectedIncomeEvents', snapshot.expectedIncomeEvents, ExpectedIncomeEventSchema);
 
   for (let i = 0; i < pendingWrites.length; i += 350) {

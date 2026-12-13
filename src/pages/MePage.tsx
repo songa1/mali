@@ -37,6 +37,7 @@ import {
   type RecurringFrequency,
   type RecurringTransaction,
 } from '@shared/schemas';
+import { AiAnalysisHistorySheet } from '../components/AiAnalysisHistorySheet';
 import { BottomSheet } from '../components/BottomSheet';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useMaliUser } from '../hooks/useMaliUser';
@@ -67,7 +68,16 @@ import {
 import { useBudgetStore } from '../store/budgetStore';
 import { useUiStore } from '../store/uiStore';
 
-type ManageSheet = 'accounts' | 'people' | 'businesses' | 'streams' | 'scheduled' | 'logs' | 'reset' | null;
+type ManageSheet =
+  | 'accounts'
+  | 'people'
+  | 'businesses'
+  | 'streams'
+  | 'scheduled'
+  | 'aiAnalyses'
+  | 'logs'
+  | 'reset'
+  | null;
 
 function formatLogTimestamp(ts: unknown): string {
   if (!ts) return 'Just now';
@@ -105,6 +115,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     tasks,
     transactions,
     activityLogs,
+    aiAnalyses,
     referralCount,
   } = data;
   const pushToast = useUiStore((s) => s.pushToast);
@@ -433,6 +444,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           { key: 'businesses' as const, label: strings.me.businesses, count: activeBusinesses.length, icon: Briefcase },
           { key: 'streams' as const, label: strings.me.incomeStreams, count: incomeStreams.length, icon: Plus },
           { key: 'scheduled' as const, label: strings.me.scheduled, count: recurringTransactions.length, icon: Repeat },
+          { key: 'aiAnalyses' as const, label: 'AI analyses', count: aiAnalyses.length, icon: Sparkles },
           { key: 'logs' as const, label: strings.me.logs, count: activityLogs.length, icon: History },
         ].map((row) => {
           const Icon = row.icon;
@@ -1933,6 +1945,13 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           </div>
         )}
       </BottomSheet>
+
+      {/* AI Analysis Review History Sheet */}
+      <AiAnalysisHistorySheet
+        open={sheet === 'aiAnalyses'}
+        onClose={() => setSheet(null)}
+        data={data}
+      />
 
       {/* Immutable System Activity Log Sheet */}
       <BottomSheet open={sheet === 'logs'} onClose={() => setSheet(null)} title={strings.me.logs}>

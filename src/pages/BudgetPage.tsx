@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   AlertTriangle,
@@ -44,6 +44,7 @@ import type {
 } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { CompactAiInsights } from '../components/CompactAiInsights';
+import { SavingsGoalTracker } from '../components/SavingsGoalTracker';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { db } from '../lib/firebase';
 import { updateDebtMeta } from '../lib/maliData';
@@ -101,6 +102,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     accounts,
     people,
     tasks,
+    savingsGoals,
     recurringTransactions,
   } = data;
   const activeMonth = useUiStore((s) => s.activeMonth);
@@ -133,7 +135,18 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const toggleScheduleAutoPost = useBudgetStore((s) => s.toggleScheduleAutoPost);
 
   const currency = profile?.currency || 'RWF';
-  const [tab, setTab] = useState<TabKey>('necessities');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const paramTab = searchParams.get('tab') as TabKey | null;
+  const [tab, setTab] = useState<TabKey>(() => {
+    if (paramTab && TABS.some((t) => t.key === paramTab)) return paramTab;
+    return 'necessities';
+  });
+
+  useEffect(() => {
+    if (paramTab && TABS.some((t) => t.key === paramTab)) {
+      setTab(paramTab);
+    }
+  }, [paramTab]);
   const [selectedItem, setSelectedItem] = useState<BudgetItem | null>(null);
   const [editingItem, setEditingItem] = useState(false);
   const [editItemTitle, setEditItemTitle] = useState('');
@@ -477,8 +490,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
       plannedAmount: parseDecimalInput(editItemPlanned),
       spentAmount: selectedItem.spentAmount,
       personId: selectedItem.personId,
-      businessId: selectedItem.category === 'investments' && editItemBizId ? editItemBizId : undefined,
+      businessId:
+        selectedItem.category === 'investments'
+          ? editItemBizId || undefined
+          : selectedItem.businessId,
       debtId: selectedItem.debtId,
+      savingsGoalId: selectedItem.savingsGoalId,
       sortOrder: selectedItem.sortOrder,
     });
     setSelectedItem(updated);
@@ -1272,82 +1289,91 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   return (
     <div className="space-y-4">
       {/* Month Switcher & Actions */}
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="inline-flex items-center gap-1 rounded-xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-1">
+      <div className="flex items-center justify-between gap-2">
+        <div className="inline-flex items-center gap-0.5 sm:gap-1 rounded-xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-1 min-w-0 shrink">
           <button
             type="button"
             aria-label="Previous month"
             onClick={() => setActiveMonth(shiftMonth(activeMonth, -1))}
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[42px] min-w-[34px] sm:min-w-[40px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
-          <span className="px-3 text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+          <span className="px-1.5 sm:px-3 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
             {formatMonthLabel(activeMonth)}
           </span>
           <button
             type="button"
             aria-label="Next month"
             onClick={() => setActiveMonth(shiftMonth(activeMonth, 1))}
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="min-h-[42px] min-w-[34px] sm:min-w-[40px] flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <ChevronRight className="w-4 h-4" />
           </button>
         </div>
 
-        <div
-          className={`grid gap-2 flex-1 sm:flex-initial ${
-            tab === 'recurring' ? 'grid-cols-2' : tab !== 'income' ? 'grid-cols-3' : 'grid-cols-2'
-          }`}
-        >
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
+            aria-label="Limits"
+            title="Limits"
             onClick={() => setShowAllLimits((v) => !v)}
-            className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+            className={`relative min-h-[44px] min-w-[44px] sm:min-w-0 sm:px-3.5 rounded-xl border text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
               showAllLimits
                 ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
                 : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-slate-700 dark:text-slate-200'
             }`}
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            Limits
+            <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Limits</span>
             {categoriesWithWarningsCount > 0 && (
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-500" />
+              <AlertTriangle
+                aria-label="Category limit warning"
+                className="w-3.5 h-3.5 text-amber-500 absolute top-1 right-1 sm:static shrink-0"
+              />
             )}
           </button>
           {tab !== 'recurring' && (
             <button
               type="button"
+              aria-label={strings.budget.startNewMonth}
+              title={strings.budget.startNewMonth}
               disabled={loadingMonthDraft}
               onClick={() => void openStartMonth()}
-              className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+              className="min-h-[44px] min-w-[44px] sm:min-w-0 sm:px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-slate-700 dark:text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
             >
               {loadingMonthDraft ? (
-                <Loader2 className="w-4 h-4 animate-spin text-[#0D7A5F]" />
+                <Loader2 className="w-4 h-4 animate-spin text-[#0D7A5F] shrink-0" />
               ) : (
-                <CalendarPlus className="w-4 h-4 text-[#0D7A5F]" />
+                <CalendarPlus className="w-4 h-4 text-[#0D7A5F] shrink-0" />
               )}
-              {loadingMonthDraft ? 'Loading...' : strings.budget.startNewMonth}
+              <span className="hidden sm:inline">
+                {loadingMonthDraft ? 'Loading...' : strings.budget.startNewMonth}
+              </span>
             </button>
           )}
           {tab === 'recurring' ? (
             <button
               type="button"
+              aria-label="New schedule"
+              title="New schedule"
               onClick={() => openNewScheduleSheet('monthly')}
-              className="min-h-[42px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+              className="min-h-[44px] min-w-[44px] sm:min-w-0 sm:px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
             >
-              <Plus className="w-4 h-4" />
-              New schedule
+              <Plus className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">New schedule</span>
             </button>
           ) : (
             tab !== 'income' && (
               <button
                 type="button"
+                aria-label={strings.budget.addItem}
+                title={strings.budget.addItem}
                 onClick={() => setNewItemOpen(true)}
-                className="min-h-[42px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+                className="min-h-[44px] min-w-[44px] sm:min-w-0 sm:px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap"
               >
-                <Plus className="w-4 h-4" />
-                {strings.budget.addItem}
+                <Plus className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">{strings.budget.addItem}</span>
               </button>
             )
           )}
@@ -1356,7 +1382,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
       {renderAllLimitsOverview()}
 
-      <CompactAiInsights data={data} activeMonth={activeMonth} />
+      <CompactAiInsights data={data} activeMonth={activeMonth} source="budget" />
 
       {/* Due/Upcoming Recurring Reminder Banner when browsing other Budget tabs */}
       {tab !== 'recurring' && urgentRecurringCount > 0 && (
@@ -1383,7 +1409,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             <button
               key={t.key}
               type="button"
-              onClick={() => setTab(t.key)}
+              onClick={() => {
+                setTab(t.key);
+                if (searchParams.get('tab')) {
+                  setSearchParams({}, { replace: true });
+                }
+              }}
               className={`min-h-[40px] px-3.5 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors ${
                 tab === t.key
                   ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
@@ -1434,79 +1465,114 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         renderIncomeTab()
       ) : tab === 'recurring' ? (
         renderRecurringTab()
-      ) : filteredItems.length === 0 ? (
-        <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            No items in {strings.budget.categories[tab]} for {formatMonthLabel(activeMonth)}.
-          </p>
-          <div className="mt-4 grid grid-cols-2 gap-2 max-w-xs mx-auto">
-            <button
-              type="button"
-              onClick={() => setNewItemOpen(true)}
-              className="min-h-[44px] px-4 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium"
-            >
-              {strings.budget.addItem}
-            </button>
-            <button
-              type="button"
-              disabled={loadingMonthDraft}
-              onClick={() => void openStartMonth()}
-              className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
-            >
-              {loadingMonthDraft && <Loader2 className="w-4 h-4 animate-spin" />}
-              {loadingMonthDraft ? 'Loading...' : 'Copy previous'}
-            </button>
-          </div>
-        </div>
       ) : (
-        <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-          {filteredItems.map((item) => {
-            const prog = computeBudgetProgress(item.plannedAmount, item.spentAmount, item.status === 'carried');
-            const isOver = prog.overBy > 0;
-            const isNear = !isOver && prog.pct >= 80 && item.plannedAmount > 0;
-            const barColor = isOver ? 'bg-red-600' : isNear ? 'bg-amber-500' : 'bg-[#0D7A5F]';
+        <div className="space-y-4">
+          {tab === 'savings' && <SavingsGoalTracker data={data} />}
 
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => openDetailItem(item)}
-                className="w-full text-left p-4 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    {item.title}
-                  </span>
-                  <div className="text-right shrink-0">
-                    {isOver ? (
-                      <span className="inline-flex items-center gap-1 text-xs font-money font-semibold text-red-600 dark:text-red-400">
-                        <AlertCircle className="w-3.5 h-3.5" />
-                        {formatMoney(prog.overBy, currency)} {strings.budget.over}
-                      </span>
-                    ) : isNear ? (
-                      <span className="inline-flex items-center gap-1 text-xs font-money font-semibold text-amber-600 dark:text-amber-400">
-                        <AlertTriangle className="w-3.5 h-3.5" />
-                        {prog.remaining === 0 ? 'Limit reached' : `${formatMoney(prog.remaining, currency)} ${strings.budget.left}`}
-                      </span>
-                    ) : (
-                      <span className="text-xs font-money font-semibold text-slate-700 dark:text-slate-300">
-                        {formatMoney(prog.remaining, currency)} {strings.budget.left}
-                      </span>
-                    )}
-                  </div>
+          {filteredItems.length === 0 ? (
+            tab === 'savings' && savingsGoals.length > 0 ? (
+              <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-4 flex items-center justify-between gap-3">
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  No monthly savings budget lines in {formatMonthLabel(activeMonth)} yet. Use &ldquo;Allocate budget&rdquo; above or add one.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setNewItemOpen(true)}
+                  className="min-h-[38px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold shrink-0"
+                >
+                  + Monthly line
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  No items in {strings.budget.categories[tab]} for {formatMonthLabel(activeMonth)}.
+                </p>
+                <div className="mt-4 grid grid-cols-2 gap-2 max-w-xs mx-auto">
+                  <button
+                    type="button"
+                    onClick={() => setNewItemOpen(true)}
+                    className="min-h-[44px] px-4 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium"
+                  >
+                    {strings.budget.addItem}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingMonthDraft}
+                    onClick={() => void openStartMonth()}
+                    className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                  >
+                    {loadingMonthDraft && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {loadingMonthDraft ? 'Loading...' : 'Copy previous'}
+                  </button>
                 </div>
-                <div className="mt-2 flex items-center gap-3">
-                  <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                    <div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: `${prog.pct}%` }} />
-                  </div>
-                  <span className="text-[11px] font-money text-slate-500 dark:text-slate-400 shrink-0">
-                    {formatMoney(item.spentAmount, currency, { compact: true })} /{' '}
-                    {formatMoney(item.plannedAmount, currency, { compact: true })}
-                  </span>
-                </div>
-              </button>
-            );
-          })}
+              </div>
+            )
+          ) : (
+            <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+              {filteredItems.map((item) => {
+                const prog = computeBudgetProgress(item.plannedAmount, item.spentAmount, item.status === 'carried');
+                const isOver = prog.overBy > 0;
+                const isNear = !isOver && prog.pct >= 80 && item.plannedAmount > 0;
+                const barColor = isOver ? 'bg-red-600' : isNear ? 'bg-amber-500' : 'bg-[#0D7A5F]';
+                const linkedGoal = item.savingsGoalId
+                  ? savingsGoals.find((g) => g.id === item.savingsGoalId)
+                  : undefined;
+                const linkedBizId = item.businessId || linkedGoal?.businessId;
+                const linkedBiz = linkedBizId ? businesses.find((b) => b.id === linkedBizId) : undefined;
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => openDetailItem(item)}
+                    className="w-full text-left p-4 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate block">
+                          {item.title}
+                        </span>
+                        {(linkedGoal || linkedBiz) && (
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate block">
+                            {linkedGoal ? `Goal: ${linkedGoal.title}` : ''}
+                            {linkedGoal && linkedBiz ? ' · ' : ''}
+                            {linkedBiz ? linkedBiz.name : ''}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-right shrink-0">
+                        {isOver ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-money font-semibold text-red-600 dark:text-red-400">
+                            <AlertCircle className="w-3.5 h-3.5" />
+                            {formatMoney(prog.overBy, currency)} {strings.budget.over}
+                          </span>
+                        ) : isNear ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-money font-semibold text-amber-600 dark:text-amber-400">
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                            {prog.remaining === 0 ? 'Limit reached' : `${formatMoney(prog.remaining, currency)} ${strings.budget.left}`}
+                          </span>
+                        ) : (
+                          <span className="text-xs font-money font-semibold text-slate-700 dark:text-slate-300">
+                            {formatMoney(prog.remaining, currency)} {strings.budget.left}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="mt-2 flex items-center gap-3">
+                      <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                        <div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: `${prog.pct}%` }} />
+                      </div>
+                      <span className="text-[11px] font-money text-slate-500 dark:text-slate-400 shrink-0">
+                        {formatMoney(item.spentAmount, currency, { compact: true })} /{' '}
+                        {formatMoney(item.plannedAmount, currency, { compact: true })}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

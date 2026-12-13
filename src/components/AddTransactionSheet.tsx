@@ -10,6 +10,7 @@ import {
   Delete,
   HandCoins,
   Loader2,
+  PiggyBank,
   Plus,
   Receipt,
   Repeat,
@@ -77,6 +78,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     incomeSources,
     debts,
     tasks,
+    savingsGoals,
     transactions,
     recurringTransactions,
   } = data;
@@ -102,6 +104,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const [streamId, setStreamId] = useState('');
   const [sourceId, setSourceId] = useState('');
   const [taskId, setTaskId] = useState('');
+  const [savingsGoalId, setSavingsGoalId] = useState('');
   const [date, setDate] = useState(getDateKey());
   const [debtDueDate, setDebtDueDate] = useState('');
   const [note, setNote] = useState('');
@@ -130,6 +133,10 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     () => businesses.filter((b) => !b.archived || b.id === businessId),
     [businesses, businessId],
   );
+  const selectableSavingsGoals = useMemo(
+    () => savingsGoals.filter((g) => g.status !== 'archived' || g.id === savingsGoalId),
+    [savingsGoals, savingsGoalId],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -151,6 +158,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       setStreamId(editingTransaction.incomeStreamId || '');
       setSourceId(editingTransaction.incomeSourceId || '');
       setTaskId(editingTransaction.taskId || '');
+      setSavingsGoalId(editingTransaction.savingsGoalId || '');
       setNote(editingTransaction.note || '');
       setDate(editingTransaction.date || getDateKey());
       const linkedDebt = editingTransaction.debtId ? debts.find((d) => d.id === editingTransaction.debtId) : undefined;
@@ -176,6 +184,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setBusinessId(preset?.businessId || '');
     setBusinessDrawKind('income');
     setTaskId(preset?.taskId || '');
+    setSavingsGoalId(preset?.savingsGoalId || '');
     setNote(preset?.note || '');
     setDate(getDateKey());
     setDebtDueDate('');
@@ -273,6 +282,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setStreamId(rec.incomeStreamId || '');
     setSourceId(rec.incomeSourceId || '');
     setTaskId(rec.taskId || '');
+    setSavingsGoalId(rec.savingsGoalId || '');
     setNote(rec.note || rec.title);
     setChargeStr(rec.chargeAmount ? String(rec.chargeAmount) : '');
     setRepeatEnabled(false);
@@ -313,6 +323,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setBusinessDrawKind('income');
     setSourceId('');
     setTaskId('');
+    setSavingsGoalId('');
     setDate(getDateKey());
     setDebtDueDate('');
     setNote('');
@@ -359,6 +370,10 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       const selectedSource = incomeSources.find((s) => s.id === sourceId);
       const resolvedBusinessId = businessId || selectedSource?.businessId || undefined;
       const includeDebtDue = type === 'debt_borrowed' || type === 'lent';
+      const resolvedSavingsGoalId =
+        type === 'expense' || type === 'transfer' || type === 'business_investment'
+          ? savingsGoalId || undefined
+          : undefined;
 
       if (editingTransaction) {
         const res = await updateTransaction(
@@ -377,6 +392,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             businessName: selectedBusiness?.name,
             businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
             taskId: taskId || undefined,
+            savingsGoalId: resolvedSavingsGoalId,
             incomeStreamId: type === 'income' ? streamId || undefined : undefined,
             incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
             debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
@@ -425,6 +441,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           incomeStreamId: type === 'income' ? streamId || undefined : undefined,
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
           taskId: taskId || undefined,
+          savingsGoalId: resolvedSavingsGoalId,
           note: note.trim() || undefined,
           chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
           frequency: repeatFrequency,
@@ -457,6 +474,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           businessName: selectedBusiness?.name,
           businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
           taskId: taskId || undefined,
+          savingsGoalId: resolvedSavingsGoalId,
           incomeStreamId: type === 'income' ? streamId || undefined : undefined,
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
           debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
@@ -485,6 +503,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           incomeStreamId: type === 'income' ? streamId || undefined : undefined,
           incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
           taskId: taskId || undefined,
+          savingsGoalId: resolvedSavingsGoalId,
           note: note.trim() || undefined,
           chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
           frequency: repeatFrequency,
@@ -737,6 +756,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                     onClick={() => {
                       setBudgetItemId(bi.id);
                       if (bi.businessId) setBusinessId(bi.businessId);
+                      if (bi.savingsGoalId) setSavingsGoalId(bi.savingsGoalId);
                     }}
                     className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
                       budgetItemId === bi.id
@@ -951,6 +971,59 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               )}
             </div>
           )}
+
+          {/* Optional Savings Goal Link */}
+          {(type === 'expense' || type === 'transfer' || type === 'business_investment') &&
+            selectableSavingsGoals.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500">
+                  <PiggyBank className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                  Savings goal (optional)
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSavingsGoalId('')}
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border ${
+                      savingsGoalId === ''
+                        ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    None
+                  </button>
+                  {selectableSavingsGoals.map((goal) => {
+                    const biz = goal.businessId
+                      ? businesses.find((b) => b.id === goal.businessId)
+                      : undefined;
+                    return (
+                      <button
+                        key={goal.id}
+                        type="button"
+                        onClick={() => {
+                          setSavingsGoalId(goal.id);
+                          if (goal.businessId) setBusinessId(goal.businessId);
+                          if (type === 'expense') {
+                            const matchedBi = budgetItems.find(
+                              (b) => b.savingsGoalId === goal.id || b.id === goal.budgetItemId,
+                            );
+                            if (matchedBi) setBudgetItemId(matchedBi.id);
+                          }
+                        }}
+                        className={`min-h-[36px] px-3 rounded-lg text-xs font-medium border ${
+                          savingsGoalId === goal.id
+                            ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {goal.title}
+                        {biz ? ` (${biz.name})` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
           {/* Account & Date */}
           <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">

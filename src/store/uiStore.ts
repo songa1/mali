@@ -10,6 +10,7 @@ export interface AddSheetPreset {
   personId?: string;
   businessId?: string;
   taskId?: string;
+  savingsGoalId?: string;
   note?: string;
   repeat?: boolean;
 }

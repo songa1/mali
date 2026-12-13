@@ -1,8 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Loader2, Pencil, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, CheckCircle2, Loader2, Pencil, PiggyBank, Plus, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
-import { computeBusinessPosition, formatMoney, formatMonthLabel } from '@shared/finance';
+import { computeBusinessPosition, computeSavingsGoalProgress, formatMoney, formatMonthLabel } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
@@ -12,7 +12,7 @@ import { useUiStore } from '../store/uiStore';
 export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user, profile, businesses, transactions, debts, tasks } = data;
+  const { user, profile, businesses, transactions, debts, tasks, savingsGoals } = data;
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
@@ -34,6 +34,10 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
   const bizTasks = useMemo(
     () => tasks.filter((t) => t.associationType === 'business' && t.associationId === id),
     [tasks, id],
+  );
+  const bizSavingsGoals = useMemo(
+    () => savingsGoals.filter((g) => g.businessId === id && g.status !== 'archived'),
+    [savingsGoals, id],
   );
 
   const timeline = useMemo(() => {
@@ -211,6 +215,83 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
                 <Bar dataKey="returned" fill="#0D7A5F" radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
+          </div>
+        </section>
+      )}
+
+      {bizSavingsGoals.length > 0 && (
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <PiggyBank className="w-4 h-4 text-[#0D7A5F]" />
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Linked savings goals ({bizSavingsGoals.length})
+              </h2>
+            </div>
+            <Link
+              to="/budget?tab=savings"
+              className="text-xs font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+            >
+              Manage <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {bizSavingsGoals.map((g) => {
+              const gp = computeSavingsGoalProgress(g.savedAmount, g.targetAmount, g.allocatedFromBudget);
+              const goalTxCount = transactions.filter(
+                (t) =>
+                  t.type !== 'income' &&
+                  (t.savingsGoalId === g.id || (g.budgetItemId && t.budgetItemId === g.budgetItemId)),
+              ).length;
+              return (
+                <div
+                  key={g.id}
+                  className="rounded-xl border border-slate-100 dark:border-slate-800 p-3.5 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                        {g.title}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {gp.rawPct}% reached · {goalTxCount} {goalTxCount === 1 ? 'contribution' : 'contributions'}
+                        {gp.allocated > 0 ? ` · ${formatMoney(gp.allocated, currency, { compact: true })} budgeted` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openAddSheet({
+                          type: 'expense',
+                          savingsGoalId: g.id,
+                          budgetItemId: g.budgetItemId,
+                          businessId: biz.id,
+                          note: g.title,
+                        })
+                      }
+                      className="min-h-[32px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Contribute
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${gp.completed ? 'bg-emerald-600' : 'bg-[#0D7A5F]'}`}
+                      style={{ width: `${gp.pct}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-money text-slate-600 dark:text-slate-300">
+                    <span>
+                      {formatMoney(gp.saved, currency)} / {formatMoney(gp.target, currency, { withSymbol: true })}
+                    </span>
+                    <span>
+                      {gp.remaining > 0 ? `${formatMoney(gp.remaining, currency, { compact: true })} left` : 'Completed'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}

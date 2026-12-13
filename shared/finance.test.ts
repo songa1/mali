@@ -9,6 +9,7 @@ import {
   computeBusinessPosition,
   computeNetSummary,
   computePersonPosition,
+  computeSavingsGoalProgress,
   computeTaskProgress,
   computeTransactionChargesSummary,
   formatMoney,
@@ -17,6 +18,7 @@ import {
   getDueRecurringTransactions,
   getUpcomingRecurringReminders,
   isChargeTransaction,
+  isSavingsTransaction,
   parseDecimalInput,
   sanitizeDecimalInput,
   sumTransactionsByIds,
@@ -550,5 +552,29 @@ describe('Mali Financial Engine (decimal math up to 2 places & rules)', () => {
     expect(summary.byAccount).toEqual({ acc_momo: 800, acc_bank: 500 });
     expect(summary.entries[0].parentTx?.id).toBe('tx_parent_trf');
   });
-});
 
+  it('computes savings goal progress without rounding up and detects savings spending', () => {
+    const p1 = computeSavingsGoalProgress(100.33, 300, 150);
+    expect(p1.saved).toBe(100.33);
+    expect(p1.target).toBe(300);
+    expect(p1.allocated).toBe(150);
+    expect(p1.remaining).toBe(199.67);
+    expect(p1.pct).toBe(33.44);
+    expect(p1.completed).toBe(false);
+
+    const pDone = computeSavingsGoalProgress(500.5, 500, 500);
+    expect(pDone.remaining).toBe(0);
+    expect(pDone.pct).toBe(100);
+    expect(pDone.rawPct).toBe(100.1);
+    expect(pDone.completed).toBe(true);
+
+    const budgetItems: Array<Pick<BudgetItem, 'id' | 'category'>> = [
+      { id: 'bi_sav', category: 'savings' },
+      { id: 'bi_food', category: 'necessities' },
+    ];
+    expect(isSavingsTransaction({ type: 'expense', savingsGoalId: 'sg_1' }, budgetItems)).toBe(true);
+    expect(isSavingsTransaction({ type: 'expense', budgetItemId: 'bi_sav' }, budgetItems)).toBe(true);
+    expect(isSavingsTransaction({ type: 'expense', budgetItemId: 'bi_food' }, budgetItems)).toBe(false);
+    expect(isSavingsTransaction({ type: 'transfer', freeCategory: 'savings' }, budgetItems)).toBe(true);
+  });
+});

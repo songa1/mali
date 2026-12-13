@@ -143,6 +143,7 @@
         "personId": { "type": "string", "maxLength": 128 },
         "businessId": { "type": "string", "maxLength": 128 },
         "debtId": { "type": "string", "maxLength": 128 },
+        "savingsGoalId": { "type": "string", "maxLength": 128 },
         "status": { "type": "string", "enum": ["planned", "partial", "done", "carried"] },
         "carriedFromMonth": { "type": "string", "maxLength": 7 },
         "sortOrder": { "type": "integer" },
@@ -197,6 +198,7 @@
         "businessDrawKind": { "type": "string", "enum": ["income", "loan"] },
         "taskId": { "type": "string", "maxLength": 128 },
         "groupId": { "type": "string", "maxLength": 128 },
+        "savingsGoalId": { "type": "string", "maxLength": 128 },
         "incomeStreamId": { "type": "string", "maxLength": 128 },
         "incomeSourceId": { "type": "string", "maxLength": 128 },
         "expectedIncomeEventId": { "type": "string", "maxLength": 128 },
@@ -245,6 +247,7 @@
         "incomeStreamId": { "type": "string", "maxLength": 128 },
         "incomeSourceId": { "type": "string", "maxLength": 128 },
         "taskId": { "type": "string", "maxLength": 128 },
+        "savingsGoalId": { "type": "string", "maxLength": 128 },
         "note": { "type": "string", "maxLength": 240 },
         "chargeAmount": { "type": "number" },
         "frequency": { "type": "string", "enum": ["weekly", "biweekly", "monthly", "yearly"] },
@@ -279,10 +282,33 @@
         "linkedTransactionIds": { "type": "array" },
         "linkedGroupIds": { "type": "array" },
         "totalSpent": { "type": "number" },
+        "notes": { "type": "array" },
+        "history": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerId", "title", "status", "progress", "priority", "associationType", "collaborators", "subtasks", "linkedTransactionIds", "linkedGroupIds", "totalSpent", "createdAt", "updatedAt"]
+    },
+    "SavingsGoal": {
+      "title": "SavingsGoal",
+      "description": "Savings target with budget allocations, progress tracking, and optional business link.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "targetAmount": { "type": "number" },
+        "savedAmount": { "type": "number" },
+        "allocatedFromBudget": { "type": "number" },
+        "budgetItemId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 128 },
+        "targetDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "maxLength": 10 },
+        "note": { "type": "string", "maxLength": 240 },
+        "status": { "type": "string", "enum": ["active", "completed", "archived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "title", "targetAmount", "savedAmount", "allocatedFromBudget", "status", "createdAt", "updatedAt"]
     },
     "ExpectedIncomeEvent": {
       "title": "ExpectedIncomeEvent",
@@ -370,6 +396,29 @@
       },
       "required": ["code", "createdAt"]
     },
+    "AiAnalysisLog": {
+      "title": "AiAnalysisLog",
+      "description": "Persisted AI spending analysis with suggested budget adjustments and action history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "month": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$", "maxLength": 7 },
+        "currency": { "type": "string", "enum": ["RWF", "USD", "EUR", "KES", "UGX", "GBP"] },
+        "source": { "type": "string", "enum": ["budget", "reports"] },
+        "headline": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "habits": { "type": "array" },
+        "adjustments": { "type": "array" },
+        "snapshot": { "type": "object" },
+        "actionsTaken": { "type": "array" },
+        "reviewed": { "type": "boolean" },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "month", "currency", "source", "headline", "summary", "habits", "adjustments", "snapshot", "actionsTaken", "reviewed", "createdAt", "updatedAt"]
+    },
     "ActivityLog": {
       "title": "ActivityLog",
       "description": "Immutable audit log entry for edited or deleted records.",
@@ -377,7 +426,7 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "entityType": { "type": "string", "enum": ["transaction", "budget_item", "person", "account", "business", "task", "debt"] },
+        "entityType": { "type": "string", "enum": ["transaction", "budget_item", "person", "account", "business", "task", "debt", "savings_goal", "ai_analysis"] },
         "entityId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "action": { "type": "string", "enum": ["edited", "deleted", "archived"] },
         "title": { "type": "string", "minLength": 1, "maxLength": 160 },
@@ -440,7 +489,11 @@
     },
     "/users/{userId}/tasks/{taskId}": {
       "schema": { "$ref": "#/entities/Task" },
-      "description": "Owner-only tasks with subtasks and spend links."
+      "description": "Owner-only tasks with subtasks, notes, history, and spend links."
+    },
+    "/users/{userId}/savingsGoals/{goalId}": {
+      "schema": { "$ref": "#/entities/SavingsGoal" },
+      "description": "Owner-only savings goals with budget allocations and optional business connection."
     },
     "/users/{userId}/expectedIncomeEvents/{eventId}": {
       "schema": { "$ref": "#/entities/ExpectedIncomeEvent" },
@@ -457,6 +510,10 @@
     "/users/{userId}/resetRequests/{requestId}": {
       "schema": { "$ref": "#/entities/ResetAudit" },
       "description": "Owner-only account reset audit trail."
+    },
+    "/users/{userId}/aiAnalyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/AiAnalysisLog" },
+      "description": "Owner-only persisted AI spending analyses and logged actions."
     },
     "/users/{userId}/activityLogs/{logId}": {
       "schema": { "$ref": "#/entities/ActivityLog" },
