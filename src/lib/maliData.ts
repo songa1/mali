@@ -92,14 +92,27 @@ export function makeId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
 
-export function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) {
-      out[k] = v;
+function stripUndefinedValue(val: unknown): unknown {
+  if (Array.isArray(val)) {
+    return val.filter((item) => item !== undefined).map(stripUndefinedValue);
+  }
+  if (val !== null && typeof val === 'object') {
+    const proto = Object.getPrototypeOf(val);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (v !== undefined) {
+          out[k] = stripUndefinedValue(v);
+        }
+      }
+      return out;
     }
   }
-  return out as T;
+  return val;
+}
+
+export function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  return stripUndefinedValue(obj) as T;
 }
 
 export interface ActivityLogInput {
@@ -2308,14 +2321,18 @@ export function appendTaskHistory(
   existingHistory: TaskHistoryEntry[] | undefined,
   entry: Omit<TaskHistoryEntry, 'id' | 'timestamp'>,
 ): TaskHistoryEntry[] {
-  const nextEntry = TaskHistoryEntrySchema.parse({
-    id: makeId('th'),
-    action: entry.action,
-    summary: entry.summary.trim().slice(0, 240) || 'Updated task',
-    detail: entry.detail?.trim() ? entry.detail.trim().slice(0, 400) : undefined,
-    timestamp: new Date().toISOString(),
-  });
-  return [...(existingHistory ?? []), nextEntry].slice(-200);
+  const cleanDetail = entry.detail?.trim() ? entry.detail.trim().slice(0, 400) : undefined;
+  const nextEntry = stripUndefined(
+    TaskHistoryEntrySchema.parse({
+      id: makeId('th'),
+      action: entry.action,
+      summary: entry.summary.trim().slice(0, 240) || 'Updated task',
+      ...(cleanDetail ? { detail: cleanDetail } : {}),
+      timestamp: new Date().toISOString(),
+    }),
+  );
+  const cleanExisting = (existingHistory ?? []).map((item) => stripUndefined(item));
+  return [...cleanExisting, nextEntry].slice(-200);
 }
 
 function describeTaskDiff(prev: Task, next: Task): Array<Omit<TaskHistoryEntry, 'id' | 'timestamp'>> {
@@ -2406,8 +2423,12 @@ export async function saveTask(
     if (input.id) {
       const prevSnap = await getDoc(ref);
       const prev = prevSnap.exists() ? (prevSnap.data() as Task) : null;
-      const mergedNotes = input.notes !== undefined ? parsedBase.notes : (prev?.notes ?? []);
-      let mergedHistory = input.history !== undefined ? parsedBase.history : (prev?.history ?? []);
+      const mergedNotes = (input.notes !== undefined ? parsedBase.notes : (prev?.notes ?? [])).map((n) =>
+        stripUndefined(n),
+      );
+      let mergedHistory = (input.history !== undefined ? parsedBase.history : (prev?.history ?? [])).map((h) =>
+        stripUndefined(h),
+      );
 
       if (options?.historyEntry !== null) {
         if (options?.historyEntry) {
@@ -2420,7 +2441,7 @@ export async function saveTask(
         }
       }
 
-      const finalTask: Task = { ...parsedBase, notes: mergedNotes, history: mergedHistory };
+      const finalTask: Task = stripUndefined({ ...parsedBase, notes: mergedNotes, history: mergedHistory });
       await updateDoc(ref, {
         title: finalTask.title,
         description: finalTask.description !== undefined ? finalTask.description : deleteField(),
@@ -2453,7 +2474,7 @@ export async function saveTask(
     } else {
       const initialHistory =
         parsedBase.history.length > 0
-          ? parsedBase.history
+          ? parsedBase.history.map((h) => stripUndefined(h))
           : appendTaskHistory([], {
               action: 'created',
               summary: 'Created task',
@@ -2461,7 +2482,7 @@ export async function saveTask(
                 ? `Linked to ${parsedBase.associationLabel} · ${parsedBase.priority}`
                 : `Priority ${parsedBase.priority}`,
             });
-      const finalTask: Task = { ...parsedBase, history: initialHistory };
+      const finalTask: Task = stripUndefined({ ...parsedBase, history: initialHistory });
       await setDoc(ref, {
         ...finalTask,
         createdAt: serverTimestamp(),
@@ -2599,7 +2620,7 @@ export async function attachSpendToTask(
     const totalSpent = truncateTo2Decimals((current.totalSpent ?? 0) + addedTotal);
     const bizId = current.associationType === 'business' ? current.associationId : undefined;
 
-    let nextHistory = current.history ?? [];
+    let nextHistory = (current.history ?? []).map((item) => stripUndefined(item));
     const parts: string[] = [];
     if (options.transactionsToAdd.length > 0) parts.push(`${options.transactionsToAdd.length} entries`);
     if (options.groupsToAdd.length > 0) parts.push(`${options.groupsToAdd.length} groups`);
