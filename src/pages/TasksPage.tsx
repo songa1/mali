@@ -249,6 +249,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       resetCreateForm();
       setCreateOpen(false);
       pushToast({ message: 'Task added', tone: 'success' });
+    } catch {
+      pushToast({ message: 'Could not save task. Please try again.', tone: 'error' });
     } finally {
       setCreatingTask(false);
     }
@@ -256,21 +258,29 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
 
   const toggleSubtask = async (task: Task, subId: string) => {
     if (!user) return;
+    const prevTask = task;
     const nextSubs: Subtask[] = task.subtasks.map((s) => (s.id === subId ? { ...s, done: !s.done } : s));
     const nextProgress = computeTaskProgress(nextSubs, task.progress);
     const updated: Task = { ...task, subtasks: nextSubs, progress: nextProgress };
     setSelectedTask(updated);
-    const saved = await saveTask(user.uid, updated);
-    setSelectedTask(saved);
+    try {
+      const saved = await saveTask(user.uid, updated);
+      setSelectedTask(saved);
+    } catch {
+      setSelectedTask(prevTask);
+      pushToast({ message: 'Could not update subtask. Please try again.', tone: 'error' });
+    }
   };
 
   const addSubtask = async () => {
     if (!user || !selectedTask || !newSubtaskTitle.trim() || addingSubtask) return;
     setAddingSubtask(true);
+    const prevTask = selectedTask;
+    const draftTitle = newSubtaskTitle.trim().slice(0, 120);
     try {
       const nextSubs: Subtask[] = [
         ...selectedTask.subtasks,
-        { id: makeId('sub'), title: newSubtaskTitle.trim().slice(0, 120), done: false },
+        { id: makeId('sub'), title: draftTitle, done: false },
       ];
       const nextProgress = computeTaskProgress(nextSubs, selectedTask.progress);
       const updated: Task = { ...selectedTask, subtasks: nextSubs, progress: nextProgress };
@@ -278,6 +288,10 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       setNewSubtaskTitle('');
       const saved = await saveTask(user.uid, updated);
       setSelectedTask(saved);
+    } catch {
+      setSelectedTask(prevTask);
+      setNewSubtaskTitle(draftTitle);
+      pushToast({ message: 'Could not add subtask. Please try again.', tone: 'error' });
     } finally {
       setAddingSubtask(false);
     }
@@ -291,6 +305,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       setSelectedTask(saved);
       setNewNoteText('');
       pushToast({ message: 'Note added', tone: 'success' });
+    } catch {
+      pushToast({ message: 'Could not add note. Please try again.', tone: 'error' });
     } finally {
       setAddingNote(false);
     }
@@ -303,6 +319,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       const saved = await deleteTaskNote(user.uid, selectedTask, noteId);
       setSelectedTask(saved);
       pushToast({ message: 'Note removed', tone: 'neutral' });
+    } catch {
+      pushToast({ message: 'Could not remove note. Please try again.', tone: 'error' });
     } finally {
       setDeletingNoteId(null);
     }
@@ -346,6 +364,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       setSelectedTask(updated);
       setEditingTask(false);
       pushToast({ message: 'Task updated', tone: 'success' });
+    } catch {
+      pushToast({ message: 'Could not update task. Please try again.', tone: 'error' });
     } finally {
       setSavingTask(false);
     }
@@ -374,6 +394,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       setAttachGroupIds([]);
       setSpendPromptTask(null);
       pushToast({ message: 'Task completed', tone: 'success' });
+    } catch {
+      pushToast({ message: 'Could not complete task. Please try again.', tone: 'error' });
     } finally {
       setCompletingTask(false);
     }
@@ -730,6 +752,8 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                     await deleteTask(user.uid, selectedTask.id);
                     setSelectedTask(null);
                     pushToast({ message: 'Task deleted (logged)', tone: 'neutral' });
+                  } catch {
+                    pushToast({ message: 'Could not delete task. Please try again.', tone: 'error' });
                   } finally {
                     setDeletingTask(false);
                   }
@@ -892,13 +916,24 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                   disabled={updatingStatus}
                   onChange={async (e) => {
                     if (!user || updatingStatus) return;
+                    const prevTask = selectedTask;
                     const nextStatus = e.target.value as TaskStatus;
-                    const updated = { ...selectedTask, status: nextStatus };
+                    const updated: Task = {
+                      ...selectedTask,
+                      status: nextStatus,
+                      progress:
+                        nextStatus === 'done' && selectedTask.subtasks.length === 0
+                          ? 100
+                          : selectedTask.progress,
+                    };
                     setSelectedTask(updated);
                     setUpdatingStatus(true);
                     try {
                       const saved = await saveTask(user.uid, updated);
                       setSelectedTask(saved);
+                    } catch {
+                      setSelectedTask(prevTask);
+                      pushToast({ message: 'Could not update status. Please try again.', tone: 'error' });
                     } finally {
                       setUpdatingStatus(false);
                     }
@@ -1110,7 +1145,9 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
       {/* Mark Done + "Any spending?" Prompt */}
       <BottomSheet
         open={!!spendPromptTask}
-        onClose={() => setSpendPromptTask(null)}
+        onClose={() => {
+          if (!completingTask) setSpendPromptTask(null);
+        }}
         title={strings.tasks.markDonePrompt}
         footer={
           <div className="grid grid-cols-2 gap-2">

@@ -821,7 +821,7 @@ service cloud.firestore {
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progress', 'subtasks', 'history', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'history', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'status', 'history', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'status', 'progress', 'history', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'status', 'progress', 'priority', 'dueDate', 'associationType', 'associationId', 'associationLabel', 'collaborators', 'subtasks', 'linkedTransactionIds', 'linkedGroupIds', 'totalSpent', 'notes', 'history', 'updatedAt'])
           );
         allow delete: if isValidId(userId) && isValidId(taskId) && isOwner(userId);

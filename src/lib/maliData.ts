@@ -2572,67 +2572,98 @@ export async function attachSpendToTask(
     markDone?: boolean;
   },
 ): Promise<void> {
-  const newTxIds = Array.from(
-    new Set([...task.linkedTransactionIds, ...options.transactionsToAdd.map((t) => t.id)]),
-  ).slice(0, 100);
-  const newGroupIds = Array.from(
-    new Set([...task.linkedGroupIds, ...options.groupsToAdd.map((g) => g.id)]),
-  ).slice(0, 50);
-
-  const addedTxSpend = options.transactionsToAdd
-    .filter((t) => !task.linkedTransactionIds.includes(t.id))
-    .reduce((acc, t) => acc + t.amount, 0);
-  const addedGroupSpend = options.groupsToAdd
-    .filter((g) => !task.linkedGroupIds.includes(g.id))
-    .reduce((acc, g) => acc + g.totalAmount, 0);
-
-  const addedTotal = truncateTo2Decimals(addedTxSpend + addedGroupSpend);
-  const totalSpent = truncateTo2Decimals(task.totalSpent + addedTotal);
-  const bizId = task.associationType === 'business' ? task.associationId : undefined;
-
-  let nextHistory = task.history ?? [];
-  const parts: string[] = [];
-  if (options.transactionsToAdd.length > 0) parts.push(`${options.transactionsToAdd.length} entries`);
-  if (options.groupsToAdd.length > 0) parts.push(`${options.groupsToAdd.length} groups`);
-  if (parts.length > 0) {
-    nextHistory = appendTaskHistory(nextHistory, {
-      action: 'spend_linked',
-      summary: `Attached ${parts.join(' + ')} (${addedTotal})`,
-    });
-  }
-  if (options.markDone && task.status !== 'done') {
-    nextHistory = appendTaskHistory(nextHistory, {
-      action: 'status',
-      summary: `Status changed: ${task.status} -> done`,
-    });
-  }
-
+  const taskRef = doc(db, 'users', uid, 'tasks', task.id);
   try {
+    const snap = await getDoc(taskRef);
+    const current = snap.exists() ? (snap.data() as Task) : task;
+
+    const existingTxIds = current.linkedTransactionIds ?? [];
+    const existingGroupIds = current.linkedGroupIds ?? [];
+    const hasAttachedSpend = options.transactionsToAdd.length > 0 || options.groupsToAdd.length > 0;
+
+    const newTxIds = Array.from(
+      new Set([...existingTxIds, ...options.transactionsToAdd.map((t) => t.id)]),
+    ).slice(0, 100);
+    const newGroupIds = Array.from(
+      new Set([...existingGroupIds, ...options.groupsToAdd.map((g) => g.id)]),
+    ).slice(0, 50);
+
+    const addedTxSpend = options.transactionsToAdd
+      .filter((t) => !existingTxIds.includes(t.id))
+      .reduce((acc, t) => acc + t.amount, 0);
+    const addedGroupSpend = options.groupsToAdd
+      .filter((g) => !existingGroupIds.includes(g.id))
+      .reduce((acc, g) => acc + g.totalAmount, 0);
+
+    const addedTotal = truncateTo2Decimals(addedTxSpend + addedGroupSpend);
+    const totalSpent = truncateTo2Decimals((current.totalSpent ?? 0) + addedTotal);
+    const bizId = current.associationType === 'business' ? current.associationId : undefined;
+
+    let nextHistory = current.history ?? [];
+    const parts: string[] = [];
+    if (options.transactionsToAdd.length > 0) parts.push(`${options.transactionsToAdd.length} entries`);
+    if (options.groupsToAdd.length > 0) parts.push(`${options.groupsToAdd.length} groups`);
+    if (parts.length > 0) {
+      nextHistory = appendTaskHistory(nextHistory, {
+        action: 'spend_linked',
+        summary: `Attached ${parts.join(' + ')} (${addedTotal})`,
+      });
+    }
+    if (options.markDone && current.status !== 'done') {
+      nextHistory = appendTaskHistory(nextHistory, {
+        action: 'status',
+        summary: `Status changed: ${current.status} -> done`,
+      });
+    }
+
     const batch = writeBatch(db);
-    batch.update(doc(db, 'users', uid, 'tasks', task.id), {
-      linkedTransactionIds: newTxIds,
-      linkedGroupIds: newGroupIds,
-      totalSpent,
-      history: nextHistory,
-      ...(options.markDone ? { status: 'done', progress: 100 } : {}),
-      updatedAt: serverTimestamp(),
-    });
+    if (hasAttachedSpend) {
+      batch.update(taskRef, {
+        linkedTransactionIds: newTxIds,
+        linkedGroupIds: newGroupIds,
+        totalSpent,
+        history: nextHistory,
+        ...(options.markDone ? { status: 'done', progress: 100 } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.update(taskRef, {
+        history: nextHistory,
+        ...(options.markDone ? { status: 'done', progress: 100 } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
 
     for (const tx of options.transactionsToAdd) {
+      if (tx.taskId === current.id && (!bizId || tx.businessId === bizId)) continue;
       batch.update(doc(db, 'users', uid, 'transactions', tx.id), {
-        taskId: task.id,
-        ...(bizId ? { businessId: bizId } : {}),
+        taskId: current.id,
+        ...(bizId && tx.businessId !== bizId ? { businessId: bizId } : {}),
         updatedAt: serverTimestamp(),
       });
     }
     for (const grp of options.groupsToAdd) {
+      if (grp.taskId === current.id && (!bizId || grp.businessId === bizId)) continue;
       batch.update(doc(db, 'users', uid, 'transactionGroups', grp.id), {
-        taskId: task.id,
-        ...(bizId ? { businessId: bizId } : {}),
+        taskId: current.id,
+        ...(bizId && grp.businessId !== bizId ? { businessId: bizId } : {}),
         updatedAt: serverTimestamp(),
       });
     }
     await batch.commit();
+
+    if (options.markDone || hasAttachedSpend) {
+      await logActivity(uid, {
+        entityType: 'task',
+        entityId: current.id,
+        action: 'edited',
+        title: current.title,
+        summary: options.markDone
+          ? `Completed task ${current.title}`
+          : `Linked ${parts.join(' + ')} to ${current.title}`,
+        after: options.markDone ? `${current.title} · done` : undefined,
+      });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/tasks/${task.id}`);
   }
