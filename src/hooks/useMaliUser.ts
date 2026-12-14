@@ -266,11 +266,6 @@ export function useMaliUser(): MaliUserData {
       ),
     );
 
-    // One-time referral count (zero PII)
-    getCountFromServer(collection(db, 'users', uid, 'referralEvents'))
-      .then((snap) => setReferralCount(snap.data().count))
-      .catch(() => setReferralCount(0));
-
     return () => {
       unsubs.forEach((u) => u());
       setOlderTransactions([]);
@@ -280,6 +275,26 @@ export function useMaliUser(): MaliUserData {
       lastOlderDocRef.current = null;
     };
   }, [authReady, uid]);
+
+  useEffect(() => {
+    if (!authReady || !uid || !user?.emailVerified || !profile?.referralCode) return;
+    let cancelled = false;
+    getCountFromServer(
+      query(
+        collection(db, 'users', uid, 'referralEvents'),
+        where('code', '==', profile.referralCode),
+      ),
+    )
+      .then((snap) => {
+        if (!cancelled) setReferralCount(snap.data().count);
+      })
+      .catch(() => {
+        if (!cancelled) setReferralCount(0);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, uid, user?.emailVerified, profile?.referralCode]);
 
   const transactions = useMemo(() => {
     if (olderTransactions.length === 0) return liveTransactions;

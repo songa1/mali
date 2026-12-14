@@ -2639,39 +2639,58 @@ export async function attachSpendToTask(
 
     const batch = writeBatch(db);
     if (hasAttachedSpend) {
-      batch.update(taskRef, {
-        linkedTransactionIds: newTxIds,
-        linkedGroupIds: newGroupIds,
-        totalSpent,
-        history: nextHistory,
-        ...(options.markDone ? { status: 'done', progress: 100 } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      batch.update(
+        taskRef,
+        stripUndefined({
+          linkedTransactionIds: newTxIds,
+          linkedGroupIds: newGroupIds,
+          totalSpent,
+          history: nextHistory,
+          ...(options.markDone ? { status: 'done' } : {}),
+          updatedAt: serverTimestamp(),
+        }),
+      );
     } else {
-      batch.update(taskRef, {
-        history: nextHistory,
-        ...(options.markDone ? { status: 'done', progress: 100 } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      batch.update(
+        taskRef,
+        stripUndefined({
+          history: nextHistory,
+          ...(options.markDone ? { status: 'done', progress: 100 } : {}),
+          updatedAt: serverTimestamp(),
+        }),
+      );
     }
 
     for (const tx of options.transactionsToAdd) {
       if (tx.taskId === current.id && (!bizId || tx.businessId === bizId)) continue;
-      batch.update(doc(db, 'users', uid, 'transactions', tx.id), {
-        taskId: current.id,
-        ...(bizId && tx.businessId !== bizId ? { businessId: bizId } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      batch.update(
+        doc(db, 'users', uid, 'transactions', tx.id),
+        stripUndefined({
+          taskId: current.id,
+          ...(bizId && tx.businessId !== bizId ? { businessId: bizId } : {}),
+          updatedAt: serverTimestamp(),
+        }),
+      );
     }
     for (const grp of options.groupsToAdd) {
       if (grp.taskId === current.id && (!bizId || grp.businessId === bizId)) continue;
-      batch.update(doc(db, 'users', uid, 'transactionGroups', grp.id), {
-        taskId: current.id,
-        ...(bizId && grp.businessId !== bizId ? { businessId: bizId } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      batch.update(
+        doc(db, 'users', uid, 'transactionGroups', grp.id),
+        stripUndefined({
+          taskId: current.id,
+          ...(bizId && grp.businessId !== bizId ? { businessId: bizId } : {}),
+          updatedAt: serverTimestamp(),
+        }),
+      );
     }
     await batch.commit();
+
+    if (hasAttachedSpend && options.markDone && (current.progress ?? 0) < 100) {
+      await updateDoc(taskRef, {
+        progress: 100,
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined);
+    }
 
     if (options.markDone || hasAttachedSpend) {
       await logActivity(uid, {
