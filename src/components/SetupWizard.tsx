@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowRight, Check, Loader2, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowRight, Check, Loader2, Plus, SkipForward, Sparkles, Trash2 } from 'lucide-react';
 import { getDateKey, getMonthKey, parseDecimalInput } from '@shared/finance';
 import {
   CURRENCY_META,
@@ -30,7 +30,7 @@ interface SetupWizardProps {
 export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
   const pushToast = useUiStore((s) => s.pushToast);
   const [step, setStep] = useState(0);
-  const [wizardAction, setWizardAction] = useState<'demo' | 'finish' | null>(null);
+  const [wizardAction, setWizardAction] = useState<'demo' | 'skip' | 'finish' | null>(null);
 
   const [currency, setCurrency] = useState<CurrencyCode>(profile.currency || 'RWF');
   const [accountsDraft, setAccountsDraft] = useState<Array<{ name: string; type: Account['type']; balance: string }>>([
@@ -64,6 +64,30 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
     try {
       await loadDemoData(uid);
       pushToast({ message: 'Demo workspace loaded', tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not load demo data',
+        tone: 'error',
+      });
+    } finally {
+      setWizardAction(null);
+    }
+  };
+
+  const handleSkipSetup = async () => {
+    if (wizardAction) return;
+    setWizardAction('skip');
+    try {
+      await updateUserProfile(uid, {
+        currency,
+        onboardingDone: true,
+      });
+      pushToast({ message: 'Setup skipped — configure wallets or budgets anytime', tone: 'neutral' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not skip setup',
+        tone: 'error',
+      });
     } finally {
       setWizardAction(null);
     }
@@ -142,6 +166,11 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
         onboardingDone: true,
       });
       pushToast({ message: 'Mali is ready', tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not complete setup',
+        tone: 'error',
+      });
     } finally {
       setWizardAction(null);
     }
@@ -192,19 +221,34 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
                   </button>
                 ))}
               </div>
-              <button
-                type="button"
-                disabled={wizardAction !== null}
-                onClick={handleLoadDemo}
-                className="mt-6 w-full min-h-[44px] rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 inline-flex items-center justify-center gap-2 disabled:opacity-60"
-              >
-                {wizardAction === 'demo' ? (
-                  <Loader2 className="w-4 h-4 text-[#0D7A5F] animate-spin" />
-                ) : (
-                  <Sparkles className="w-4 h-4 text-[#0D7A5F]" />
-                )}
-                {wizardAction === 'demo' ? 'Loading...' : 'Load Rwanda sample data instead'}
-              </button>
+              <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={wizardAction !== null}
+                  onClick={() => void handleLoadDemo()}
+                  className="min-h-[44px] px-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/50 inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {wizardAction === 'demo' ? (
+                    <Loader2 className="w-4 h-4 text-[#0D7A5F] animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4 text-[#0D7A5F]" />
+                  )}
+                  {wizardAction === 'demo' ? 'Loading demo...' : 'Load demo data'}
+                </button>
+                <button
+                  type="button"
+                  disabled={wizardAction !== null}
+                  onClick={() => void handleSkipSetup()}
+                  className="min-h-[44px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {wizardAction === 'skip' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <SkipForward className="w-4 h-4 text-slate-400" />
+                  )}
+                  {wizardAction === 'skip' ? 'Skipping...' : 'Skip setup for now'}
+                </button>
+              </div>
             </div>
           )}
 
@@ -471,12 +515,44 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
           )}
         </div>
 
-        <div className="mt-6 flex items-center gap-2 pt-4 pb-1 border-t border-slate-100 dark:border-slate-800">
+        {step > 0 && (
+          <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={wizardAction !== null}
+              onClick={() => void handleLoadDemo()}
+              className="min-h-[40px] px-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+            >
+              {wizardAction === 'demo' ? (
+                <Loader2 className="w-3.5 h-3.5 text-[#0D7A5F] animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-[#0D7A5F]" />
+              )}
+              {wizardAction === 'demo' ? 'Loading...' : 'Load demo data'}
+            </button>
+            <button
+              type="button"
+              disabled={wizardAction !== null}
+              onClick={() => void handleSkipSetup()}
+              className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+            >
+              {wizardAction === 'skip' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <SkipForward className="w-3.5 h-3.5" />
+              )}
+              {wizardAction === 'skip' ? 'Skipping...' : 'Skip all for now'}
+            </button>
+          </div>
+        )}
+
+        <div className="mt-4 flex items-center gap-2 pt-4 pb-1 border-t border-slate-100 dark:border-slate-800">
           {step > 0 && (
             <button
               type="button"
+              disabled={wizardAction !== null}
               onClick={() => setStep(step - 1)}
-              className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
             >
               Back
             </button>
@@ -484,17 +560,19 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
           {step > 0 && step < 5 && (
             <button
               type="button"
+              disabled={wizardAction !== null}
               onClick={() => setStep(step + 1)}
-              className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+              className="flex-1 min-h-[46px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 disabled:opacity-50"
             >
-              Skip
+              Skip step
             </button>
           )}
           {step < 5 ? (
             <button
               type="button"
+              disabled={wizardAction !== null}
               onClick={() => setStep(step + 1)}
-              className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+              className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
             >
               Next
               <ArrowRight className="w-4 h-4" />
@@ -503,7 +581,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
             <button
               type="button"
               disabled={wizardAction !== null}
-              onClick={handleFinish}
+              onClick={() => void handleFinish()}
               className="flex-1 min-h-[46px] px-4 rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
             >
               {wizardAction === 'finish' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}

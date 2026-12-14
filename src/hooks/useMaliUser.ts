@@ -1,13 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   collection,
   doc,
+  type DocumentData,
   getCountFromServer,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
   query,
+  type QueryDocumentSnapshot,
+  startAfter,
   where,
 } from 'firebase/firestore';
 import type {
@@ -54,6 +58,9 @@ export interface MaliUserData {
   budgetItems: BudgetItem[];
   debts: Debt[];
   transactions: Transaction[];
+  hasMoreTransactions: boolean;
+  loadingOlderTransactions: boolean;
+  loadOlderTransactions: () => Promise<number>;
   transactionGroups: TransactionGroup[];
   recurringTransactions: RecurringTransaction[];
   tasks: Task[];
@@ -85,7 +92,13 @@ export function useMaliUser(): MaliUserData {
   const [activeMonthDoc, setActiveMonthDoc] = useState<MonthContainer | null>(null);
   const [budgetItems, setBudgetItems] = useState<BudgetItem[]>([]);
   const [debts, setDebts] = useState<Debt[]>([]);
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [liveTransactions, setLiveTransactions] = useState<Transaction[]>([]);
+  const [olderTransactions, setOlderTransactions] = useState<Transaction[]>([]);
+  const [liveHasMore, setLiveHasMore] = useState(false);
+  const [olderExhausted, setOlderExhausted] = useState(false);
+  const [loadingOlderTransactions, setLoadingOlderTransactions] = useState(false);
+  const lastLiveDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const lastOlderDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
   const [transactionGroups, setTransactionGroups] = useState<TransactionGroup[]>([]);
   const [recurringTransactions, setRecurringTransactions] = useState<RecurringTransaction[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -123,7 +136,12 @@ export function useMaliUser(): MaliUserData {
         setActiveMonthDoc(null);
         setBudgetItems([]);
         setDebts([]);
-        setTransactions([]);
+        setLiveTransactions([]);
+        setOlderTransactions([]);
+        setLiveHasMore(false);
+        setOlderExhausted(false);
+        lastLiveDocRef.current = null;
+        lastOlderDocRef.current = null;
         setTransactionGroups([]);
         setRecurringTransactions([]);
         setTasks([]);
@@ -181,7 +199,22 @@ export function useMaliUser(): MaliUserData {
     watchCollection<IncomeStream>('incomeStreams', setIncomeStreams, 50);
     watchCollection<IncomeSource>('incomeSources', setIncomeSources, 100);
     watchCollection<Debt>('debts', setDebts, 150);
-    watchCollection<Transaction>('transactions', setTransactions, 250, 'date');
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, 'users', uid, 'transactions'),
+          where('ownerId', '==', uid),
+          orderBy('date', 'desc'),
+          limit(250),
+        ),
+        (snap) => {
+          setLiveTransactions(snap.docs.map((d) => d.data() as Transaction));
+          lastLiveDocRef.current = snap.docs[snap.docs.length - 1] ?? null;
+          setLiveHasMore(snap.docs.length >= 250);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, `users/${uid}/transactions`),
+      ),
+    );
     watchCollection<TransactionGroup>('transactionGroups', setTransactionGroups, 100);
     watchCollection<RecurringTransaction>('recurringTransactions', setRecurringTransactions, 100);
     watchCollection<Task>('tasks', setTasks, 150);
@@ -240,8 +273,75 @@ export function useMaliUser(): MaliUserData {
 
     return () => {
       unsubs.forEach((u) => u());
+      setOlderTransactions([]);
+      setLiveHasMore(false);
+      setOlderExhausted(false);
+      lastLiveDocRef.current = null;
+      lastOlderDocRef.current = null;
     };
   }, [authReady, uid]);
+
+  const transactions = useMemo(() => {
+    if (olderTransactions.length === 0) return liveTransactions;
+    const seen = new Set(liveTransactions.map((t) => t.id));
+    const merged = [...liveTransactions];
+    for (const tx of olderTransactions) {
+      if (!seen.has(tx.id)) {
+        seen.add(tx.id);
+        merged.push(tx);
+      }
+    }
+    return merged.sort((a, b) => b.date.localeCompare(a.date));
+  }, [liveTransactions, olderTransactions]);
+
+  const hasMoreTransactions = olderTransactions.length > 0 ? !olderExhausted : liveHasMore;
+
+  const loadOlderTransactions = useCallback(async (): Promise<number> => {
+    if (!uid || loadingOlderTransactions || !hasMoreTransactions) return 0;
+    const cursor = lastOlderDocRef.current ?? lastLiveDocRef.current;
+    if (!cursor) {
+      setOlderExhausted(true);
+      return 0;
+    }
+    setLoadingOlderTransactions(true);
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'users', uid, 'transactions'),
+          where('ownerId', '==', uid),
+          orderBy('date', 'desc'),
+          startAfter(cursor),
+          limit(500),
+        ),
+      );
+      const fetched = snap.docs.map((d) => d.data() as Transaction);
+      if (snap.docs.length > 0) {
+        lastOlderDocRef.current = snap.docs[snap.docs.length - 1];
+      }
+      if (snap.docs.length < 500) {
+        setOlderExhausted(true);
+      }
+      if (fetched.length > 0) {
+        setOlderTransactions((prev) => {
+          const seen = new Set(prev.map((t) => t.id));
+          const next = [...prev];
+          for (const t of fetched) {
+            if (!seen.has(t.id)) {
+              seen.add(t.id);
+              next.push(t);
+            }
+          }
+          return next;
+        });
+      }
+      return fetched.length;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, `users/${uid}/transactions`);
+      return 0;
+    } finally {
+      setLoadingOlderTransactions(false);
+    }
+  }, [uid, loadingOlderTransactions, hasMoreTransactions]);
 
   // Active month container & budget items subscription
   useEffect(() => {
@@ -334,6 +434,9 @@ export function useMaliUser(): MaliUserData {
     budgetItems,
     debts,
     transactions,
+    hasMoreTransactions,
+    loadingOlderTransactions,
+    loadOlderTransactions,
     transactionGroups,
     recurringTransactions,
     tasks,

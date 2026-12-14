@@ -216,17 +216,33 @@ export type BudgetItem = z.infer<typeof BudgetItemSchema> & {
   updatedAt?: unknown;
 };
 
+export const DebtStatusSchema = z.enum(['open', 'settled', 'uncollectible']);
+export type DebtStatus = z.infer<typeof DebtStatusSchema>;
+
+export const DebtKindSchema = z.enum(['loan', 'salary', 'other']);
+export type DebtKind = z.infer<typeof DebtKindSchema>;
+
+export const DebtDelayStatusSchema = z.enum(['on_track', 'delayed']);
+export type DebtDelayStatus = z.infer<typeof DebtDelayStatusSchema>;
+
 export const DebtSchema = z.object({
   id: z.string().regex(ID_REGEX),
   ownerId: z.string().regex(ID_REGEX),
   personId: z.string().regex(ID_REGEX).optional(),
   personName: z.string().min(1).max(100),
   direction: z.enum(['iOwe', 'theyOwe']),
+  kind: DebtKindSchema.optional(),
   businessId: z.string().regex(ID_REGEX).optional(),
+  incomeStreamId: z.string().regex(ID_REGEX).optional(),
+  incomeSourceId: z.string().regex(ID_REGEX).optional(),
+  expectedIncomeEventId: z.string().regex(ID_REGEX).optional(),
   principalTotal: moneyNonNegSchema,
   paidTotal: moneyNonNegSchema,
   remainingBalance: moneyNonNegSchema,
-  status: z.enum(['open', 'settled']),
+  status: DebtStatusSchema,
+  delayStatus: DebtDelayStatusSchema.optional(),
+  delayReason: z.string().max(240).optional(),
+  note: z.string().max(240).optional(),
   originMonth: z.string().regex(MONTH_REGEX),
   lastActivityMonth: z.string().regex(MONTH_REGEX),
   carriedFromMonth: z.string().regex(MONTH_REGEX).optional(),
@@ -259,6 +275,10 @@ export const TransactionSchema = z.object({
   incomeStreamId: z.string().regex(ID_REGEX).optional(),
   incomeSourceId: z.string().regex(ID_REGEX).optional(),
   expectedIncomeEventId: z.string().regex(ID_REGEX).optional(),
+  bonusAmount: moneyNonNegSchema.optional(),
+  bonusNote: z.string().max(100).optional(),
+  advanceMonths: z.number().int().min(1).max(24).optional(),
+  coveredMonths: z.array(z.string().regex(MONTH_REGEX)).min(1).max(24).optional(),
   chargeAmount: moneyPositiveSchema.optional(),
   chargeTransactionId: z.string().regex(ID_REGEX).optional(),
   relatedTransactionId: z.string().regex(ID_REGEX).optional(),
@@ -398,6 +418,9 @@ export type SavingsGoal = z.infer<typeof SavingsGoalSchema> & {
   updatedAt?: unknown;
 };
 
+export const ExpectedIncomeStatusSchema = z.enum(['pending', 'delayed', 'received', 'partial', 'missed']);
+export type ExpectedIncomeStatus = z.infer<typeof ExpectedIncomeStatusSchema>;
+
 export const ExpectedIncomeEventSchema = z.object({
   id: z.string().regex(ID_REGEX),
   ownerId: z.string().regex(ID_REGEX),
@@ -407,7 +430,14 @@ export const ExpectedIncomeEventSchema = z.object({
   month: z.string().regex(MONTH_REGEX),
   expectedAmount: moneyNonNegSchema,
   actualAmount: moneyNonNegSchema.default(0),
-  status: z.enum(['pending', 'received', 'partial', 'missed']).default('pending'),
+  status: ExpectedIncomeStatusSchema.default('pending'),
+  expectedArrivalDate: z.string().regex(DATE_REGEX).optional(),
+  delayReason: z.string().max(240).optional(),
+  willNeverCome: z.boolean().optional(),
+  debtId: z.string().regex(ID_REGEX).optional(),
+  bonusAmount: moneyNonNegSchema.optional(),
+  advanceMonths: z.number().int().min(1).max(24).optional(),
+  coveredMonths: z.array(z.string().regex(MONTH_REGEX)).min(1).max(24).optional(),
   sourceId: z.string().regex(ID_REGEX).optional(),
   accountId: z.string().regex(ID_REGEX).optional(),
   transactionId: z.string().regex(ID_REGEX).optional(),

@@ -1,23 +1,33 @@
 import { describe, expect, it } from 'vitest';
 import {
   advanceDueDate,
+  advanceDueDateByPeriods,
   applyDebtMutation,
   buildNextMonthBudgetDraft,
+  classifySpendCategory,
+  computeAccountReconciliation,
   computeAccountSummary,
   computeBudgetProgress,
   computeCategoryLimitProgress,
   computeBusinessPosition,
+  computeConsolidatedNetSummary,
+  computeCoveredMonths,
+  computeMonthIncomeBreakdown,
+  computeMonthlyCategorySpendingTrends,
   computeNetSummary,
   computePersonPosition,
   computeSavingsGoalProgress,
   computeTaskProgress,
   computeTransactionChargesSummary,
+  convertAmountWithFx,
   formatMoney,
   generateDueIncomeEvents,
   getAccountDeltas,
   getDueRecurringTransactions,
+  getTransactionBaseAndBonus,
   getUpcomingRecurringReminders,
   isChargeTransaction,
+  isEarnedIncomeTransaction,
   isSavingsTransaction,
   parseDecimalInput,
   sanitizeDecimalInput,
@@ -576,5 +586,274 @@ describe('Mali Financial Engine (decimal math up to 2 places & rules)', () => {
     expect(isSavingsTransaction({ type: 'expense', budgetItemId: 'bi_sav' }, budgetItems)).toBe(true);
     expect(isSavingsTransaction({ type: 'expense', budgetItemId: 'bi_food' }, budgetItems)).toBe(false);
     expect(isSavingsTransaction({ type: 'transfer', freeCategory: 'savings' }, budgetItems)).toBe(true);
+  });
+
+  it('handles advance salary periods, bonus splitting, salary receivables, and uncollectible exclusion', () => {
+    expect(advanceDueDateByPeriods('2026-01-25', 'monthly', 2)).toBe('2026-03-25');
+    expect(computeCoveredMonths('2026-01', 2)).toEqual(['2026-01', '2026-02']);
+
+    // Bonus split preserves 2 decimals without rounding up
+    expect(getTransactionBaseAndBonus({ amount: 500000.75, bonusAmount: 100000.259 })).toEqual({
+      base: 400000.5,
+      bonus: 100000.25,
+      total: 500000.75,
+    });
+
+    // Earned income recognition includes salary receivable repayments linked to incomeStream/incomeSource
+    expect(isEarnedIncomeTransaction({ type: 'income' })).toBe(true);
+    expect(isEarnedIncomeTransaction({ type: 'lent_repayment', incomeStreamId: 'str_1' })).toBe(true);
+    expect(isEarnedIncomeTransaction({ type: 'lent_repayment' })).toBe(false);
+    expect(isEarnedIncomeTransaction({ type: 'business_draw', businessDrawKind: 'loan' })).toBe(false);
+
+    // 2-month advance salary (600,000 base + 50,000 bonus) paid in 2026-01 covering 2026-01 and 2026-02
+    const txs: Transaction[] = [
+      {
+        id: 'tx_adv',
+        ownerId: 'u1',
+        month: '2026-01',
+        date: '2026-01-28',
+        type: 'income',
+        amount: 650000,
+        bonusAmount: 50000,
+        advanceMonths: 2,
+        coveredMonths: ['2026-01', '2026-02'],
+        accountId: 'acc1',
+        incomeStreamId: 'str_salary',
+        incomeSourceId: 'src_acme',
+      },
+      {
+        id: 'tx_col',
+        ownerId: 'u1',
+        month: '2026-02',
+        date: '2026-02-10',
+        type: 'lent_repayment',
+        amount: 120000,
+        bonusAmount: 20000,
+        accountId: 'acc1',
+        debtId: 'debt_sal',
+        incomeStreamId: 'str_salary',
+        incomeSourceId: 'src_acme',
+      },
+    ];
+
+    const m1 = computeMonthIncomeBreakdown('2026-01', txs, { streamId: 'str_salary' });
+    expect(m1.cashReceived).toBe(650000);
+    expect(m1.baseReceived).toBe(600000);
+    expect(m1.bonusReceived).toBe(50000);
+    expect(m1.recognizedForMonth).toBe(350000);
+    expect(m1.advanceCarriedOut).toBe(300000);
+    expect(m1.advanceCarriedIn).toBe(0);
+
+    const m2 = computeMonthIncomeBreakdown('2026-02', txs, { streamId: 'str_salary' });
+    expect(m2.cashReceived).toBe(120000);
+    expect(m2.bonusReceived).toBe(20000);
+    expect(m2.advanceCarriedIn).toBe(300000);
+    expect(m2.recognizedForMonth).toBe(420000);
+
+    // Uncollectible receivables must be excluded from active net summary and next-month carry-over
+    const debts: Debt[] = [
+      {
+        id: 'd_open_sal',
+        ownerId: 'u1',
+        personName: 'Acme Corp',
+        direction: 'theyOwe',
+        kind: 'salary',
+        incomeStreamId: 'str_salary',
+        principalTotal: 250000,
+        paidTotal: 0,
+        remainingBalance: 250000,
+        status: 'open',
+        delayStatus: 'delayed',
+        originMonth: '2026-01',
+        lastActivityMonth: '2026-01',
+      },
+      {
+        id: 'd_dead_sal',
+        ownerId: 'u1',
+        personName: 'Old Co',
+        direction: 'theyOwe',
+        kind: 'salary',
+        principalTotal: 150000,
+        paidTotal: 0,
+        remainingBalance: 0,
+        status: 'uncollectible',
+        originMonth: '2025-11',
+        lastActivityMonth: '2025-11',
+      },
+    ];
+    const net = computeNetSummary([{ currentBalance: 100000 }], debts);
+    expect(net.totalTheyOwe).toBe(250000);
+    expect(net.netPosition).toBe(350000);
+
+    const draft = buildNextMonthBudgetDraft({
+      ownerId: 'u1',
+      fromMonth: '2026-01',
+      toMonth: '2026-02',
+      previousItems: [],
+      openDebts: debts,
+    });
+    expect(draft).toHaveLength(1);
+    expect(draft[0].debtId).toBe('d_open_sal');
+  });
+
+  it('computes monthly spending trends by category with 2-decimal truncation', () => {
+    const budgetItems: Array<Pick<BudgetItem, 'id' | 'category'>> = [
+      { id: 'bi_rent', category: 'necessities' },
+      { id: 'bi_gear', category: 'purchases' },
+      { id: 'bi_sav', category: 'savings' },
+    ];
+
+    const txs: Transaction[] = [
+      {
+        id: 'tx1',
+        ownerId: 'u1',
+        month: '2026-10',
+        date: '2026-10-02',
+        type: 'expense',
+        amount: 50.559,
+        accountId: 'a1',
+        budgetItemId: 'bi_rent',
+      },
+      {
+        id: 'tx2',
+        ownerId: 'u1',
+        month: '2026-10',
+        date: '2026-10-03',
+        type: 'expense',
+        amount: 1.999,
+        accountId: 'a1',
+        isCharge: true,
+        freeCategory: 'charges',
+      },
+      {
+        id: 'tx3',
+        ownerId: 'u1',
+        month: '2026-11',
+        date: '2026-11-05',
+        type: 'expense',
+        amount: 120.25,
+        accountId: 'a1',
+        budgetItemId: 'bi_gear',
+      },
+      {
+        id: 'tx4',
+        ownerId: 'u1',
+        month: '2026-11',
+        date: '2026-11-08',
+        type: 'expense',
+        amount: 40,
+        accountId: 'a1',
+        savingsGoalId: 'sg_1',
+      },
+      {
+        id: 'tx5',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-01',
+        type: 'business_investment',
+        amount: 200,
+        accountId: 'a1',
+        businessId: 'biz_1',
+      },
+      {
+        id: 'tx6',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-02',
+        type: 'income',
+        amount: 500,
+        accountId: 'a1',
+      },
+      {
+        id: 'tx7',
+        ownerId: 'u1',
+        month: '2026-12',
+        date: '2026-12-04',
+        type: 'expense',
+        amount: 15.1,
+        accountId: 'a1',
+      },
+    ];
+
+    expect(classifySpendCategory(txs[1], budgetItems)).toBe('charges');
+    expect(classifySpendCategory(txs[3], budgetItems)).toBe('savings');
+    expect(classifySpendCategory(txs[4], budgetItems)).toBe('investments');
+    expect(classifySpendCategory(txs[6], budgetItems)).toBe('other');
+
+    const trends = computeMonthlyCategorySpendingTrends(
+      ['2026-10', '2026-11', '2026-12'],
+      txs,
+      budgetItems,
+      { shortMonthLabel: true },
+    );
+
+    expect(trends.points).toHaveLength(3);
+    expect(trends.points[0].month).toBe('Oct');
+    expect(trends.points[0].fullMonth).toBe('Oct 2026');
+    expect(trends.points[0].necessities).toBe(50.55);
+    expect(trends.points[0].charges).toBe(1.99);
+    expect(trends.points[0].total).toBe(52.54);
+
+    expect(trends.points[1].purchases).toBe(120.25);
+    expect(trends.points[1].savings).toBe(40);
+    expect(trends.points[1].total).toBe(160.25);
+
+    expect(trends.points[2].investments).toBe(200);
+    expect(trends.points[2].other).toBe(15.1);
+    expect(trends.points[2].total).toBe(215.1);
+
+    expect(trends.activeCategories).toEqual([
+      'necessities',
+      'purchases',
+      'savings',
+      'investments',
+      'charges',
+      'other',
+    ]);
+    expect(trends.grandTotal).toBe(427.89);
+  });
+
+  it('computes wallet balance reconciliation drift and multi-currency FX consolidation', () => {
+    const acc: Account = {
+      id: 'a1',
+      ownerId: 'u1',
+      name: 'Bank',
+      type: 'bank',
+      openingBalance: 10000,
+      currentBalance: 16500,
+    };
+    const txs: Transaction[] = [
+      { id: 't1', ownerId: 'u1', month: '2026-12', date: '2026-12-01', type: 'income', amount: 8000, accountId: 'a1' },
+      { id: 't2', ownerId: 'u1', month: '2026-12', date: '2026-12-02', type: 'expense', amount: 2500, accountId: 'a1' },
+    ];
+    const rec = computeAccountReconciliation(acc, txs);
+    expect(rec.ledgerNetChange).toBe(5500);
+    expect(rec.expectedBalance).toBe(15500);
+    expect(rec.drift).toBe(1000);
+    expect(rec.isBalanced).toBe(false);
+
+    const balanced = computeAccountReconciliation({ ...acc, currentBalance: 15500 }, txs);
+    expect(balanced.drift).toBe(0);
+    expect(balanced.isBalanced).toBe(true);
+
+    // FX conversion preserves 2 decimals without rounding up
+    const conv = convertAmountWithFx(10.5, 'USD', 'RWF', { USD: 1380.123 });
+    expect(conv.converted).toBe(14491.29);
+    expect(conv.missingRate).toBe(false);
+
+    const consolidated = computeConsolidatedNetSummary(
+      [
+        { currentBalance: 100000, currency: 'RWF' },
+        { currentBalance: 100, currency: 'USD' },
+        { currentBalance: 50000, currency: 'RWF', archived: true },
+      ],
+      [{ direction: 'iOwe', status: 'open', remainingBalance: 20000 }],
+      'RWF',
+      { USD: 1380 },
+    );
+    expect(consolidated.accountsTotal).toBe(238000);
+    expect(consolidated.netAfterDebts).toBe(218000);
+    expect(consolidated.netPosition).toBe(218000);
+    expect(consolidated.missingCurrencies).toEqual([]);
   });
 });

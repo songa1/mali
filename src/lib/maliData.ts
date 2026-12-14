@@ -18,9 +18,11 @@ import {
 } from 'firebase/firestore';
 import {
   advanceDueDate,
+  advanceDueDateByPeriods,
   applyDebtMutation,
   buildNextMonthBudgetDraft,
   computeBudgetProgress,
+  computeCoveredMonths,
   computeTaskProgress,
   formatMoney,
   getAccountDeltas,
@@ -538,37 +540,159 @@ export async function deleteBusiness(uid: string, id: string): Promise<void> {
 export async function updateDebtMeta(
   uid: string,
   debt: Debt,
-  options: { dueDate?: string | null; settleNow?: boolean; actionLabel?: string },
+  options: {
+    personName?: string;
+    dueDate?: string | null;
+    settleNow?: boolean;
+    markUncollectible?: boolean;
+    reopen?: boolean;
+    delayStatus?: 'on_track' | 'delayed';
+    delayReason?: string | null;
+    note?: string | null;
+    incomeStreamId?: string | null;
+    incomeSourceId?: string | null;
+    actionLabel?: string;
+  },
 ): Promise<void> {
   const ref = doc(db, 'users', uid, 'debts', debt.id);
   const patch: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
+  if (options.personName !== undefined && options.personName.trim()) {
+    patch.personName = options.personName.trim().slice(0, 100);
+  }
   if (options.dueDate !== undefined) {
     patch.dueDate = options.dueDate ? options.dueDate : deleteField();
   }
+  if (options.delayStatus !== undefined) {
+    patch.delayStatus = options.delayStatus;
+  }
+  if (options.delayReason !== undefined) {
+    patch.delayReason = options.delayReason?.trim()
+      ? options.delayReason.trim().slice(0, 240)
+      : deleteField();
+  }
+  if (options.note !== undefined) {
+    patch.note = options.note?.trim() ? options.note.trim().slice(0, 240) : deleteField();
+  }
+  if (options.incomeStreamId !== undefined) {
+    patch.incomeStreamId = options.incomeStreamId ? options.incomeStreamId : deleteField();
+  }
+  if (options.incomeSourceId !== undefined) {
+    patch.incomeSourceId = options.incomeSourceId ? options.incomeSourceId : deleteField();
+  }
+
+  let nextStatus = debt.status;
+  let nextRemaining = debt.remainingBalance;
+
   if (options.settleNow) {
+    nextStatus = 'settled';
+    nextRemaining = 0;
     patch.status = 'settled';
     patch.remainingBalance = 0;
+    if (debt.delayStatus === 'delayed') {
+      patch.delayStatus = 'on_track';
+    }
+  } else if (options.markUncollectible) {
+    nextStatus = 'uncollectible';
+    nextRemaining = 0;
+    patch.status = 'uncollectible';
+    patch.remainingBalance = 0;
+  } else if (options.reopen) {
+    nextStatus = 'open';
+    nextRemaining = Math.max(0, truncateTo2Decimals(debt.principalTotal - debt.paidTotal));
+    patch.status = nextRemaining === 0 ? 'settled' : 'open';
+    patch.remainingBalance = nextRemaining;
   }
+
   try {
     await updateDoc(ref, patch);
     const actionText = options.settleNow
       ? `${options.actionLabel || 'Settled'} ${debt.personName} (${debt.remainingBalance} remaining cleared)`
-      : `Updated due date for ${debt.personName} to ${options.dueDate || 'none'}`;
+      : options.markUncollectible
+        ? `Marked ${debt.personName} as will never come (${debt.remainingBalance} uncollectible)`
+        : options.reopen
+          ? `Reopened ${debt.personName} (${nextRemaining} remaining)`
+          : options.delayStatus === 'delayed'
+            ? `Marked ${debt.personName} as delayed${options.dueDate ? ` · expected ${options.dueDate}` : ''}`
+            : `Updated ${debt.personName}`;
     await logActivity(uid, {
       entityType: 'debt',
       entityId: debt.id,
       action: 'edited',
-      title: debt.personName,
+      title: options.personName?.trim() || debt.personName,
       summary: actionText,
       before: `${debt.status} · bal ${debt.remainingBalance}${debt.dueDate ? ` · due ${debt.dueDate}` : ''}`,
-      after: `${options.settleNow ? 'settled · bal 0' : `${debt.status} · bal ${debt.remainingBalance}`}${
-        options.dueDate !== undefined ? (options.dueDate ? ` · due ${options.dueDate}` : '') : debt.dueDate ? ` · due ${debt.dueDate}` : ''
+      after: `${nextStatus} · bal ${nextRemaining}${
+        options.dueDate !== undefined
+          ? options.dueDate
+            ? ` · due ${options.dueDate}`
+            : ''
+          : debt.dueDate
+            ? ` · due ${debt.dueDate}`
+            : ''
       }`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/debts/${debt.id}`);
+  }
+}
+
+export async function createSalaryReceivable(
+  uid: string,
+  input: {
+    id?: string;
+    personName: string;
+    amount: number;
+    incomeStreamId?: string;
+    incomeSourceId?: string;
+    businessId?: string;
+    expectedIncomeEventId?: string;
+    dueDate?: string;
+    delayStatus?: 'on_track' | 'delayed';
+    delayReason?: string;
+    note?: string;
+    month?: string;
+  },
+): Promise<Debt> {
+  const id = input.id || makeId('debt');
+  const amount = truncateTo2Decimals(input.amount);
+  if (amount <= 0) throw new Error('Amount must be greater than 0');
+  const month = input.month || getMonthKey(input.dueDate || getDateKey());
+
+  const parsed = DebtSchema.parse(
+    stripUndefined({
+      id,
+      ownerId: uid,
+      personName: input.personName.trim().slice(0, 100) || 'Salary owed',
+      direction: 'theyOwe',
+      kind: 'salary',
+      businessId: input.businessId || undefined,
+      incomeStreamId: input.incomeStreamId || undefined,
+      incomeSourceId: input.incomeSourceId || undefined,
+      expectedIncomeEventId: input.expectedIncomeEventId || undefined,
+      principalTotal: amount,
+      paidTotal: 0,
+      remainingBalance: amount,
+      status: 'open',
+      delayStatus: input.delayStatus ?? 'delayed',
+      delayReason: input.delayReason?.trim() ? input.delayReason.trim().slice(0, 240) : undefined,
+      note: input.note?.trim() ? input.note.trim().slice(0, 240) : undefined,
+      originMonth: month,
+      lastActivityMonth: month,
+      dueDate: input.dueDate || undefined,
+    }),
+  );
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'debts', id), {
+      ...parsed,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return parsed;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${uid}/debts/${id}`);
   }
 }
 
@@ -907,6 +1031,10 @@ export interface RecordTransactionInput {
   incomeStreamId?: string;
   incomeSourceId?: string;
   expectedIncomeEventId?: string;
+  bonusAmount?: number;
+  bonusNote?: string;
+  advanceMonths?: number;
+  coveredMonths?: string[];
   debtDueDate?: string;
   chargeAmount?: number;
   chargesBudgetItemId?: string;
@@ -1009,6 +1137,29 @@ export async function recordTransaction(
   }
 
   const targetDebtId = matchedDebt?.id ?? input.debtId ?? (debtKind ? makeId('debt') : undefined);
+  const resolvedIncomeStreamId =
+    input.type === 'income' || input.type === 'lent_repayment'
+      ? input.incomeStreamId || matchedDebt?.incomeStreamId || undefined
+      : undefined;
+  const resolvedIncomeSourceId =
+    input.type === 'income' || input.type === 'lent_repayment'
+      ? input.incomeSourceId || matchedDebt?.incomeSourceId || undefined
+      : undefined;
+
+  const isEarnedInput = input.type === 'income' || (input.type === 'lent_repayment' && Boolean(resolvedIncomeStreamId || resolvedIncomeSourceId));
+  const rawBonus = isEarnedInput && input.bonusAmount && input.bonusAmount > 0 ? truncateTo2Decimals(input.bonusAmount) : 0;
+  const bonusAmount = rawBonus > 0 ? Math.min(amount, rawBonus) : undefined;
+  const bonusNote = bonusAmount && input.bonusNote?.trim() ? input.bonusNote.trim().slice(0, 100) : undefined;
+  const advanceMonths =
+    input.type === 'income' && input.advanceMonths && input.advanceMonths > 1
+      ? Math.min(24, Math.max(1, Math.trunc(input.advanceMonths)))
+      : undefined;
+  const coveredMonths =
+    advanceMonths && advanceMonths > 1
+      ? input.coveredMonths && input.coveredMonths.length > 0
+        ? input.coveredMonths.slice(0, 24)
+        : computeCoveredMonths(month, advanceMonths)
+      : undefined;
 
   const txParsed = TransactionSchema.parse(
     stripUndefined({
@@ -1029,9 +1180,13 @@ export async function recordTransaction(
       businessDrawKind: input.businessDrawKind || undefined,
       taskId: input.taskId || undefined,
       savingsGoalId: input.savingsGoalId || undefined,
-      incomeStreamId: input.incomeStreamId || undefined,
-      incomeSourceId: input.incomeSourceId || undefined,
+      incomeStreamId: resolvedIncomeStreamId,
+      incomeSourceId: resolvedIncomeSourceId,
       expectedIncomeEventId: input.expectedIncomeEventId || undefined,
+      bonusAmount,
+      bonusNote,
+      advanceMonths,
+      coveredMonths,
       chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
       chargeTransactionId: chargeTxId,
     }),
@@ -1109,6 +1264,24 @@ export async function recordTransaction(
       const goalRef = resolvedGoalId ? doc(db, 'users', uid, 'savingsGoals', resolvedGoalId) : null;
       const goalSnap = goalRef ? await trx.get(goalRef) : null;
 
+      const shouldAdvanceStream =
+        txParsed.type === 'income' &&
+        Boolean(txParsed.incomeStreamId) &&
+        !txParsed.expectedIncomeEventId &&
+        (txParsed.advanceMonths ?? 1) > 1;
+      const streamRef = shouldAdvanceStream
+        ? doc(db, 'users', uid, 'incomeStreams', txParsed.incomeStreamId!)
+        : null;
+      const streamSnap = streamRef ? await trx.get(streamRef) : null;
+
+      const debtDataForEvent = debtSnap?.exists() ? (debtSnap.data() as Debt) : undefined;
+      const linkedEventId =
+        txParsed.type === 'lent_repayment' ? debtDataForEvent?.expectedIncomeEventId : undefined;
+      const linkedEventRef = linkedEventId
+        ? doc(db, 'users', uid, 'expectedIncomeEvents', linkedEventId)
+        : null;
+      const linkedEventSnap = linkedEventRef ? await trx.get(linkedEventRef) : null;
+
       // 1. Account balance deltas (parent + linked charge combined per account)
       const deltas = getAccountDeltas(txParsed);
       const chargeDeltas = chargeTxParsed ? getAccountDeltas(chargeTxParsed) : {};
@@ -1158,7 +1331,7 @@ export async function recordTransaction(
         });
       }
 
-      // 3. Debt ledger update (Rule B / Rule C / Business Loan)
+      // 3. Debt ledger update (Rule B / Rule C / Business Loan / Salary Receivable)
       if (debtRef && debtKind && debtDirection) {
         const currentDebt = debtSnap?.exists() ? (debtSnap.data() as Debt) : null;
         const labelName =
@@ -1190,9 +1363,30 @@ export async function recordTransaction(
               status: nextDebt.status,
               lastActivityMonth: month,
               dueDate: input.debtDueDate || undefined,
+              delayStatus: nextDebt.status === 'settled' && currentDebt?.delayStatus === 'delayed' ? 'on_track' : undefined,
               updatedAt: serverTimestamp(),
             }),
           );
+          if (
+            linkedEventRef &&
+            linkedEventSnap?.exists() &&
+            nextDebt.remainingBalance === 0
+          ) {
+            const ev = linkedEventSnap.data() as ExpectedIncomeEvent;
+            if (ev.status === 'pending' || ev.status === 'delayed') {
+              trx.update(
+                linkedEventRef,
+                stripUndefined({
+                  status: 'received',
+                  actualAmount: nextDebt.paidTotal,
+                  accountId: txParsed.accountId,
+                  transactionId: txId,
+                  sourceId: txParsed.incomeSourceId,
+                  updatedAt: serverTimestamp(),
+                }),
+              );
+            }
+          }
         } else {
           trx.set(debtRef, {
             ...stripUndefined({
@@ -1200,6 +1394,18 @@ export async function recordTransaction(
               dueDate: resolvedDueDate,
             }),
             createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      // 3b. Advance stream nextDueDate for multi-month advance income logged directly
+      if (streamRef && streamSnap?.exists() && txParsed.advanceMonths && txParsed.advanceMonths > 1) {
+        const liveStream = streamSnap.data() as IncomeStream;
+        const nextDue = advanceDueDateByPeriods(liveStream.nextDueDate, liveStream.frequency, txParsed.advanceMonths);
+        if (nextDue) {
+          trx.update(streamRef, {
+            nextDueDate: nextDue,
             updatedAt: serverTimestamp(),
           });
         }
@@ -1364,6 +1570,31 @@ export async function updateTransaction(
   const nextChargeTxId =
     requestedChargeAmount > 0 ? oldTx.chargeTransactionId || makeId('chg') : undefined;
 
+  const resolvedIncomeStreamId =
+    input.type === 'income' || input.type === 'lent_repayment'
+      ? input.incomeStreamId || undefined
+      : undefined;
+  const resolvedIncomeSourceId =
+    input.type === 'income' || input.type === 'lent_repayment'
+      ? input.incomeSourceId || undefined
+      : undefined;
+  const isEarnedUpdate =
+    input.type === 'income' ||
+    (input.type === 'lent_repayment' && Boolean(resolvedIncomeStreamId || resolvedIncomeSourceId));
+  const rawBonus = isEarnedUpdate && input.bonusAmount && input.bonusAmount > 0 ? truncateTo2Decimals(input.bonusAmount) : 0;
+  const bonusAmount = rawBonus > 0 ? Math.min(amount, rawBonus) : undefined;
+  const bonusNote = bonusAmount && input.bonusNote?.trim() ? input.bonusNote.trim().slice(0, 100) : undefined;
+  const advanceMonths =
+    input.type === 'income' && input.advanceMonths && input.advanceMonths > 1
+      ? Math.min(24, Math.max(1, Math.trunc(input.advanceMonths)))
+      : undefined;
+  const coveredMonths =
+    advanceMonths && advanceMonths > 1
+      ? input.coveredMonths && input.coveredMonths.length > 0
+        ? input.coveredMonths.slice(0, 24)
+        : computeCoveredMonths(month, advanceMonths)
+      : undefined;
+
   const txParsed = TransactionSchema.parse(
     stripUndefined({
       id: oldTx.id,
@@ -1388,9 +1619,13 @@ export async function updateTransaction(
       taskId: input.taskId || undefined,
       groupId: oldTx.groupId || undefined,
       savingsGoalId: isSavingsFundingType(input.type) ? input.savingsGoalId || undefined : undefined,
-      incomeStreamId: input.type === 'income' ? input.incomeStreamId || undefined : undefined,
-      incomeSourceId: input.type === 'income' ? input.incomeSourceId || undefined : undefined,
+      incomeStreamId: resolvedIncomeStreamId,
+      incomeSourceId: resolvedIncomeSourceId,
       expectedIncomeEventId: oldTx.expectedIncomeEventId || undefined,
+      bonusAmount,
+      bonusNote,
+      advanceMonths,
+      coveredMonths,
       chargeAmount: requestedChargeAmount > 0 ? requestedChargeAmount : undefined,
       chargeTransactionId: nextChargeTxId,
       relatedTransactionId: oldTx.relatedTransactionId || undefined,
@@ -1774,6 +2009,10 @@ export async function updateTransaction(
         'savingsGoalId',
         'incomeStreamId',
         'incomeSourceId',
+        'bonusAmount',
+        'bonusNote',
+        'advanceMonths',
+        'coveredMonths',
         'chargeAmount',
         'chargeTransactionId',
         'relatedTransactionId',
@@ -2823,6 +3062,113 @@ export async function syncDueIncomeEvents(
   }
 }
 
+export async function markExpectedIncomeDelayed(
+  uid: string,
+  event: ExpectedIncomeEvent,
+  options: {
+    expectedArrivalDate?: string;
+    delayReason?: string;
+    sourceId?: string;
+    trackInOwed?: boolean;
+    personName?: string;
+    businessId?: string;
+  },
+): Promise<{ debtId?: string }> {
+  let linkedDebtId = event.debtId;
+  try {
+    if (options.trackInOwed) {
+      if (!linkedDebtId) {
+        const created = await createSalaryReceivable(uid, {
+          personName: options.personName || event.streamName,
+          amount: event.expectedAmount > 0 ? event.expectedAmount : 1,
+          incomeStreamId: event.streamId,
+          incomeSourceId: options.sourceId || event.sourceId,
+          businessId: options.businessId,
+          expectedIncomeEventId: event.id,
+          dueDate: options.expectedArrivalDate || event.dueDate,
+          delayStatus: 'delayed',
+          delayReason: options.delayReason,
+          note: `Delayed ${event.streamName} (${event.dueDate})`,
+          month: event.month,
+        });
+        linkedDebtId = created.id;
+      } else {
+        const existingSnap = await getDoc(doc(db, 'users', uid, 'debts', linkedDebtId));
+        if (existingSnap.exists()) {
+          await updateDebtMeta(uid, existingSnap.data() as Debt, {
+            dueDate: options.expectedArrivalDate || event.dueDate,
+            delayStatus: 'delayed',
+            delayReason: options.delayReason ?? null,
+            incomeSourceId: options.sourceId ?? null,
+          });
+        }
+      }
+    }
+
+    await updateDoc(
+      doc(db, 'users', uid, 'expectedIncomeEvents', event.id),
+      stripUndefined({
+        status: 'delayed',
+        expectedArrivalDate: options.expectedArrivalDate || undefined,
+        delayReason: options.delayReason?.trim() ? options.delayReason.trim().slice(0, 240) : undefined,
+        willNeverCome: false,
+        debtId: linkedDebtId || undefined,
+        sourceId: options.sourceId || event.sourceId || undefined,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+
+    return { debtId: linkedDebtId };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/expectedIncomeEvents/${event.id}`);
+  }
+}
+
+export async function markExpectedIncomeNeverComing(
+  uid: string,
+  event: ExpectedIncomeEvent,
+  stream: IncomeStream | undefined,
+  options?: { delayReason?: string },
+): Promise<void> {
+  try {
+    await updateDoc(
+      doc(db, 'users', uid, 'expectedIncomeEvents', event.id),
+      stripUndefined({
+        actualAmount: 0,
+        status: 'missed',
+        willNeverCome: true,
+        delayReason: options?.delayReason?.trim() ? options.delayReason.trim().slice(0, 240) : undefined,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+
+    if (event.debtId) {
+      const debtSnap = await getDoc(doc(db, 'users', uid, 'debts', event.debtId));
+      if (debtSnap.exists()) {
+        const liveDebt = debtSnap.data() as Debt;
+        if (liveDebt.status === 'open') {
+          await updateDebtMeta(uid, liveDebt, {
+            markUncollectible: true,
+            delayReason: options?.delayReason ?? 'Salary marked as will never come',
+          });
+        }
+      }
+    }
+
+    if (stream) {
+      const nextDate = advanceDueDate(stream.nextDueDate, stream.frequency);
+      if (nextDate) {
+        await updateDoc(doc(db, 'users', uid, 'incomeStreams', stream.id), {
+          nextDueDate: nextDate,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/expectedIncomeEvents/${event.id}`);
+  }
+}
+
 export async function resolveExpectedIncomeEvent(
   uid: string,
   event: ExpectedIncomeEvent,
@@ -2833,20 +3179,44 @@ export async function resolveExpectedIncomeEvent(
     accountId?: string;
     sourceId?: string;
     businessId?: string;
+    bonusAmount?: number;
+    bonusNote?: string;
+    advanceMonths?: number;
+    coveredMonths?: string[];
   },
 ): Promise<void> {
+  const actualAmount = resolution.outcome === 'missed' ? 0 : Math.max(0, truncateTo2Decimals(resolution.actualAmount));
+  const rawBonus =
+    resolution.outcome !== 'missed' && resolution.bonusAmount && resolution.bonusAmount > 0
+      ? Math.min(actualAmount, truncateTo2Decimals(resolution.bonusAmount))
+      : undefined;
+  const advanceMonths =
+    resolution.outcome !== 'missed' && resolution.advanceMonths && resolution.advanceMonths > 1
+      ? Math.min(24, Math.max(1, Math.trunc(resolution.advanceMonths)))
+      : undefined;
+  const coveredMonths =
+    advanceMonths && advanceMonths > 1
+      ? resolution.coveredMonths && resolution.coveredMonths.length > 0
+        ? resolution.coveredMonths.slice(0, 24)
+        : computeCoveredMonths(getMonthKey(getDateKey()), advanceMonths)
+      : undefined;
+
   let txId: string | undefined;
-  if (resolution.outcome !== 'missed' && resolution.actualAmount > 0 && resolution.accountId) {
+  if (resolution.outcome !== 'missed' && actualAmount > 0 && resolution.accountId) {
     const res = await recordTransaction(uid, {
       type: 'income',
-      amount: resolution.actualAmount,
+      amount: actualAmount,
       accountId: resolution.accountId,
       date: getDateKey(),
       incomeStreamId: event.streamId,
       incomeSourceId: resolution.sourceId,
       businessId: resolution.businessId,
       expectedIncomeEventId: event.id,
-      note: `${event.streamName} (${resolution.outcome})`,
+      bonusAmount: rawBonus,
+      bonusNote: resolution.bonusNote,
+      advanceMonths,
+      coveredMonths,
+      note: `${event.streamName} (${resolution.outcome}${advanceMonths && advanceMonths > 1 ? ` · ${advanceMonths}m advance` : ''})`,
     });
     txId = res.transaction.id;
   }
@@ -2855,8 +3225,11 @@ export async function resolveExpectedIncomeEvent(
     await updateDoc(
       doc(db, 'users', uid, 'expectedIncomeEvents', event.id),
       stripUndefined({
-        actualAmount: resolution.outcome === 'missed' ? 0 : Math.max(0, truncateTo2Decimals(resolution.actualAmount)),
+        actualAmount,
         status: resolution.outcome,
+        bonusAmount: rawBonus,
+        advanceMonths,
+        coveredMonths,
         sourceId: resolution.sourceId,
         accountId: resolution.accountId,
         transactionId: txId,
@@ -2864,8 +3237,42 @@ export async function resolveExpectedIncomeEvent(
       }),
     );
 
+    if (event.debtId && resolution.outcome !== 'missed' && actualAmount > 0) {
+      const debtRef = doc(db, 'users', uid, 'debts', event.debtId);
+      const debtSnap = await getDoc(debtRef);
+      if (debtSnap.exists()) {
+        const liveDebt = debtSnap.data() as Debt;
+        if (liveDebt.status === 'open') {
+          const mutated = applyDebtMutation({
+            existingDebt: liveDebt,
+            ownerId: uid,
+            idIfNew: liveDebt.id,
+            personId: liveDebt.personId,
+            personName: liveDebt.personName,
+            businessId: liveDebt.businessId,
+            direction: liveDebt.direction,
+            kind: 'repayment',
+            amount: actualAmount,
+            month: getMonthKey(getDateKey()),
+          });
+          await updateDoc(
+            debtRef,
+            stripUndefined({
+              principalTotal: mutated.principalTotal,
+              paidTotal: mutated.paidTotal,
+              remainingBalance: mutated.remainingBalance,
+              status: mutated.status,
+              lastActivityMonth: mutated.lastActivityMonth,
+              delayStatus: mutated.status === 'settled' && liveDebt.delayStatus === 'delayed' ? 'on_track' : undefined,
+              updatedAt: serverTimestamp(),
+            }),
+          );
+        }
+      }
+    }
+
     if (stream) {
-      const nextDate = advanceDueDate(stream.nextDueDate, stream.frequency);
+      const nextDate = advanceDueDateByPeriods(stream.nextDueDate, stream.frequency, advanceMonths ?? 1);
       if (nextDate) {
         await updateDoc(doc(db, 'users', uid, 'incomeStreams', stream.id), {
           nextDueDate: nextDate,

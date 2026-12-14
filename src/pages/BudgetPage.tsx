@@ -24,11 +24,15 @@ import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import {
   computeBudgetProgress,
   computeCategoryLimitProgress,
+  computeMonthIncomeBreakdown,
   computeTransactionChargesSummary,
   formatMoney,
   formatMonthLabel,
   getDateKey,
+  getMonthKey,
+  getTransactionBaseAndBonus,
   getUpcomingRecurringReminders,
+  isEarnedIncomeTransaction,
   parseDecimalInput,
   shiftMonth,
   truncateTo2Decimals,
@@ -38,6 +42,7 @@ import type {
   BudgetCategory,
   BudgetItem,
   Debt,
+  ExpectedIncomeEvent,
   RecurringFrequency,
   RecurringTransaction,
   TransactionType,
@@ -47,7 +52,12 @@ import { CompactAiInsights } from '../components/CompactAiInsights';
 import { SavingsGoalTracker } from '../components/SavingsGoalTracker';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { db } from '../lib/firebase';
-import { updateDebtMeta } from '../lib/maliData';
+import {
+  createSalaryReceivable,
+  markExpectedIncomeDelayed,
+  markExpectedIncomeNeverComing,
+  updateDebtMeta,
+} from '../lib/maliData';
 import { useBudgetStore } from '../store/budgetStore';
 import { useUiStore } from '../store/uiStore';
 
@@ -98,6 +108,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     transactions,
     incomeStreams,
     incomeSources,
+    expectedIncomeEvents,
     businesses,
     accounts,
     people,
@@ -167,6 +178,31 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
   const [copySheetOpen, setCopySheetOpen] = useState(false);
   const [copyDraft, setCopyDraft] = useState<Array<Omit<BudgetItem, 'createdAt' | 'updatedAt'>>>([]);
+
+  // Unpaid salary receivable & delay state
+  const [salarySheetOpen, setSalarySheetOpen] = useState(false);
+  const [salCompanyName, setSalCompanyName] = useState('');
+  const [salAmountStr, setSalAmountStr] = useState('');
+  const [salStreamId, setSalStreamId] = useState('');
+  const [salSourceId, setSalSourceId] = useState('');
+  const [salDueDate, setSalDueDate] = useState(getDateKey());
+  const [salDelayStatus, setSalDelayStatus] = useState<'delayed' | 'on_track'>('delayed');
+  const [salReason, setSalReason] = useState('');
+  const [salNote, setSalNote] = useState('');
+  const [savingSalary, setSavingSalary] = useState(false);
+
+  const [delayDebtTarget, setDelayDebtTarget] = useState<Debt | null>(null);
+  const [delayDebtDate, setDelayDebtDate] = useState('');
+  const [delayDebtReason, setDelayDebtReason] = useState('');
+  const [savingDelayDebt, setSavingDelayDebt] = useState(false);
+
+  const [delayEventTarget, setDelayEventTarget] = useState<ExpectedIncomeEvent | null>(null);
+  const [delayEventDate, setDelayEventDate] = useState('');
+  const [delayEventReason, setDelayEventReason] = useState('');
+  const [delayEventSourceId, setDelayEventSourceId] = useState('');
+  const [delayEventTrackOwed, setDelayEventTrackOwed] = useState(true);
+  const [savingEventAction, setSavingEventAction] = useState(false);
+  const [busyEventId, setBusyEventId] = useState<string | null>(null);
 
   // Scheduled recurring transactions state
   const [freqFilter, setFreqFilter] = useState<'all' | RecurringFrequency>('all');
@@ -471,6 +507,132 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     pushToast({ message: 'Budget item saved', tone: 'success' });
   };
 
+  const resetSalaryForm = () => {
+    setSalCompanyName('');
+    setSalAmountStr('');
+    setSalStreamId(incomeStreams[0]?.id || '');
+    setSalSourceId('');
+    setSalDueDate(getDateKey());
+    setSalDelayStatus('delayed');
+    setSalReason('');
+    setSalNote('');
+  };
+
+  const openSalarySheet = (preset?: { personName?: string; streamId?: string; sourceId?: string }) => {
+    const defaultStreamId = preset?.streamId || incomeStreams[0]?.id || '';
+    const matchingSources = incomeSources.filter((s) => s.streamId === defaultStreamId);
+    const defaultSourceId = preset?.sourceId || matchingSources[0]?.id || '';
+    const src = incomeSources.find((s) => s.id === defaultSourceId);
+    const stream = incomeStreams.find((s) => s.id === defaultStreamId);
+    setSalStreamId(defaultStreamId);
+    setSalSourceId(defaultSourceId);
+    setSalCompanyName(preset?.personName || src?.name || stream?.name || '');
+    const suggestedAmt = src?.expectedAmount || stream?.expectedAmount || 0;
+    setSalAmountStr(suggestedAmt > 0 ? String(suggestedAmt) : '');
+    setSalDueDate(getDateKey());
+    setSalDelayStatus('delayed');
+    setSalReason('');
+    setSalNote('');
+    setSalarySheetOpen(true);
+  };
+
+  const handleSaveSalaryReceivable = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const amt = parseDecimalInput(salAmountStr);
+    if (amt <= 0) {
+      pushToast({ message: 'Enter an unpaid salary amount greater than 0', tone: 'error' });
+      return;
+    }
+    const src = salSourceId ? incomeSources.find((s) => s.id === salSourceId) : undefined;
+    const stream = salStreamId ? incomeStreams.find((s) => s.id === salStreamId) : undefined;
+    const companyName = salCompanyName.trim() || src?.name || stream?.name || 'Salary owed';
+
+    setSavingSalary(true);
+    try {
+      await createSalaryReceivable(user.uid, {
+        personName: companyName,
+        amount: amt,
+        incomeStreamId: salStreamId || undefined,
+        incomeSourceId: salSourceId || undefined,
+        businessId: src?.businessId,
+        dueDate: salDueDate || undefined,
+        delayStatus: salDelayStatus,
+        delayReason: salReason.trim() || undefined,
+        note: salNote.trim() || undefined,
+        month: activeMonth,
+      });
+      resetSalaryForm();
+      setSalarySheetOpen(false);
+      pushToast({ message: `Added unpaid salary from ${companyName}`, tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not add unpaid salary',
+        tone: 'error',
+      });
+    } finally {
+      setSavingSalary(false);
+    }
+  };
+
+  const handleSaveDelayDebt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !delayDebtTarget) return;
+    setSavingDelayDebt(true);
+    try {
+      await updateDebtMeta(user.uid, delayDebtTarget, {
+        dueDate: delayDebtDate || null,
+        delayStatus: 'delayed',
+        delayReason: delayDebtReason.trim() || null,
+      });
+      setDelayDebtTarget(null);
+      setDelayDebtDate('');
+      setDelayDebtReason('');
+      pushToast({ message: 'Delay note saved — expected to arrive', tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Failed to update delay status',
+        tone: 'error',
+      });
+    } finally {
+      setSavingDelayDebt(false);
+    }
+  };
+
+  const handleSaveDelayEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !delayEventTarget) return;
+    setSavingEventAction(true);
+    try {
+      const src = delayEventSourceId ? incomeSources.find((s) => s.id === delayEventSourceId) : undefined;
+      await markExpectedIncomeDelayed(user.uid, delayEventTarget, {
+        expectedArrivalDate: delayEventDate || undefined,
+        delayReason: delayEventReason.trim() || undefined,
+        sourceId: delayEventSourceId || undefined,
+        trackInOwed: delayEventTrackOwed,
+        personName: src?.name || delayEventTarget.streamName,
+        businessId: src?.businessId,
+      });
+      setDelayEventTarget(null);
+      setDelayEventDate('');
+      setDelayEventReason('');
+      setDelayEventSourceId('');
+      pushToast({
+        message: delayEventTrackOwed
+          ? 'Marked delayed and added to Owed to me'
+          : 'Marked delayed (will come)',
+        tone: 'neutral',
+      });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Failed to mark delayed',
+        tone: 'error',
+      });
+    } finally {
+      setSavingEventAction(false);
+    }
+  };
+
   const openDetailItem = (item: BudgetItem) => {
     setSelectedItem(item);
     setEditingItem(false);
@@ -698,36 +860,72 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
       dt.setDate(dt.getDate() + 3);
       return getDateKey(dt);
     })();
-    if (list.length === 0) {
-      return (
-        <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            {direction === 'iOwe' ? 'No debts recorded.' : 'Nobody owes you yet.'}
-          </p>
+
+    const topActions =
+      direction === 'theyOwe' ? (
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
-            onClick={() => openAddSheet({ type: direction === 'iOwe' ? 'debt_borrowed' : 'lent' })}
-            className="mt-3 min-h-[44px] px-5 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium"
+            onClick={() => openSalarySheet()}
+            className="min-h-[42px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
           >
-            {direction === 'iOwe' ? 'Record borrowing' : 'Record loan given'}
+            <Plus className="w-3.5 h-3.5" />
+            Unpaid salary
           </button>
+          <button
+            type="button"
+            onClick={() => openAddSheet({ type: 'lent' })}
+            className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Loan given
+          </button>
+        </div>
+      ) : null;
+
+    if (list.length === 0) {
+      return (
+        <div className="space-y-3">
+          {topActions}
+          <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              {direction === 'iOwe' ? 'No debts recorded.' : 'Nobody owes you yet.'}
+            </p>
+            {direction === 'iOwe' && (
+              <button
+                type="button"
+                onClick={() => openAddSheet({ type: 'debt_borrowed' })}
+                className="mt-3 min-h-[44px] px-5 rounded-xl bg-[#0D7A5F] text-white text-sm font-medium"
+              >
+                Record borrowing
+              </button>
+            )}
+          </div>
         </div>
       );
     }
 
     return (
       <div className="space-y-3">
+        {topActions}
         {list.map((d: Debt) => {
           const expanded = expandedDebtId === d.id;
           const history = transactions.filter((t) => t.debtId === d.id);
           const pct = d.principalTotal > 0 ? Math.min(100, truncateTo2Decimals((d.paidTotal / d.principalTotal) * 100)) : 100;
           const isOverdue = d.status === 'open' && Boolean(d.dueDate && d.dueDate < today);
           const isDueSoon = d.status === 'open' && !isOverdue && Boolean(d.dueDate && d.dueDate <= in3Days);
+          const linkedStream = d.incomeStreamId ? incomeStreams.find((s) => s.id === d.incomeStreamId) : undefined;
+          const linkedSource = d.incomeSourceId ? incomeSources.find((s) => s.id === d.incomeSourceId) : undefined;
+          const isSalary = d.kind === 'salary' || Boolean(d.incomeStreamId || d.incomeSourceId);
 
           return (
             <div
               key={d.id}
-              className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-4"
+              className={`rounded-2xl bg-white dark:bg-[#131922] border p-4 ${
+                d.status === 'uncollectible'
+                  ? 'border-slate-200/80 dark:border-slate-800/80 opacity-85'
+                  : 'border-slate-200 dark:border-slate-800'
+              }`}
             >
               <div className="flex items-start justify-between gap-3">
                 <button
@@ -735,7 +933,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   onClick={() => setExpandedDebtId(expanded ? null : d.id)}
                   className="text-left flex-1 min-w-0"
                 >
-                  <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     {d.personId ? (
                       <Link
                         to={`/person/${d.personId}`}
@@ -757,6 +955,21 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                         {d.personName}
                       </span>
                     )}
+                    {isSalary && (
+                      <span className="text-[11px] font-medium text-[#0D7A5F] dark:text-emerald-400">
+                        · Salary{linkedSource ? ` (${linkedSource.name})` : linkedStream ? ` (${linkedStream.name})` : ''}
+                      </span>
+                    )}
+                    {d.status === 'open' && d.delayStatus === 'delayed' && (
+                      <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                        · Delayed
+                      </span>
+                    )}
+                    {d.status === 'uncollectible' && (
+                      <span className="text-[11px] font-medium text-red-600 dark:text-red-400">
+                        · Will never come
+                      </span>
+                    )}
                     {d.carriedFromMonth && (
                       <span className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
                         · {strings.budget.carried} ({d.carriedFromMonth})
@@ -772,7 +985,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                               : 'text-slate-500'
                         }`}
                       >
-                        · {isOverdue ? `Overdue (${d.dueDate})` : `Due ${d.dueDate}`}
+                        · {isOverdue ? `Overdue (${d.dueDate})` : `Expected ${d.dueDate}`}
                       </span>
                     )}
                     {expanded ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
@@ -782,23 +995,32 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                     {formatMoney(d.paidTotal, currency, { compact: true })},{' '}
                     <strong
                       className={
-                        d.remainingBalance === 0
-                          ? 'text-emerald-600'
-                          : direction === 'iOwe'
-                            ? 'text-red-600 dark:text-red-400'
-                            : 'text-emerald-600 dark:text-emerald-400'
+                        d.status === 'uncollectible'
+                          ? 'text-red-600 dark:text-red-400'
+                          : d.remainingBalance === 0
+                            ? 'text-emerald-600'
+                            : direction === 'iOwe'
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
                       }
                     >
-                      {d.remainingBalance === 0
-                        ? 'Settled'
-                        : formatMoney(
-                            direction === 'iOwe' ? -d.remainingBalance : d.remainingBalance,
-                            currency,
-                            { compact: true, signed: true },
-                          )}{' '}
-                      {d.remainingBalance > 0 ? 'left' : ''}
+                      {d.status === 'uncollectible'
+                        ? 'Will never come'
+                        : d.remainingBalance === 0
+                          ? 'Settled'
+                          : formatMoney(
+                              direction === 'iOwe' ? -d.remainingBalance : d.remainingBalance,
+                              currency,
+                              { compact: true, signed: true },
+                            )}{' '}
+                      {d.status === 'open' && d.remainingBalance > 0 ? 'left' : ''}
                     </strong>
                   </div>
+                  {(d.delayReason || d.note) && (
+                    <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {d.delayReason || d.note}
+                    </div>
+                  )}
                 </button>
 
                 <div className={`grid gap-1.5 shrink-0 ${d.status === 'open' ? 'grid-cols-2 min-w-[132px]' : 'grid-cols-1'}`}>
@@ -809,7 +1031,11 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                         openAddSheet({
                           type: direction === 'iOwe' ? 'debt_payment' : 'lent_repayment',
                           personId: d.personId,
+                          debtId: d.id,
                           businessId: d.businessId,
+                          incomeStreamId: d.incomeStreamId,
+                          incomeSourceId: d.incomeSourceId,
+                          amount: d.remainingBalance,
                         })
                       }
                       className="min-h-[36px] px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
@@ -819,12 +1045,22 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   )}
                   <button
                     type="button"
-                    onClick={() =>
-                      openAddSheet({
-                        type: direction === 'iOwe' ? 'debt_borrowed' : 'lent',
-                        personId: d.personId,
-                      })
-                    }
+                    onClick={() => {
+                      if (direction === 'theyOwe' && isSalary) {
+                        openSalarySheet({
+                          personName: d.personName,
+                          streamId: d.incomeStreamId,
+                          sourceId: d.incomeSourceId,
+                        });
+                      } else {
+                        openAddSheet({
+                          type: direction === 'iOwe' ? 'debt_borrowed' : 'lent',
+                          personId: d.personId,
+                          debtId: d.id,
+                          businessId: d.businessId,
+                        });
+                      }
+                    }}
                     className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium"
                   >
                     +More
@@ -833,32 +1069,109 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </div>
 
               <div className="mt-3 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div className="h-full bg-[#0D7A5F]" style={{ width: `${pct}%` }} />
+                <div
+                  className={`h-full ${d.status === 'uncollectible' ? 'bg-slate-400 dark:bg-slate-600' : 'bg-[#0D7A5F]'}`}
+                  style={{ width: `${pct}%` }}
+                />
               </div>
 
               {expanded && (
                 <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
                   {d.status === 'open' && user && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800/70">
-                      <label className="flex items-center gap-1.5 text-xs text-slate-500">
-                        <span>Due date</span>
-                        <input
-                          type="date"
+                    <div className="space-y-2 pb-2 border-b border-slate-100 dark:border-slate-800/70">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-xs text-slate-500">
+                          <span>Due / Expected</span>
+                          <input
+                            type="date"
+                            disabled={busyDebtId === d.id}
+                            value={d.dueDate || ''}
+                            onChange={async (e) => {
+                              const nextVal = e.target.value || null;
+                              setBusyDebtId(d.id);
+                              try {
+                                await updateDebtMeta(user.uid, d, { dueDate: nextVal });
+                                pushToast({ message: nextVal ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                              } finally {
+                                setBusyDebtId(null);
+                              }
+                            }}
+                            className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                          />
+                        </label>
+                        <button
+                          type="button"
                           disabled={busyDebtId === d.id}
-                          value={d.dueDate || ''}
-                          onChange={async (e) => {
-                            const nextVal = e.target.value || null;
+                          onClick={async () => {
                             setBusyDebtId(d.id);
                             try {
-                              await updateDebtMeta(user.uid, d, { dueDate: nextVal });
-                              pushToast({ message: nextVal ? 'Due date updated' : 'Due date cleared', tone: 'neutral' });
+                              await updateDebtMeta(user.uid, d, {
+                                settleNow: true,
+                                actionLabel: direction === 'iOwe' ? 'Settled' : 'Written off',
+                              });
+                              pushToast({
+                                message: direction === 'iOwe' ? 'Debt marked settled' : 'Receivable written off',
+                                tone: 'success',
+                              });
                             } finally {
                               setBusyDebtId(null);
                             }
                           }}
-                          className="min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2 text-xs text-slate-700 dark:text-slate-200 disabled:opacity-50"
-                        />
-                      </label>
+                          className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          {busyDebtId === d.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          {busyDebtId === d.id
+                            ? 'Updating...'
+                            : direction === 'iOwe'
+                              ? 'Mark settled'
+                              : 'Write off'}
+                        </button>
+                      </div>
+
+                      {direction === 'theyOwe' && (
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            disabled={busyDebtId === d.id}
+                            onClick={() => {
+                              setDelayDebtTarget(d);
+                              setDelayDebtDate(d.dueDate || getDateKey());
+                              setDelayDebtReason(d.delayReason || '');
+                            }}
+                            className="min-h-[36px] px-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/20 text-amber-800 dark:text-amber-300 text-xs font-medium disabled:opacity-50"
+                          >
+                            Delay (will come)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyDebtId === d.id}
+                            onClick={async () => {
+                              setBusyDebtId(d.id);
+                              try {
+                                await updateDebtMeta(user.uid, d, {
+                                  markUncollectible: true,
+                                  delayReason: d.delayReason || 'Marked as will never come',
+                                });
+                                pushToast({ message: 'Marked as will never come', tone: 'neutral' });
+                              } finally {
+                                setBusyDebtId(null);
+                              }
+                            }}
+                            className="min-h-[36px] px-3 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/60 dark:bg-red-950/20 text-red-700 dark:text-red-400 text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                          >
+                            {busyDebtId === d.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                            Will never come
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {d.status === 'uncollectible' && user && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800/70">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        Excluded from active totals · {d.delayReason || 'Will never come'}
+                      </span>
                       <button
                         type="button"
                         disabled={busyDebtId === d.id}
@@ -866,25 +1179,18 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                           setBusyDebtId(d.id);
                           try {
                             await updateDebtMeta(user.uid, d, {
-                              settleNow: true,
-                              actionLabel: direction === 'iOwe' ? 'Settled' : 'Written off',
+                              reopen: true,
+                              delayStatus: 'delayed',
                             });
-                            pushToast({
-                              message: direction === 'iOwe' ? 'Debt marked settled' : 'Receivable written off',
-                              tone: 'success',
-                            });
+                            pushToast({ message: 'Reopened as delayed receivable', tone: 'success' });
                           } finally {
                             setBusyDebtId(null);
                           }
                         }}
-                        className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 disabled:opacity-50"
+                        className="min-h-[34px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
                       >
                         {busyDebtId === d.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        {busyDebtId === d.id
-                          ? 'Updating...'
-                          : direction === 'iOwe'
-                            ? 'Mark settled'
-                            : 'Write off'}
+                        Reopen (will come)
                       </button>
                     </div>
                   )}
@@ -920,22 +1226,130 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   };
 
   const renderIncomeTab = () => {
-    const monthIncomes = transactions.filter((t) => t.month === activeMonth && t.type === 'income');
+    const openEvents = expectedIncomeEvents.filter(
+      (ev) => ev.status === 'pending' || ev.status === 'delayed',
+    );
+    const missedMonthEvents = expectedIncomeEvents.filter(
+      (ev) => ev.month === activeMonth && ev.status === 'missed',
+    );
+
     return (
       <div className="space-y-3">
+        {openEvents.length > 0 && (
+          <div className="rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/60 p-4 space-y-2.5">
+            <div className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+              Pending &amp; delayed payouts ({openEvents.length})
+            </div>
+            <div className="space-y-2">
+              {openEvents.map((ev) => {
+                const stream = incomeStreams.find((s) => s.id === ev.streamId);
+                const linkedSource = ev.sourceId
+                  ? incomeSources.find((s) => s.id === ev.sourceId)
+                  : undefined;
+                const isBusy = busyEventId === ev.id;
+                return (
+                  <div
+                    key={ev.id}
+                    className="rounded-xl bg-white dark:bg-[#131922] border border-amber-200/70 dark:border-amber-900/40 p-3 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {ev.streamName}
+                          {linkedSource ? ` · ${linkedSource.name}` : ''}
+                          {ev.status === 'delayed' ? ' · Delayed (will come)' : ''}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-money">
+                          Due {ev.dueDate}
+                          {ev.expectedArrivalDate ? ` · Expected ${ev.expectedArrivalDate}` : ''}
+                          {' · '}
+                          {formatMoney(ev.expectedAmount, currency, { withSymbol: true })}
+                        </div>
+                        {ev.delayReason && (
+                          <div className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5 truncate">
+                            {ev.delayReason}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          openAddSheet({
+                            type: 'income',
+                            incomeStreamId: ev.streamId,
+                            incomeSourceId: ev.sourceId,
+                            amount: ev.expectedAmount,
+                          })
+                        }
+                        className="min-h-[36px] px-2 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-semibold disabled:opacity-50"
+                      >
+                        Received
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setDelayEventTarget(ev);
+                          setDelayEventDate(ev.expectedArrivalDate || getDateKey());
+                          setDelayEventReason(ev.delayReason || '');
+                          setDelayEventSourceId(
+                            ev.sourceId || incomeSources.find((s) => s.streamId === ev.streamId)?.id || '',
+                          );
+                          setDelayEventTrackOwed(true);
+                        }}
+                        className="min-h-[36px] px-2 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-[11px] font-medium disabled:opacity-50"
+                      >
+                        Delayed
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          if (!user) return;
+                          setBusyEventId(ev.id);
+                          try {
+                            await markExpectedIncomeNeverComing(user.uid, ev, stream, {
+                              delayReason: ev.delayReason || 'Marked as will never come',
+                            });
+                            pushToast({ message: `${ev.streamName} marked as will never come`, tone: 'neutral' });
+                          } finally {
+                            setBusyEventId(null);
+                          }
+                        }}
+                        className="min-h-[36px] px-2 rounded-lg border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 text-[11px] font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                      >
+                        {isBusy && <Loader2 className="w-3 h-3 animate-spin" />}
+                        Never come
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {incomeStreams.length === 0 ? (
           <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-8 text-center">
             <p className="text-sm text-slate-500">No income streams configured.</p>
           </div>
         ) : (
           incomeStreams.map((stream) => {
-            const actual = monthIncomes
-              .filter((t) => t.incomeStreamId === stream.id)
-              .reduce((acc, t) => acc + t.amount, 0);
-            const diff = actual - stream.expectedAmount;
+            const breakdown = computeMonthIncomeBreakdown(activeMonth, transactions, { streamId: stream.id });
+            const actual = breakdown.recognizedForMonth;
+            const diff = truncateTo2Decimals(actual - stream.expectedAmount);
             const pct =
               stream.expectedAmount > 0 ? Math.min(100, truncateTo2Decimals((actual / stream.expectedAmount) * 100)) : 0;
             const sources = incomeSources.filter((s) => s.streamId === stream.id);
+            const streamTxs = transactions.filter(
+              (t) =>
+                isEarnedIncomeTransaction(t) &&
+                t.incomeStreamId === stream.id &&
+                (t.month === activeMonth || Boolean(t.coveredMonths?.includes(activeMonth))),
+            );
 
             return (
               <div
@@ -948,6 +1362,23 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                     <div className="text-xs text-slate-500 dark:text-slate-400 font-money mt-0.5">
                       {formatMoney(actual, currency)} of {formatMoney(stream.expectedAmount, currency)}
                     </div>
+                    {(breakdown.bonusReceived > 0 || breakdown.advanceCarriedIn > 0 || breakdown.advanceCarriedOut > 0) && (
+                      <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-money">
+                        {breakdown.bonusReceived > 0 && (
+                          <span className="text-emerald-700 dark:text-emerald-400">
+                            +{formatMoney(breakdown.bonusReceived, currency)} bonus
+                          </span>
+                        )}
+                        {breakdown.bonusReceived > 0 && (breakdown.advanceCarriedIn > 0 || breakdown.advanceCarriedOut > 0) && ' · '}
+                        {breakdown.advanceCarriedIn > 0 && (
+                          <span>Includes {formatMoney(breakdown.advanceCarriedIn, currency, { compact: true })} advance</span>
+                        )}
+                        {breakdown.advanceCarriedIn > 0 && breakdown.advanceCarriedOut > 0 && ' · '}
+                        {breakdown.advanceCarriedOut > 0 && (
+                          <span>{formatMoney(breakdown.advanceCarriedOut, currency, { compact: true })} for future months</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div
                     className={`text-xs font-money font-semibold ${
@@ -965,14 +1396,55 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 {sources.length > 0 && (
                   <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
                     {sources.map((src) => {
-                      const srcActual = monthIncomes
-                        .filter((t) => t.incomeSourceId === src.id)
-                        .reduce((acc, t) => acc + t.amount, 0);
+                      const srcBreakdown = computeMonthIncomeBreakdown(activeMonth, transactions, {
+                        sourceId: src.id,
+                      });
                       return (
                         <div key={src.id} className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-                          <span>{src.name}</span>
-                          <span className="font-money">{formatMoney(srcActual, currency)}</span>
+                          <span className="truncate">{src.name}</span>
+                          <span className="font-money shrink-0">
+                            {formatMoney(srcBreakdown.recognizedForMonth, currency)}
+                            {srcBreakdown.bonusReceived > 0 && (
+                              <span className="text-emerald-600 dark:text-emerald-400">
+                                {' '}
+                                (+{formatMoney(srcBreakdown.bonusReceived, currency, { compact: true })} bonus)
+                              </span>
+                            )}
+                          </span>
                         </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {streamTxs.some(
+                  (t) =>
+                    (t.advanceMonths && t.advanceMonths > 1) ||
+                    (t.bonusAmount && t.bonusAmount > 0) ||
+                    t.type === 'lent_repayment',
+                ) && (
+                  <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                    {streamTxs.map((t) => {
+                      const { bonus } = getTransactionBaseAndBonus(t);
+                      const tags: string[] = [];
+                      if (t.type === 'lent_repayment') tags.push('Salary collected');
+                      if (t.advanceMonths && t.advanceMonths > 1) tags.push(`${t.advanceMonths}m advance`);
+                      if (bonus > 0) tags.push(`+${formatMoney(bonus, currency, { compact: true })} bonus`);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => openEditTransaction(t)}
+                          className="w-full text-left flex items-center justify-between gap-2 text-[11px] py-1 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                        >
+                          <span className="text-slate-500 truncate">
+                            {t.date} · {t.note || stream.name}
+                            {tags.length > 0 ? ` · ${tags.join(' · ')}` : ''}
+                          </span>
+                          <span className="font-money font-medium text-slate-800 dark:text-slate-200 shrink-0">
+                            {formatMoney(t.amount, currency)}
+                          </span>
+                        </button>
                       );
                     })}
                   </div>
@@ -980,6 +1452,22 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </div>
             );
           })
+        )}
+
+        {missedMonthEvents.length > 0 && (
+          <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-4 space-y-1.5">
+            <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              Missed payouts · {formatMonthLabel(activeMonth)}
+            </div>
+            {missedMonthEvents.map((ev) => (
+              <div key={ev.id} className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                <span className="truncate">
+                  {ev.streamName} ({ev.dueDate}) · {ev.willNeverCome ? 'Will never come' : 'Missed'}
+                </span>
+                <span className="font-money shrink-0">{formatMoney(ev.expectedAmount, currency)}</span>
+              </div>
+            ))}
+          </div>
         )}
       </div>
     );
@@ -2213,6 +2701,291 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             </div>
           ))}
         </div>
+      </BottomSheet>
+
+      {/* Add Unpaid Salary Owed Sheet */}
+      <BottomSheet
+        open={salarySheetOpen}
+        onClose={() => {
+          setSalarySheetOpen(false);
+          resetSalaryForm();
+        }}
+        title="Add unpaid salary owed"
+        footer={
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={savingSalary}
+              onClick={() => {
+                setSalarySheetOpen(false);
+                resetSalaryForm();
+              }}
+              className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="unpaid-salary-form"
+              disabled={savingSalary || parseDecimalInput(salAmountStr) <= 0}
+              className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              {savingSalary && <Loader2 className="w-4 h-4 animate-spin" />}
+              {savingSalary ? 'Saving...' : 'Save unpaid salary'}
+            </button>
+          </div>
+        }
+      >
+        <form id="unpaid-salary-form" onSubmit={handleSaveSalaryReceivable} className="space-y-3.5">
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Company / Employer name</label>
+            <input
+              type="text"
+              required
+              value={salCompanyName}
+              onChange={(e) => setSalCompanyName(e.target.value)}
+              placeholder="e.g. Acme Ltd"
+              className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Income stream</label>
+              <select
+                value={salStreamId}
+                onChange={(e) => {
+                  const nextStreamId = e.target.value;
+                  setSalStreamId(nextStreamId);
+                  const matchingSources = incomeSources.filter((s) => s.streamId === nextStreamId);
+                  const firstSrc = matchingSources[0];
+                  setSalSourceId(firstSrc?.id || '');
+                  const streamObj = incomeStreams.find((s) => s.id === nextStreamId);
+                  if (!salCompanyName.trim()) {
+                    setSalCompanyName(firstSrc?.name || streamObj?.name || '');
+                  }
+                  if (!salAmountStr && (firstSrc?.expectedAmount || streamObj?.expectedAmount)) {
+                    setSalAmountStr(String(firstSrc?.expectedAmount || streamObj?.expectedAmount));
+                  }
+                }}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="">No stream</option>
+                {incomeStreams.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Income source</label>
+              <select
+                value={salSourceId}
+                onChange={(e) => {
+                  const nextSourceId = e.target.value;
+                  setSalSourceId(nextSourceId);
+                  const srcObj = incomeSources.find((s) => s.id === nextSourceId);
+                  if (srcObj) {
+                    setSalCompanyName(srcObj.name);
+                    if (srcObj.expectedAmount) setSalAmountStr(String(srcObj.expectedAmount));
+                  }
+                }}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+              >
+                <option value="">Optional source</option>
+                {incomeSources
+                  .filter((s) => !salStreamId || s.streamId === salStreamId)
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Amount owed ({currency})</label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min={0.01}
+                step="0.01"
+                required
+                value={salAmountStr}
+                onChange={(e) => setSalAmountStr(e.target.value)}
+                placeholder="250000"
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm font-money"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Expected pay date</label>
+              <input
+                type="date"
+                value={salDueDate}
+                onChange={(e) => setSalDueDate(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Payment status</label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setSalDelayStatus('delayed')}
+                className={`min-h-[40px] rounded-xl border text-xs font-medium ${
+                  salDelayStatus === 'delayed'
+                    ? 'border-amber-500 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Delayed (will come)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSalDelayStatus('on_track')}
+                className={`min-h-[40px] rounded-xl border text-xs font-medium ${
+                  salDelayStatus === 'on_track'
+                    ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                On track / Pending
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Reason / Note (optional)</label>
+            <input
+              type="text"
+              value={salReason}
+              onChange={(e) => setSalReason(e.target.value)}
+              placeholder="e.g. Payroll delayed until client invoice clears"
+              className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
+            />
+          </div>
+        </form>
+      </BottomSheet>
+
+      {/* Delay Receivable Sheet (Will Come) */}
+      <BottomSheet
+        open={!!delayDebtTarget}
+        onClose={() => {
+          setDelayDebtTarget(null);
+          setDelayDebtDate('');
+          setDelayDebtReason('');
+        }}
+        title={delayDebtTarget ? `Delay: ${delayDebtTarget.personName}` : 'Delay receivable'}
+      >
+        {delayDebtTarget && (
+          <form onSubmit={handleSaveDelayDebt} className="space-y-4">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Mark this payout as delayed but still expected to arrive.
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Expected arrival date</label>
+              <input
+                type="date"
+                value={delayDebtDate}
+                onChange={(e) => setDelayDebtDate(e.target.value)}
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Delay note (optional)</label>
+              <input
+                type="text"
+                value={delayDebtReason}
+                onChange={(e) => setDelayDebtReason(e.target.value)}
+                placeholder="e.g. Promised for next Friday"
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={savingDelayDebt}
+              className="w-full min-h-[46px] rounded-xl bg-amber-600 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
+            >
+              {savingDelayDebt && <Loader2 className="w-4 h-4 animate-spin" />}
+              {savingDelayDebt ? 'Saving...' : 'Save delay'}
+            </button>
+          </form>
+        )}
+      </BottomSheet>
+
+      {/* Expected Income Delay Sheet */}
+      <BottomSheet
+        open={!!delayEventTarget}
+        onClose={() => {
+          setDelayEventTarget(null);
+          setDelayEventDate('');
+          setDelayEventReason('');
+          setDelayEventSourceId('');
+        }}
+        title={delayEventTarget ? `Delayed: ${delayEventTarget.streamName}` : 'Delayed income'}
+      >
+        {delayEventTarget && (
+          <form onSubmit={handleSaveDelayEvent} className="space-y-3.5">
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Expected arrival date</label>
+              <input
+                type="date"
+                value={delayEventDate}
+                onChange={(e) => setDelayEventDate(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Income source</label>
+              <select
+                value={delayEventSourceId}
+                onChange={(e) => setDelayEventSourceId(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-sm"
+              >
+                <option value="">General ({delayEventTarget.streamName})</option>
+                {incomeSources
+                  .filter((s) => s.streamId === delayEventTarget.streamId)
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Reason / Note (optional)</label>
+              <input
+                type="text"
+                value={delayEventReason}
+                onChange={(e) => setDelayEventReason(e.target.value)}
+                placeholder="e.g. Company payroll pushed by 1 week"
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 pt-1">
+              <input
+                type="checkbox"
+                checked={delayEventTrackOwed}
+                onChange={(e) => setDelayEventTrackOwed(e.target.checked)}
+                className="w-4 h-4 accent-[#0D7A5F]"
+              />
+              Also track in Owed to me until paid
+            </label>
+            <button
+              type="submit"
+              disabled={savingEventAction}
+              className="w-full min-h-[46px] rounded-xl bg-amber-600 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-60"
+            >
+              {savingEventAction && <Loader2 className="w-4 h-4 animate-spin" />}
+              {savingEventAction ? 'Saving...' : 'Mark delayed (will come)'}
+            </button>
+          </form>
+        )}
       </BottomSheet>
     </div>
   );

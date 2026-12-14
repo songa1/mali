@@ -21,7 +21,9 @@ describe('Firestore Security Rules (static & Dirty Dozen spec coverage)', () => 
     expect(rules).toContain('isValidTransaction');
     expect(rules).toContain('isValidProfile');
     expect(rules).toContain('data.amount is number && data.amount > 0');
-    expect(rules).toContain("existing().status == 'pending'");
+    expect(rules).toContain("existing().status in ['pending', 'delayed']");
+    expect(rules).toContain("'uncollectible'");
+    expect(rules).toContain("'salary'");
   });
 
   it('matches every collection in firebase-blueprint.json', () => {

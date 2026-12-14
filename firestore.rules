@@ -212,17 +212,31 @@ service cloud.firestore {
 
     function isValidDebt(data, userId, debtId) {
       return data.keys().hasAll(['id', 'ownerId', 'personName', 'direction', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'originMonth', 'lastActivityMonth', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'personId', 'personName', 'direction', 'businessId', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'originMonth', 'lastActivityMonth', 'carriedFromMonth', 'dueDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'personId', 'personName', 'direction', 'kind', 'businessId',
+          'incomeStreamId', 'incomeSourceId', 'expectedIncomeEventId',
+          'principalTotal', 'paidTotal', 'remainingBalance', 'status',
+          'delayStatus', 'delayReason', 'note',
+          'originMonth', 'lastActivityMonth', 'carriedFromMonth', 'dueDate',
+          'createdAt', 'updatedAt'
+        ])
         && data.id == debtId
         && data.ownerId == userId
         && (!('personId' in data) || isValidId(data.personId))
         && data.personName is string && data.personName.size() >= 1 && data.personName.size() <= 100
         && data.direction in ['iOwe', 'theyOwe']
+        && (!('kind' in data) || data.kind in ['loan', 'salary', 'other'])
         && (!('businessId' in data) || isValidId(data.businessId))
+        && (!('incomeStreamId' in data) || isValidId(data.incomeStreamId))
+        && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
+        && (!('expectedIncomeEventId' in data) || isValidId(data.expectedIncomeEventId))
         && data.principalTotal is number && data.principalTotal >= 0
         && data.paidTotal is number && data.paidTotal >= 0
         && data.remainingBalance is number && data.remainingBalance >= 0
-        && data.status in ['open', 'settled']
+        && data.status in ['open', 'settled', 'uncollectible']
+        && (!('delayStatus' in data) || data.delayStatus in ['on_track', 'delayed'])
+        && (!('delayReason' in data) || (data.delayReason is string && data.delayReason.size() <= 240))
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
         && isValidMonth(data.originMonth)
         && isValidMonth(data.lastActivityMonth)
         && (!('carriedFromMonth' in data) || isValidMonth(data.carriedFromMonth))
@@ -237,7 +251,8 @@ service cloud.firestore {
           'id', 'ownerId', 'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
           'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId', 'businessId',
           'businessDrawKind', 'taskId', 'groupId', 'savingsGoalId', 'incomeStreamId', 'incomeSourceId',
-          'expectedIncomeEventId', 'chargeAmount', 'chargeTransactionId', 'relatedTransactionId',
+          'expectedIncomeEventId', 'bonusAmount', 'bonusNote', 'advanceMonths', 'coveredMonths',
+          'chargeAmount', 'chargeTransactionId', 'relatedTransactionId',
           'isCharge', 'createdAt', 'updatedAt'
         ])
         && data.id == txId
@@ -261,6 +276,15 @@ service cloud.firestore {
         && (!('incomeStreamId' in data) || isValidId(data.incomeStreamId))
         && (!('incomeSourceId' in data) || isValidId(data.incomeSourceId))
         && (!('expectedIncomeEventId' in data) || isValidId(data.expectedIncomeEventId))
+        && (!('bonusAmount' in data) || (data.bonusAmount is number && data.bonusAmount >= 0 && data.bonusAmount <= data.amount))
+        && (!('bonusNote' in data) || (data.bonusNote is string && data.bonusNote.size() <= 100))
+        && (!('advanceMonths' in data) || (data.advanceMonths is int && data.advanceMonths >= 1 && data.advanceMonths <= 24))
+        && (!('coveredMonths' in data) || (
+          data.coveredMonths is list
+          && data.coveredMonths.size() >= 1
+          && data.coveredMonths.size() <= 24
+          && isValidMonth(data.coveredMonths[0])
+        ))
         && (!('chargeAmount' in data) || (data.chargeAmount is number && data.chargeAmount > 0))
         && (!('chargeTransactionId' in data) || isValidId(data.chargeTransactionId))
         && (!('relatedTransactionId' in data) || isValidId(data.relatedTransactionId))
@@ -398,7 +422,12 @@ service cloud.firestore {
 
     function isValidExpectedIncomeEvent(data, userId, eventId) {
       return data.keys().hasAll(['id', 'ownerId', 'streamId', 'streamName', 'dueDate', 'month', 'expectedAmount', 'actualAmount', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerId', 'streamId', 'streamName', 'dueDate', 'month', 'expectedAmount', 'actualAmount', 'status', 'sourceId', 'accountId', 'transactionId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'streamId', 'streamName', 'dueDate', 'month', 'expectedAmount', 'actualAmount',
+          'status', 'expectedArrivalDate', 'delayReason', 'willNeverCome', 'debtId',
+          'bonusAmount', 'advanceMonths', 'coveredMonths',
+          'sourceId', 'accountId', 'transactionId', 'createdAt', 'updatedAt'
+        ])
         && data.id == eventId
         && data.ownerId == userId
         && isValidId(data.streamId)
@@ -407,7 +436,19 @@ service cloud.firestore {
         && isValidMonth(data.month)
         && data.expectedAmount is number && data.expectedAmount >= 0
         && data.actualAmount is number && data.actualAmount >= 0
-        && data.status in ['pending', 'received', 'partial', 'missed']
+        && data.status in ['pending', 'delayed', 'received', 'partial', 'missed']
+        && (!('expectedArrivalDate' in data) || isValidDate(data.expectedArrivalDate))
+        && (!('delayReason' in data) || (data.delayReason is string && data.delayReason.size() <= 240))
+        && (!('willNeverCome' in data) || data.willNeverCome is bool)
+        && (!('debtId' in data) || isValidId(data.debtId))
+        && (!('bonusAmount' in data) || (data.bonusAmount is number && data.bonusAmount >= 0))
+        && (!('advanceMonths' in data) || (data.advanceMonths is int && data.advanceMonths >= 1 && data.advanceMonths <= 24))
+        && (!('coveredMonths' in data) || (
+          data.coveredMonths is list
+          && data.coveredMonths.size() >= 1
+          && data.coveredMonths.size() <= 24
+          && isValidMonth(data.coveredMonths[0])
+        ))
         && (!('sourceId' in data) || isValidId(data.sourceId))
         && (!('accountId' in data) || isValidId(data.accountId))
         && (!('transactionId' in data) || isValidId(data.transactionId))
@@ -687,9 +728,9 @@ service cloud.firestore {
           && isValidDebt(incoming(), userId, debtId)
           && immutableBasics(userId)
           && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'dueDate', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['personId', 'personName', 'businessId', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'dueDate', 'updatedAt'])
-            || incoming().diff(existing()).affectedKeys().hasOnly(['personName', 'dueDate', 'status', 'remainingBalance', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'dueDate', 'delayStatus', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['personId', 'personName', 'businessId', 'principalTotal', 'paidTotal', 'remainingBalance', 'status', 'lastActivityMonth', 'dueDate', 'delayStatus', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['personName', 'dueDate', 'status', 'remainingBalance', 'delayStatus', 'delayReason', 'note', 'incomeStreamId', 'incomeSourceId', 'updatedAt'])
           );
         allow delete: if isValidId(userId) && isValidId(debtId) && isOwner(userId);
       }
@@ -713,7 +754,8 @@ service cloud.firestore {
               'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
               'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId',
               'businessId', 'businessDrawKind', 'taskId', 'groupId', 'savingsGoalId',
-              'incomeStreamId', 'incomeSourceId', 'chargeAmount', 'chargeTransactionId',
+              'incomeStreamId', 'incomeSourceId', 'bonusAmount', 'bonusNote',
+              'advanceMonths', 'coveredMonths', 'chargeAmount', 'chargeTransactionId',
               'relatedTransactionId', 'isCharge', 'updatedAt'
             ])
           );
@@ -820,8 +862,12 @@ service cloud.firestore {
           && isValidExpectedIncomeEvent(incoming(), userId, eventId)
           && immutableBasics(userId)
           // Terminal state lock: once resolved ('received', 'partial', 'missed'), cannot be mutated again
-          && existing().status == 'pending'
-          && incoming().diff(existing()).affectedKeys().hasOnly(['actualAmount', 'status', 'sourceId', 'accountId', 'transactionId', 'updatedAt']);
+          && existing().status in ['pending', 'delayed']
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'actualAmount', 'status', 'expectedArrivalDate', 'delayReason', 'willNeverCome',
+            'debtId', 'bonusAmount', 'advanceMonths', 'coveredMonths',
+            'sourceId', 'accountId', 'transactionId', 'updatedAt'
+          ]);
         allow delete: if isValidId(userId) && isValidId(eventId) && isOwner(userId);
       }
 

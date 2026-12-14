@@ -7,6 +7,7 @@ import {
   Briefcase,
   Building2,
   Check,
+  Copy,
   Delete,
   HandCoins,
   Loader2,
@@ -20,8 +21,12 @@ import {
 import {
   advanceDueDate,
   computeBudgetProgress,
+  computeCoveredMonths,
   formatMoney,
+  formatMonthLabel,
   getDateKey,
+  getMonthKey,
+  getTransactionBaseAndBonus,
   parseDecimalInput,
   sanitizeDecimalInput,
   truncateTo2Decimals,
@@ -34,6 +39,7 @@ import type {
 } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
 import {
+  createOrUpdateAccount,
   deleteTransaction,
   recordTransaction,
   savePerson,
@@ -86,6 +92,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const preset = useUiStore((s) => s.addSheetPreset);
   const editingTransaction = useUiStore((s) => s.editingTransaction);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
+  const openDuplicateTransaction = useUiStore((s) => s.openDuplicateTransaction);
   const closeAddSheet = useUiStore((s) => s.closeAddSheet);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -99,6 +106,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const [toAccountId, setToAccountId] = useState('');
   const [budgetItemId, setBudgetItemId] = useState('');
   const [personId, setPersonId] = useState('');
+  const [debtId, setDebtId] = useState('');
   const [businessId, setBusinessId] = useState('');
   const [businessDrawKind, setBusinessDrawKind] = useState<'income' | 'loan'>('income');
   const [streamId, setStreamId] = useState('');
@@ -108,9 +116,13 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const [date, setDate] = useState(getDateKey());
   const [debtDueDate, setDebtDueDate] = useState('');
   const [note, setNote] = useState('');
+  const [bonusStr, setBonusStr] = useState('');
+  const [bonusNote, setBonusNote] = useState('');
+  const [advanceMonths, setAdvanceMonths] = useState<number>(1);
   const [search, setSearch] = useState('');
   const [newPersonName, setNewPersonName] = useState('');
   const [addingPerson, setAddingPerson] = useState(false);
+  const [creatingWallet, setCreatingWallet] = useState(false);
   const [busyMode, setBusyMode] = useState<'save' | 'delete' | null>(null);
   const saving = busyMode !== null;
 
@@ -145,14 +157,19 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     const secondAcc = defaultAccs.find((a) => a.id !== firstAcc?.id && (a.currency || currency) === (firstAcc?.currency || currency)) || defaultAccs[1] || firstAcc;
 
     if (editingTransaction) {
-      setAmountStr(String(editingTransaction.amount));
+      const { base, bonus } = getTransactionBaseAndBonus(editingTransaction);
+      setAmountStr(String(base > 0 ? base : editingTransaction.amount));
       setChargeStr(editingTransaction.chargeAmount ? String(editingTransaction.chargeAmount) : '');
+      setBonusStr(bonus > 0 ? String(bonus) : '');
+      setBonusNote(editingTransaction.bonusNote || '');
+      setAdvanceMonths(editingTransaction.advanceMonths || 1);
       setStep(3);
       setType(editingTransaction.type);
       setAccountId(editingTransaction.accountId || firstAcc?.id || '');
       setToAccountId(editingTransaction.toAccountId || secondAcc?.id || firstAcc?.id || '');
       setBudgetItemId(editingTransaction.budgetItemId || '');
       setPersonId(editingTransaction.personId || '');
+      setDebtId(editingTransaction.debtId || '');
       setBusinessId(editingTransaction.businessId || '');
       setBusinessDrawKind(editingTransaction.businessDrawKind || 'income');
       setStreamId(editingTransaction.incomeStreamId || '');
@@ -173,16 +190,24 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       return;
     }
 
-    setAmountStr('');
-    setChargeStr('');
-    setStep(1);
+    const presetBase =
+      preset?.amount && preset.amount > 0
+        ? truncateTo2Decimals(Math.max(0, preset.amount - (preset.bonusAmount || 0)))
+        : 0;
+    setAmountStr(presetBase > 0 ? String(presetBase) : '');
+    setChargeStr(preset?.chargeAmount && preset.chargeAmount > 0 ? String(truncateTo2Decimals(preset.chargeAmount)) : '');
+    setBonusStr(preset?.bonusAmount && preset.bonusAmount > 0 ? String(truncateTo2Decimals(preset.bonusAmount)) : '');
+    setBonusNote(preset?.bonusNote || '');
+    setAdvanceMonths(1);
+    setStep(preset?.initialStep ?? (preset?.debtId && preset?.amount ? 3 : 1));
     setType(preset?.type || 'expense');
-    setAccountId(firstAcc?.id || '');
-    setToAccountId(secondAcc?.id || firstAcc?.id || '');
+    setAccountId(preset?.accountId || firstAcc?.id || '');
+    setToAccountId(preset?.toAccountId || secondAcc?.id || firstAcc?.id || '');
     setBudgetItemId(preset?.budgetItemId || '');
     setPersonId(preset?.personId || '');
+    setDebtId(preset?.debtId || '');
     setBusinessId(preset?.businessId || '');
-    setBusinessDrawKind('income');
+    setBusinessDrawKind(preset?.businessDrawKind || 'income');
     setTaskId(preset?.taskId || '');
     setSavingsGoalId(preset?.savingsGoalId || '');
     setNote(preset?.note || '');
@@ -190,8 +215,8 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setDebtDueDate('');
     setSearch('');
     setNewPersonName('');
-    setStreamId(incomeStreams[0]?.id || '');
-    setSourceId('');
+    setStreamId(preset?.incomeStreamId ?? (incomeStreams[0]?.id || ''));
+    setSourceId(preset?.incomeSourceId || '');
     setRepeatEnabled(Boolean(preset?.repeat));
     setRepeatFrequency('monthly');
     setRepeatTitle('');
@@ -207,6 +232,37 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     type === 'transfer' && Boolean(accountId && toAccountId) && walletCurrency !== toWalletCurrency;
 
   const amount = parseDecimalInput(amountStr);
+  const openTheyOweDebts = useMemo(
+    () => debts.filter((d) => d.direction === 'theyOwe' && d.status === 'open'),
+    [debts],
+  );
+  const selectedDebt = useMemo(
+    () => debts.find((d) => d.id === debtId),
+    [debts, debtId],
+  );
+  const isSalaryRepayment =
+    type === 'lent_repayment' &&
+    Boolean(selectedDebt?.kind === 'salary' || streamId || sourceId);
+  const supportsBonus = type === 'income' || isSalaryRepayment;
+  const bonusAmount = supportsBonus ? parseDecimalInput(bonusStr) : 0;
+  const totalAmount = truncateTo2Decimals(amount + bonusAmount);
+  const selectedStream = useMemo(
+    () => incomeStreams.find((s) => s.id === streamId),
+    [incomeStreams, streamId],
+  );
+  const selectedSource = useMemo(
+    () => incomeSources.find((s) => s.id === sourceId),
+    [incomeSources, sourceId],
+  );
+  const unitStreamAmount = selectedSource?.expectedAmount || selectedStream?.expectedAmount || 0;
+  const coveredMonthsPreview = useMemo(
+    () =>
+      type === 'income' && advanceMonths > 1
+        ? computeCoveredMonths(getMonthKey(date), advanceMonths)
+        : [],
+    [type, advanceMonths, date],
+  );
+
   const supportsCharge =
     !editingTransaction?.isCharge &&
     (type === 'transfer' ||
@@ -317,8 +373,12 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setStep(1);
     setAmountStr('');
     setChargeStr('');
+    setBonusStr('');
+    setBonusNote('');
+    setAdvanceMonths(1);
     setBudgetItemId('');
     setPersonId('');
+    setDebtId('');
     setBusinessId('');
     setBusinessDrawKind('income');
     setSourceId('');
@@ -362,18 +422,25 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   };
 
   const handleSave = async () => {
-    if (!user || saving || amount <= 0 || !accountId || crossCurrencyTransfer) return;
+    if (!user || saving || totalAmount <= 0 || !accountId || crossCurrencyTransfer) return;
     setBusyMode('save');
     try {
       const selectedPerson = people.find((p) => p.id === personId);
       const selectedBusiness = businesses.find((b) => b.id === businessId);
-      const selectedSource = incomeSources.find((s) => s.id === sourceId);
       const resolvedBusinessId = businessId || selectedSource?.businessId || undefined;
       const includeDebtDue = type === 'debt_borrowed' || type === 'lent';
       const resolvedSavingsGoalId =
         type === 'expense' || type === 'transfer' || type === 'business_investment'
           ? savingsGoalId || undefined
           : undefined;
+      const allowIncomeLink = type === 'income' || type === 'lent_repayment';
+      const resolvedStreamId = allowIncomeLink ? streamId || undefined : undefined;
+      const resolvedSourceId = allowIncomeLink ? sourceId || undefined : undefined;
+      const resolvedBonusAmount = bonusAmount > 0 ? bonusAmount : undefined;
+      const resolvedBonusNote = resolvedBonusAmount && bonusNote.trim() ? bonusNote.trim() : undefined;
+      const resolvedAdvanceMonths = type === 'income' && advanceMonths > 1 ? advanceMonths : undefined;
+      const resolvedCoveredMonths =
+        resolvedAdvanceMonths && coveredMonthsPreview.length > 0 ? coveredMonthsPreview : undefined;
 
       if (editingTransaction) {
         const res = await updateTransaction(
@@ -381,20 +448,25 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           editingTransaction,
           {
             type,
-            amount,
+            amount: totalAmount,
             accountId,
             toAccountId: type === 'transfer' ? toAccountId : undefined,
             date,
             budgetItemId: budgetItemId || undefined,
             personId: personId || undefined,
-            personName: selectedPerson?.name,
+            personName: selectedPerson?.name || selectedDebt?.personName,
+            debtId: debtId || undefined,
             businessId: resolvedBusinessId,
             businessName: selectedBusiness?.name,
             businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
             taskId: taskId || undefined,
             savingsGoalId: resolvedSavingsGoalId,
-            incomeStreamId: type === 'income' ? streamId || undefined : undefined,
-            incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+            incomeStreamId: resolvedStreamId,
+            incomeSourceId: resolvedSourceId,
+            bonusAmount: resolvedBonusAmount,
+            bonusNote: resolvedBonusNote,
+            advanceMonths: resolvedAdvanceMonths,
+            coveredMonths: resolvedCoveredMonths,
             debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
             note: note.trim() || undefined,
             chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
@@ -424,6 +496,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         note.trim() ||
         selectedBudget?.title ||
         selectedPerson?.name ||
+        selectedDebt?.personName ||
         selectedBusiness?.name ||
         strings.add.types[type];
 
@@ -431,15 +504,15 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         await saveRecurringTransaction(user.uid, {
           title: scheduleLabel,
           type,
-          amount,
+          amount: totalAmount,
           accountId,
           toAccountId: type === 'transfer' ? toAccountId : undefined,
           budgetItemId: budgetItemId || undefined,
           personId: personId || undefined,
           businessId: resolvedBusinessId,
           businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
-          incomeStreamId: type === 'income' ? streamId || undefined : undefined,
-          incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+          incomeStreamId: type === 'income' ? resolvedStreamId : undefined,
+          incomeSourceId: type === 'income' ? resolvedSourceId : undefined,
           taskId: taskId || undefined,
           savingsGoalId: resolvedSavingsGoalId,
           note: note.trim() || undefined,
@@ -463,20 +536,25 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         user.uid,
         {
           type,
-          amount,
+          amount: totalAmount,
           accountId,
           toAccountId: type === 'transfer' ? toAccountId : undefined,
           date,
           budgetItemId: budgetItemId || undefined,
           personId: personId || undefined,
-          personName: selectedPerson?.name,
+          personName: selectedPerson?.name || selectedDebt?.personName,
+          debtId: debtId || undefined,
           businessId: resolvedBusinessId,
           businessName: selectedBusiness?.name,
           businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
           taskId: taskId || undefined,
           savingsGoalId: resolvedSavingsGoalId,
-          incomeStreamId: type === 'income' ? streamId || undefined : undefined,
-          incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+          incomeStreamId: resolvedStreamId,
+          incomeSourceId: resolvedSourceId,
+          bonusAmount: resolvedBonusAmount,
+          bonusNote: resolvedBonusNote,
+          advanceMonths: resolvedAdvanceMonths,
+          coveredMonths: resolvedCoveredMonths,
           debtDueDate: includeDebtDue ? debtDueDate || undefined : undefined,
           note: note.trim() || (repeatEnabled ? scheduleLabel : undefined),
           chargeAmount: chargeAmount > 0 ? chargeAmount : undefined,
@@ -493,15 +571,15 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         await saveRecurringTransaction(user.uid, {
           title: scheduleLabel,
           type,
-          amount,
+          amount: totalAmount,
           accountId,
           toAccountId: type === 'transfer' ? toAccountId : undefined,
           budgetItemId: budgetItemId || undefined,
           personId: personId || undefined,
           businessId: resolvedBusinessId,
           businessDrawKind: type === 'business_draw' ? businessDrawKind : undefined,
-          incomeStreamId: type === 'income' ? streamId || undefined : undefined,
-          incomeSourceId: type === 'income' ? sourceId || undefined : undefined,
+          incomeStreamId: type === 'income' ? resolvedStreamId : undefined,
+          incomeSourceId: type === 'income' ? resolvedSourceId : undefined,
           taskId: taskId || undefined,
           savingsGoalId: resolvedSavingsGoalId,
           note: note.trim() || undefined,
@@ -523,11 +601,15 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           ? res.budgetRemaining >= 0
             ? `${res.budgetTitle}: ${formatMoney(res.budgetRemaining, currency)} left`
             : `${res.budgetTitle}: ${formatMoney(Math.abs(res.budgetRemaining), currency)} over`
-          : `Saved ${formatMoney(amount, walletCurrency, { withSymbol: true })}`;
+          : `Saved ${formatMoney(totalAmount, walletCurrency, { withSymbol: true })}`;
+      const withBonusMsg =
+        resolvedBonusAmount && resolvedBonusAmount > 0
+          ? `${baseMsg} (incl. ${formatMoney(resolvedBonusAmount, walletCurrency)} bonus)`
+          : baseMsg;
       const withFeeMsg =
         chargeAmount > 0
-          ? `${baseMsg} (+ ${formatMoney(chargeAmount, walletCurrency)} item charges)`
-          : baseMsg;
+          ? `${withBonusMsg} (+ ${formatMoney(chargeAmount, walletCurrency)} item charges)`
+          : withBonusMsg;
 
       pushToast({
         message: repeatEnabled ? `${withFeeMsg} · Repeats ${repeatFreqLabel}` : withFeeMsg,
@@ -546,10 +628,10 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
   const saveLabel = isEditing
     ? 'Save changes'
     : isFutureSchedule
-      ? `Schedule ${formatMoney(amount, walletCurrency, { withSymbol: true })}`
+      ? `Schedule ${formatMoney(totalAmount, walletCurrency, { withSymbol: true })}`
       : repeatEnabled
-        ? `Save & repeat ${formatMoney(amount, walletCurrency, { withSymbol: true })}`
-        : `${strings.add.save} ${formatMoney(amount, walletCurrency, { withSymbol: true })}`;
+        ? `Save & repeat ${formatMoney(totalAmount, walletCurrency, { withSymbol: true })}`
+        : `${strings.add.save} ${formatMoney(totalAmount, walletCurrency, { withSymbol: true })}`;
 
   return (
     <BottomSheet
@@ -558,20 +640,37 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       title={isEditing ? 'Edit entry' : strings.add.title}
       footer={
         <div className="flex items-center gap-2">
-          {isEditing && (
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void handleDeleteExisting()}
-              aria-label="Delete entry"
-              className="min-h-[48px] min-w-[48px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
-            >
-              {busyMode === 'delete' ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Trash2 className="w-4 h-4" />
-              )}
-            </button>
+          {isEditing && editingTransaction && (
+            <>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleDeleteExisting()}
+                aria-label="Delete entry"
+                title="Delete entry"
+                className="min-h-[48px] min-w-[44px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-40"
+              >
+                {busyMode === 'delete' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  openDuplicateTransaction(editingTransaction);
+                  pushToast({ message: 'Copied entry details for today', tone: 'neutral' });
+                }}
+                aria-label="Duplicate entry"
+                title="Duplicate as new entry"
+                className="min-h-[48px] px-3 shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/50 disabled:opacity-40"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Duplicate</span>
+              </button>
+            </>
           )}
           {step > 1 && (
             <button
@@ -586,7 +685,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           {step < 3 ? (
             <button
               type="button"
-              disabled={step === 1 && amount <= 0}
+              disabled={step === 1 && totalAmount <= 0}
               onClick={() => setStep((step + 1) as 2 | 3)}
               className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold transition-colors"
             >
@@ -595,7 +694,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
           ) : (
             <button
               type="button"
-              disabled={saving || amount <= 0 || !accountId || crossCurrencyTransfer}
+              disabled={saving || totalAmount <= 0 || !accountId || crossCurrencyTransfer}
               onClick={handleSave}
               className="flex-1 min-h-[48px] rounded-xl bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-40 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
             >
@@ -610,6 +709,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       <div className="text-center pb-4 border-b border-slate-100 dark:border-slate-800">
         <div className="text-xs text-slate-500 dark:text-slate-400">
           {walletCurrency} · Step {step} of 3
+          {type === 'income' && bonusAmount > 0 ? ' · Base amount' : ''}
         </div>
         <button
           type="button"
@@ -624,6 +724,11 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               })()
             : formatMoney(amount, walletCurrency)}
         </button>
+        {bonusAmount > 0 && (
+          <div className="mt-1 text-xs font-money text-[#0D7A5F] dark:text-emerald-400">
+            + {formatMoney(bonusAmount, walletCurrency)} bonus = {formatMoney(totalAmount, walletCurrency, { withSymbol: true })} total
+          </div>
+        )}
         {isEditing && (
           <div className="mt-1.5 flex items-center justify-center gap-2">
             <button
@@ -779,7 +884,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             </div>
           )}
 
-          {/* Income stream & source */}
+          {/* Income stream, source, advance months & bonus */}
           {type === 'income' && (
             <div className="space-y-3">
               <div>
@@ -828,7 +933,10 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                         <button
                           key={src.id}
                           type="button"
-                          onClick={() => setSourceId(src.id)}
+                          onClick={() => {
+                            setSourceId(src.id);
+                            if (src.businessId) setBusinessId(src.businessId);
+                          }}
                           className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
                             sourceId === src.id
                               ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
@@ -841,22 +949,213 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                   </div>
                 </div>
               )}
+
+              {/* Advance months covered */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Months covered
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {[1, 2, 3].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setAdvanceMonths(m)}
+                        className={`min-h-[34px] px-2.5 rounded-lg text-xs font-medium border ${
+                          advanceMonths === m
+                            ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {m} mo{m > 1 ? 's' : ''}
+                      </button>
+                    ))}
+                    <div className="flex items-center border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setAdvanceMonths((v) => Math.max(1, v - 1))}
+                        className="min-h-[34px] w-7 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        aria-label="Decrease months covered"
+                      >
+                        -
+                      </button>
+                      <span className="px-2 text-xs font-money text-slate-800 dark:text-slate-200">
+                        {advanceMonths}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAdvanceMonths((v) => Math.min(24, v + 1))}
+                        className="min-h-[34px] w-7 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        aria-label="Increase months covered"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {advanceMonths > 1 && coveredMonthsPreview.length > 1 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-[#0D7A5F] dark:text-emerald-400">
+                      Covers {formatMonthLabel(coveredMonthsPreview[0])} –{' '}
+                      {formatMonthLabel(coveredMonthsPreview[coveredMonthsPreview.length - 1])} (
+                      {advanceMonths} months) · allocates{' '}
+                      <span className="font-money">
+                        {formatMoney(truncateTo2Decimals(amount / advanceMonths), walletCurrency)}
+                      </span>
+                      /mo
+                    </div>
+                    {unitStreamAmount > 0 &&
+                      truncateTo2Decimals(unitStreamAmount * advanceMonths) !== amount && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAmountStr(String(truncateTo2Decimals(unitStreamAmount * advanceMonths)))
+                          }
+                          className="text-[11px] font-medium text-[#0D7A5F] dark:text-emerald-400 underline"
+                        >
+                          Use {advanceMonths} × {formatMoney(unitStreamAmount, walletCurrency)} ={' '}
+                          {formatMoney(truncateTo2Decimals(unitStreamAmount * advanceMonths), walletCurrency)}
+                        </button>
+                      )}
+                  </div>
+                )}
+              </div>
+
+              {/* Bonus on salary */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="tx-bonus-input" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Bonus on salary (optional)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      id="tx-bonus-input"
+                      type="text"
+                      inputMode="decimal"
+                      value={bonusStr}
+                      onChange={(e) => setBonusStr(sanitizeDecimalInput(e.target.value, { maxIntDigits: 10 }))}
+                      placeholder="0"
+                      className="w-28 min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-right text-xs font-money"
+                    />
+                    <span className="text-[11px] text-slate-400 font-money">{walletCurrency}</span>
+                  </div>
+                </div>
+                {bonusAmount > 0 && (
+                  <div className="space-y-1.5">
+                    <input
+                      type="text"
+                      value={bonusNote}
+                      onChange={(e) => setBonusNote(e.target.value)}
+                      placeholder="Bonus label (e.g. Performance bonus, 13th month)"
+                      className="w-full min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                    />
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-money">
+                      Base {formatMoney(amount, walletCurrency)} + Bonus {formatMoney(bonusAmount, walletCurrency)} = Total {formatMoney(totalAmount, walletCurrency, { withSymbol: true })}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-          {/* Debt / Receivable person */}
+          {/* Debt / Receivable person & owed salary selector */}
           {(type === 'debt_borrowed' ||
             type === 'debt_payment' ||
             type === 'lent' ||
             type === 'lent_repayment') && (
             <div className="space-y-2.5">
+              {type === 'lent_repayment' && openTheyOweDebts.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-slate-500">Select receivable to collect</div>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {openTheyOweDebts.map((d) => {
+                      const dStream = d.incomeStreamId ? incomeStreams.find((s) => s.id === d.incomeStreamId) : undefined;
+                      const dSource = d.incomeSourceId ? incomeSources.find((s) => s.id === d.incomeSourceId) : undefined;
+                      const active = debtId === d.id;
+                      return (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => {
+                            setDebtId(d.id);
+                            setPersonId(d.personId || '');
+                            setBusinessId(d.businessId || '');
+                            setStreamId(d.incomeStreamId || '');
+                            setSourceId(d.incomeSourceId || '');
+                            if (amount <= 0 && d.remainingBalance > 0) {
+                              setAmountStr(String(d.remainingBalance));
+                            }
+                          }}
+                          className={`w-full text-left px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                            active
+                              ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <div className="min-w-0 truncate">
+                            <span className="font-medium">{d.personName}</span>
+                            {(d.kind === 'salary' || dStream || dSource) && (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {' '}· {dSource?.name || dStream?.name || 'Salary'}
+                              </span>
+                            )}
+                            {d.delayStatus === 'delayed' && (
+                              <span className="text-[11px] text-amber-600 dark:text-amber-400"> · Delayed</span>
+                            )}
+                          </div>
+                          <span className="font-money shrink-0">{formatMoney(d.remainingBalance, currency)} left</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {isSalaryRepayment && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="tx-repay-bonus-input" className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Bonus on payout (optional)
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="tx-repay-bonus-input"
+                        type="text"
+                        inputMode="decimal"
+                        value={bonusStr}
+                        onChange={(e) => setBonusStr(sanitizeDecimalInput(e.target.value, { maxIntDigits: 10 }))}
+                        placeholder="0"
+                        className="w-28 min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-right text-xs font-money"
+                      />
+                      <span className="text-[11px] text-slate-400 font-money">{walletCurrency}</span>
+                    </div>
+                  </div>
+                  {bonusAmount > 0 && (
+                    <input
+                      type="text"
+                      value={bonusNote}
+                      onChange={(e) => setBonusNote(e.target.value)}
+                      placeholder="Bonus label (optional)"
+                      className="w-full min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                    />
+                  )}
+                </div>
+              )}
+
               <div className="text-xs font-medium text-slate-500">Person</div>
               <div className="flex flex-wrap gap-2">
                 {selectablePeople.map((p) => (
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => setPersonId(p.id)}
+                    onClick={() => {
+                      setPersonId(p.id);
+                      if (type === 'lent_repayment') {
+                        const match = openTheyOweDebts.find((d) => d.personId === p.id);
+                        setDebtId(match?.id || '');
+                      }
+                    }}
                     className={`min-h-[38px] px-3 rounded-lg text-xs font-medium border ${
                       personId === p.id
                         ? 'border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] dark:text-emerald-400'
@@ -1031,17 +1330,49 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
               <label className="block text-[11px] text-slate-500 mb-1">
                 {type === 'transfer' ? 'From wallet' : 'Wallet'}
               </label>
-              <select
-                value={accountId}
-                onChange={(e) => setAccountId(e.target.value)}
-                className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
-              >
-                {selectableAccounts.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name} ({formatMoney(a.currentBalance, a.currency || currency, { compact: true })})
-                  </option>
-                ))}
-              </select>
+              {selectableAccounts.length === 0 ? (
+                <button
+                  type="button"
+                  disabled={creatingWallet || !user}
+                  onClick={async () => {
+                    if (!user || creatingWallet) return;
+                    setCreatingWallet(true);
+                    try {
+                      const created = await createOrUpdateAccount(user.uid, {
+                        name: 'Cash',
+                        type: 'cash',
+                        currency,
+                        openingBalance: 0,
+                      });
+                      setAccountId(created.id);
+                      pushToast({ message: 'Created Cash wallet', tone: 'success' });
+                    } catch (err) {
+                      pushToast({
+                        message: err instanceof Error ? err.message : 'Could not create wallet',
+                        tone: 'error',
+                      });
+                    } finally {
+                      setCreatingWallet(false);
+                    }
+                  }}
+                  className="w-full min-h-[42px] rounded-xl border border-dashed border-[#0D7A5F] text-[#0D7A5F] dark:text-emerald-400 px-2.5 text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                >
+                  {creatingWallet ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                  {creatingWallet ? 'Creating...' : 'Create Cash wallet'}
+                </button>
+              ) : (
+                <select
+                  value={accountId}
+                  onChange={(e) => setAccountId(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2.5 text-xs"
+                >
+                  {selectableAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({formatMoney(a.currentBalance, a.currency || currency, { compact: true })})
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
             {type === 'transfer' ? (
               <div>

@@ -6,13 +6,25 @@ export type ThemePreference = 'system' | 'light' | 'dark';
 
 export interface AddSheetPreset {
   type?: TransactionType;
+  accountId?: string;
+  toAccountId?: string;
   budgetItemId?: string;
+  freeCategory?: string;
   personId?: string;
+  debtId?: string;
   businessId?: string;
+  businessDrawKind?: 'income' | 'loan';
   taskId?: string;
   savingsGoalId?: string;
+  incomeStreamId?: string;
+  incomeSourceId?: string;
+  amount?: number;
+  chargeAmount?: number;
+  bonusAmount?: number;
+  bonusNote?: string;
   note?: string;
   repeat?: boolean;
+  initialStep?: 1 | 2 | 3;
 }
 
 export interface ToastItem {
@@ -33,6 +45,7 @@ interface UiState {
   editingTransaction: Transaction | null;
   openAddSheet: (preset?: AddSheetPreset) => void;
   openEditTransaction: (tx: Transaction) => void;
+  openDuplicateTransaction: (tx: Transaction) => void;
   closeAddSheet: () => void;
   toasts: ToastItem[];
   pushToast: (toast: Omit<ToastItem, 'id'>) => void;
@@ -67,6 +80,32 @@ export const useUiStore = create<UiState>((set) => ({
   editingTransaction: null,
   openAddSheet: (preset) => set({ addSheetOpen: true, addSheetPreset: preset ?? null, editingTransaction: null }),
   openEditTransaction: (tx) => set({ addSheetOpen: true, addSheetPreset: null, editingTransaction: tx }),
+  openDuplicateTransaction: (tx) =>
+    set({
+      addSheetOpen: true,
+      editingTransaction: null,
+      addSheetPreset: {
+        type: tx.type,
+        accountId: tx.accountId,
+        toAccountId: tx.toAccountId,
+        budgetItemId: tx.budgetItemId,
+        freeCategory: tx.freeCategory,
+        personId: tx.personId,
+        debtId: tx.debtId,
+        businessId: tx.businessId,
+        businessDrawKind: tx.businessDrawKind,
+        taskId: tx.taskId,
+        savingsGoalId: tx.savingsGoalId,
+        incomeStreamId: tx.incomeStreamId,
+        incomeSourceId: tx.incomeSourceId,
+        amount: tx.amount,
+        chargeAmount: tx.chargeAmount,
+        bonusAmount: tx.bonusAmount,
+        bonusNote: tx.bonusNote,
+        note: tx.note,
+        initialStep: 3,
+      },
+    }),
   closeAddSheet: () => set({ addSheetOpen: false, addSheetPreset: null, editingTransaction: null }),
   toasts: [],
   pushToast: (toast) => {

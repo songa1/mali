@@ -362,7 +362,7 @@ export function buildNextMonthBudgetDraft(params: {
 
   // 2. Rule A Carry-over: every open debt/receivable with remainingBalance > 0
   for (const debt of openDebts) {
-    if (debt.remainingBalance <= 0 || debt.status === 'settled') continue;
+    if (debt.remainingBalance <= 0 || debt.status !== 'open') continue;
     draft.push({
       id: `bi_${toMonth}_debt_${debt.id}`,
       ownerId,
@@ -405,6 +405,142 @@ export function advanceDueDate(currentDateStr: string, frequency: IncomeFrequenc
       break;
   }
   return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Advances a due date by `periods` intervals (for multi-month advance salary payments).
+ */
+export function advanceDueDateByPeriods(
+  currentDateStr: string,
+  frequency: IncomeFrequency,
+  periods = 1,
+): string | null {
+  if (frequency === 'one_off') return null;
+  const count = Math.max(1, Math.min(24, Math.trunc(periods)));
+  let cursor: string | null = currentDateStr;
+  for (let i = 0; i < count; i++) {
+    if (!cursor) return null;
+    cursor = advanceDueDate(cursor, frequency);
+  }
+  return cursor;
+}
+
+/**
+ * Generates an ordered array of YYYY-MM month keys starting at `startMonth` for `monthsCount` months.
+ */
+export function computeCoveredMonths(startMonth: string, monthsCount = 1): string[] {
+  const count = Math.max(1, Math.min(24, Math.trunc(monthsCount)));
+  const months: string[] = [];
+  for (let i = 0; i < count; i++) {
+    months.push(shiftMonth(startMonth, i));
+  }
+  return months;
+}
+
+/**
+ * Splits a transaction's total cash amount into base vs bonus (preserving up to 2 decimals without rounding up).
+ */
+export function getTransactionBaseAndBonus(
+  tx: Pick<Transaction, 'amount' | 'bonusAmount'>,
+): { base: number; bonus: number; total: number } {
+  const total = Math.max(0, truncateTo2Decimals(tx.amount));
+  const rawBonus = Math.max(0, truncateTo2Decimals(tx.bonusAmount ?? 0));
+  const bonus = Math.min(total, rawBonus);
+  const base = Math.max(0, truncateTo2Decimals(total - bonus));
+  return { base, bonus, total };
+}
+
+/**
+ * Returns true if the transaction represents earned income (direct income, non-loan business draw,
+ * or repayment of an unpaid salary receivable connected to an income stream/source).
+ */
+export function isEarnedIncomeTransaction(
+  tx: Pick<Transaction, 'type' | 'businessDrawKind' | 'incomeStreamId' | 'incomeSourceId'>,
+): boolean {
+  if (tx.type === 'income') return true;
+  if (tx.type === 'business_draw' && tx.businessDrawKind !== 'loan') return true;
+  if (tx.type === 'lent_repayment' && Boolean(tx.incomeStreamId || tx.incomeSourceId)) return true;
+  return false;
+}
+
+/**
+ * Computes monthly income summary including base vs bonus and multi-month advance allocations.
+ */
+export function computeMonthIncomeBreakdown(
+  month: string,
+  transactions: Transaction[],
+  filter?: { streamId?: string; sourceId?: string },
+): {
+  cashReceived: number;
+  baseReceived: number;
+  bonusReceived: number;
+  recognizedForMonth: number;
+  advanceCarriedIn: number;
+  advanceCarriedOut: number;
+} {
+  let cashReceived = 0;
+  let baseReceived = 0;
+  let bonusReceived = 0;
+  let recognizedForMonth = 0;
+  let advanceCarriedIn = 0;
+  let advanceCarriedOut = 0;
+
+  for (const tx of transactions) {
+    if (!isEarnedIncomeTransaction(tx)) continue;
+    if (filter?.streamId && tx.incomeStreamId !== filter.streamId) continue;
+    if (filter?.sourceId && tx.incomeSourceId !== filter.sourceId) continue;
+
+    const { base, bonus, total } = getTransactionBaseAndBonus(tx);
+    const covered =
+      tx.coveredMonths && tx.coveredMonths.length > 0
+        ? tx.coveredMonths
+        : tx.advanceMonths && tx.advanceMonths > 1
+          ? computeCoveredMonths(tx.month, tx.advanceMonths)
+          : [tx.month];
+
+    if (tx.month === month) {
+      cashReceived = truncateTo2Decimals(cashReceived + total);
+      baseReceived = truncateTo2Decimals(baseReceived + base);
+      bonusReceived = truncateTo2Decimals(bonusReceived + bonus);
+    }
+
+    if (covered.length <= 1) {
+      if (tx.month === month) {
+        recognizedForMonth = truncateTo2Decimals(recognizedForMonth + total);
+      }
+      continue;
+    }
+
+    if (covered.includes(month)) {
+      const perMonthShare = truncateTo2Decimals(base / covered.length);
+      const isFirstMonth = covered[0] === month;
+      const monthBaseShare = isFirstMonth
+        ? truncateTo2Decimals(base - perMonthShare * (covered.length - 1))
+        : perMonthShare;
+      const monthBonus = tx.month === month ? bonus : 0;
+      const monthRecognized = truncateTo2Decimals(monthBaseShare + monthBonus);
+      recognizedForMonth = truncateTo2Decimals(recognizedForMonth + monthRecognized);
+
+      if (tx.month !== month) {
+        advanceCarriedIn = truncateTo2Decimals(advanceCarriedIn + monthBaseShare);
+      } else {
+        advanceCarriedOut = truncateTo2Decimals(advanceCarriedOut + Math.max(0, base - monthBaseShare));
+      }
+    } else if (tx.month === month) {
+      // Receipt month wasn't in coveredMonths; bonus still recognized in receipt month
+      recognizedForMonth = truncateTo2Decimals(recognizedForMonth + bonus);
+      advanceCarriedOut = truncateTo2Decimals(advanceCarriedOut + base);
+    }
+  }
+
+  return {
+    cashReceived,
+    baseReceived,
+    bonusReceived,
+    recognizedForMonth,
+    advanceCarriedIn,
+    advanceCarriedOut,
+  };
 }
 
 /**
@@ -831,3 +967,276 @@ export function isSavingsTransaction(
   }
   return false;
 }
+
+export type SpendingCategoryKey =
+  | 'necessities'
+  | 'purchases'
+  | 'savings'
+  | 'investments'
+  | 'debts'
+  | 'receivables'
+  | 'charges'
+  | 'other';
+
+export const SPENDING_CATEGORY_ORDER: SpendingCategoryKey[] = [
+  'necessities',
+  'purchases',
+  'savings',
+  'investments',
+  'debts',
+  'receivables',
+  'charges',
+  'other',
+];
+
+const KNOWN_BUDGET_CATEGORIES = new Set<SpendingCategoryKey>([
+  'necessities',
+  'purchases',
+  'savings',
+  'investments',
+  'debts',
+  'receivables',
+]);
+
+export interface MonthlyCategoryTrendPoint {
+  monthKey: string;
+  month: string;
+  fullMonth: string;
+  total: number;
+  necessities: number;
+  purchases: number;
+  savings: number;
+  investments: number;
+  debts: number;
+  receivables: number;
+  charges: number;
+  other: number;
+}
+
+export function classifySpendCategory(
+  tx: Pick<Transaction, 'type' | 'budgetItemId' | 'savingsGoalId' | 'freeCategory' | 'isCharge'>,
+  budgetItemsLookup:
+    | ReadonlyMap<string, Pick<BudgetItem, 'id' | 'category'>>
+    | Array<Pick<BudgetItem, 'id' | 'category'>>,
+): SpendingCategoryKey {
+  if (isChargeTransaction(tx)) return 'charges';
+
+  const bi = tx.budgetItemId
+    ? budgetItemsLookup instanceof Map
+      ? budgetItemsLookup.get(tx.budgetItemId)
+      : (budgetItemsLookup as Array<Pick<BudgetItem, 'id' | 'category'>>).find((b) => b.id === tx.budgetItemId)
+    : undefined;
+
+  if (tx.savingsGoalId || tx.freeCategory?.toLowerCase() === 'savings' || bi?.category === 'savings') {
+    return 'savings';
+  }
+  if (bi) {
+    return bi.category;
+  }
+  if (tx.type === 'business_investment') {
+    return 'investments';
+  }
+  const free = tx.freeCategory?.toLowerCase() as SpendingCategoryKey | undefined;
+  if (free && KNOWN_BUDGET_CATEGORIES.has(free)) {
+    return free;
+  }
+  return 'other';
+}
+
+function formatShortMonthOnly(monthKey: string): string {
+  const [y, m] = monthKey.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1, 1));
+  return d.toLocaleDateString('en-US', { month: 'short', timeZone: 'UTC' });
+}
+
+export function computeMonthlyCategorySpendingTrends(
+  months: string[],
+  transactions: Transaction[],
+  budgetItemsLookup:
+    | ReadonlyMap<string, Pick<BudgetItem, 'id' | 'category'>>
+    | Array<Pick<BudgetItem, 'id' | 'category'>>,
+  options?: { shortMonthLabel?: boolean },
+): {
+  points: MonthlyCategoryTrendPoint[];
+  activeCategories: SpendingCategoryKey[];
+  categoryTotals: Record<SpendingCategoryKey, number>;
+  grandTotal: number;
+} {
+  const pointByMonth = new Map<string, MonthlyCategoryTrendPoint>();
+  const categoryTotals: Record<SpendingCategoryKey, number> = {
+    necessities: 0,
+    purchases: 0,
+    savings: 0,
+    investments: 0,
+    debts: 0,
+    receivables: 0,
+    charges: 0,
+    other: 0,
+  };
+
+  for (const monthKey of months) {
+    const fullMonth = formatMonthLabel(monthKey);
+    pointByMonth.set(monthKey, {
+      monthKey,
+      month: options?.shortMonthLabel ? formatShortMonthOnly(monthKey) : fullMonth,
+      fullMonth,
+      total: 0,
+      necessities: 0,
+      purchases: 0,
+      savings: 0,
+      investments: 0,
+      debts: 0,
+      receivables: 0,
+      charges: 0,
+      other: 0,
+    });
+  }
+
+  let grandTotal = 0;
+
+  for (const tx of transactions) {
+    if (tx.type !== 'expense' && tx.type !== 'business_investment') continue;
+    const pt = pointByMonth.get(tx.month);
+    if (!pt) continue;
+
+    const cat = classifySpendCategory(tx, budgetItemsLookup);
+    const amt = Math.max(0, truncateTo2Decimals(tx.amount));
+    if (amt <= 0) continue;
+
+    pt[cat] = truncateTo2Decimals(pt[cat] + amt);
+    pt.total = truncateTo2Decimals(pt.total + amt);
+    categoryTotals[cat] = truncateTo2Decimals(categoryTotals[cat] + amt);
+    grandTotal = truncateTo2Decimals(grandTotal + amt);
+  }
+
+  const points = months.map((m) => pointByMonth.get(m)!);
+  const activeCategories = SPENDING_CATEGORY_ORDER.filter((cat) => categoryTotals[cat] > 0);
+
+  return {
+    points,
+    activeCategories,
+    categoryTotals,
+    grandTotal,
+  };
+}
+
+export function computeAccountReconciliation(
+  account: Pick<Account, 'id' | 'openingBalance' | 'currentBalance'>,
+  transactions: Transaction[],
+): {
+  openingBalance: number;
+  currentBalance: number;
+  ledgerNetChange: number;
+  expectedBalance: number;
+  drift: number;
+  isBalanced: boolean;
+  txCount: number;
+} {
+  const summary = computeAccountSummary(account, transactions);
+  const ledgerNetChange = truncateTo2Decimals(summary.totalIn - summary.totalOut);
+  const expectedBalance = truncateTo2Decimals(summary.openingBalance + ledgerNetChange);
+  const drift = truncateTo2Decimals(summary.currentBalance - expectedBalance);
+  return {
+    openingBalance: summary.openingBalance,
+    currentBalance: summary.currentBalance,
+    ledgerNetChange,
+    expectedBalance,
+    drift,
+    isBalanced: Math.abs(drift) < 0.01,
+    txCount: summary.txCount,
+  };
+}
+
+/**
+ * Converts an amount from `fromCurrency` to `toCurrency` using a map of
+ * rates expressing how many `toCurrency` units equal 1 unit of each currency.
+ * Truncates to 2 decimals without rounding up.
+ */
+export function convertAmountWithFx(
+  amount: number,
+  fromCurrency: CurrencyCode,
+  toCurrency: CurrencyCode,
+  ratesToTarget: Partial<Record<CurrencyCode, number>>,
+): { converted: number; usedRate: number; missingRate: boolean } {
+  const cleanAmount = truncateTo2Decimals(amount);
+  if (fromCurrency === toCurrency) {
+    return { converted: cleanAmount, usedRate: 1, missingRate: false };
+  }
+  const rate = ratesToTarget[fromCurrency];
+  if (!rate || !Number.isFinite(rate) || rate <= 0) {
+    return { converted: cleanAmount, usedRate: 1, missingRate: true };
+  }
+  return {
+    converted: truncateTo2Decimals(cleanAmount * rate),
+    usedRate: rate,
+    missingRate: false,
+  };
+}
+
+export function computeConsolidatedNetSummary(
+  accounts: Array<Pick<Account, 'currentBalance' | 'currency' | 'archived'>>,
+  debts: Array<Pick<Debt, 'direction' | 'status' | 'remainingBalance'>>,
+  primaryCurrency: CurrencyCode,
+  ratesToPrimary: Partial<Record<CurrencyCode, number>>,
+): {
+  accountsTotal: number;
+  positiveAccountsTotal: number;
+  negativeAccountsTotal: number;
+  totalIOwe: number;
+  totalTheyOwe: number;
+  debtNet: number;
+  netAfterDebts: number;
+  netPosition: number;
+  missingCurrencies: CurrencyCode[];
+} {
+  let accountsTotal = 0;
+  let positiveAccountsTotal = 0;
+  let negativeAccountsTotal = 0;
+  const missingSet = new Set<CurrencyCode>();
+
+  for (const a of accounts) {
+    if (a.archived) continue;
+    const accCur = a.currency || primaryCurrency;
+    const { converted, missingRate } = convertAmountWithFx(
+      a.currentBalance,
+      accCur,
+      primaryCurrency,
+      ratesToPrimary,
+    );
+    if (missingRate) missingSet.add(accCur);
+    accountsTotal += converted;
+    if (converted >= 0) positiveAccountsTotal += converted;
+    else negativeAccountsTotal += converted;
+  }
+
+  let totalIOwe = 0;
+  let totalTheyOwe = 0;
+  for (const d of debts) {
+    if (d.status !== 'open' || d.remainingBalance <= 0) continue;
+    if (d.direction === 'iOwe') totalIOwe += d.remainingBalance;
+    else totalTheyOwe += d.remainingBalance;
+  }
+
+  accountsTotal = truncateTo2Decimals(accountsTotal);
+  positiveAccountsTotal = truncateTo2Decimals(positiveAccountsTotal);
+  negativeAccountsTotal = truncateTo2Decimals(negativeAccountsTotal);
+  totalIOwe = truncateTo2Decimals(totalIOwe);
+  totalTheyOwe = truncateTo2Decimals(totalTheyOwe);
+  const debtNet = truncateTo2Decimals(totalTheyOwe - totalIOwe);
+  const netAfterDebts = truncateTo2Decimals(accountsTotal - totalIOwe);
+  const netPosition = truncateTo2Decimals(accountsTotal - totalIOwe + totalTheyOwe);
+
+  return {
+    accountsTotal,
+    positiveAccountsTotal,
+    negativeAccountsTotal,
+    totalIOwe,
+    totalTheyOwe,
+    debtNet,
+    netAfterDebts,
+    netPosition,
+    missingCurrencies: Array.from(missingSet),
+  };
+}
+
+

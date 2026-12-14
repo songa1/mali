@@ -1,8 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Archive, ArchiveRestore, ArrowLeft, Loader2, Pencil, Repeat, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  CheckCircle2,
+  Copy,
+  Loader2,
+  Pencil,
+  Repeat,
+  Trash2,
+} from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import {
+  computeAccountReconciliation,
   computeAccountSummary,
   formatMoney,
   formatMonthLabel,
@@ -27,9 +39,19 @@ const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
 export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user, profile, accounts, transactions, recurringTransactions } = data;
+  const {
+    user,
+    profile,
+    accounts,
+    transactions,
+    hasMoreTransactions,
+    loadingOlderTransactions,
+    loadOlderTransactions,
+    recurringTransactions,
+  } = data;
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
+  const openDuplicateTransaction = useUiStore((s) => s.openDuplicateTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
 
@@ -41,10 +63,15 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
   const [editCurrency, setEditCurrency] = useState<CurrencyCode>(currency);
   const [editOpening, setEditOpening] = useState('');
   const [editCurrent, setEditCurrent] = useState('');
-  const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | null>(null);
+  const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | 'reconcile' | null>(null);
 
   const summary = useMemo(
     () => (account ? computeAccountSummary(account, transactions) : null),
+    [account, transactions],
+  );
+
+  const reconciliation = useMemo(
+    () => (account ? computeAccountReconciliation(account, transactions) : null),
     [account, transactions],
   );
 
@@ -195,21 +222,21 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
       <div className="grid grid-cols-3 gap-2">
         <button
           type="button"
-          onClick={() => openAddSheet({ type: 'expense' })}
+          onClick={() => openAddSheet({ type: 'expense', accountId: account.id })}
           className="min-h-[42px] px-3 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold"
         >
           + Expense
         </button>
         <button
           type="button"
-          onClick={() => openAddSheet({ type: 'income' })}
+          onClick={() => openAddSheet({ type: 'income', accountId: account.id })}
           className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-semibold"
         >
           + Income
         </button>
         <button
           type="button"
-          onClick={() => openAddSheet({ type: 'transfer' })}
+          onClick={() => openAddSheet({ type: 'transfer', accountId: account.id })}
           className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-xs font-semibold"
         >
           Transfer
@@ -271,6 +298,116 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
         </div>
       </div>
 
+      {/* Wallet Balance Reconciliation Check */}
+      {reconciliation && (
+        <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {reconciliation.isBalanced ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              )}
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Balance reconciliation
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {reconciliation.isBalanced
+                    ? `Wallet matches opening + ${reconciliation.txCount} ledger entries.`
+                    : `Recorded balance differs from opening + ledger by ${formatMoney(reconciliation.drift, walletCurrency, { withSymbol: true, signed: true })}.`}
+                </p>
+              </div>
+            </div>
+            {hasMoreTransactions && (
+              <button
+                type="button"
+                disabled={loadingOlderTransactions}
+                onClick={() => void loadOlderTransactions()}
+                className="text-xs font-medium text-[#0D7A5F] dark:text-emerald-400 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                {loadingOlderTransactions && <Loader2 className="w-3 h-3 animate-spin" />}
+                {loadingOlderTransactions ? 'Loading...' : 'Include older entries'}
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+            <div>
+              <div className="text-slate-500">Expected from ledger</div>
+              <div className="font-money font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatMoney(reconciliation.expectedBalance, walletCurrency, { withSymbol: true })}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Wallet current</div>
+              <div className="font-money font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatMoney(reconciliation.currentBalance, walletCurrency, { withSymbol: true })}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Drift</div>
+              <div
+                className={`font-money font-semibold mt-0.5 ${
+                  reconciliation.isBalanced
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {reconciliation.isBalanced
+                  ? 'Balanced'
+                  : formatMoney(reconciliation.drift, walletCurrency, { withSymbol: true, signed: true })}
+              </div>
+            </div>
+          </div>
+
+          {!reconciliation.isBalanced && user && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={async () => {
+                  setBusyAction('reconcile');
+                  try {
+                    await createOrUpdateAccount(user.uid, {
+                      id: account.id,
+                      name: account.name,
+                      type: account.type,
+                      currency: account.currency,
+                      openingBalance: account.openingBalance,
+                      currentBalance: reconciliation.expectedBalance,
+                    });
+                    pushToast({ message: 'Wallet balance synced to ledger', tone: 'success' });
+                  } finally {
+                    setBusyAction(null);
+                  }
+                }}
+                className="min-h-[38px] px-3.5 rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {busyAction === 'reconcile' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {busyAction === 'reconcile' ? 'Syncing...' : 'Sync balance to ledger'}
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() =>
+                  openAddSheet({
+                    type: reconciliation.drift > 0 ? 'income' : 'expense',
+                    accountId: account.id,
+                    amount: Math.abs(reconciliation.drift),
+                    note: 'Balance reconciliation adjustment',
+                    initialStep: 3,
+                  })
+                }
+                className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Log missing entry
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Monthly Cashflow Chart */}
       {timeline.length > 0 && (
         <section className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 p-5">
@@ -319,27 +456,43 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
                 const delta = getAccountDeltas(tx)[account.id] ?? 0;
                 const isDebtBorrow = tx.type === 'debt_borrowed' || (tx.type === 'business_draw' && tx.businessDrawKind === 'loan');
                 return (
-                  <button
+                  <div
                     key={tx.id}
-                    type="button"
-                    onClick={() => openEditTransaction(tx)}
-                    className="w-full text-left flex items-center justify-between gap-2 py-2 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 text-xs transition-colors"
+                    className="flex items-center justify-between gap-2 py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 text-xs transition-colors"
                   >
-                    <span className="text-slate-600 dark:text-slate-400 truncate">
-                      {tx.date} · {tx.note || strings.add.types[tx.type]}
-                    </span>
-                    <span
-                      className={`font-money font-semibold shrink-0 ${
-                        isDebtBorrow
-                          ? 'text-amber-700 dark:text-amber-400'
-                          : delta > 0
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-red-600 dark:text-red-400'
-                      }`}
+                    <button
+                      type="button"
+                      onClick={() => openEditTransaction(tx)}
+                      className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left py-0.5"
                     >
-                      {formatMoney(delta, walletCurrency, { signed: true })}
-                    </span>
-                  </button>
+                      <span className="text-slate-600 dark:text-slate-400 truncate">
+                        {tx.date} · {tx.note || strings.add.types[tx.type]}
+                      </span>
+                      <span
+                        className={`font-money font-semibold shrink-0 ${
+                          isDebtBorrow
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : delta > 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {formatMoney(delta, walletCurrency, { signed: true })}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        openDuplicateTransaction(tx);
+                        pushToast({ message: 'Copied entry details for today', tone: 'neutral' });
+                      }}
+                      aria-label="Duplicate entry"
+                      title="Duplicate entry"
+                      className="min-h-[30px] min-w-[30px] flex items-center justify-center rounded-md text-slate-400 hover:text-[#0D7A5F] hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 );
               })}
             </div>
