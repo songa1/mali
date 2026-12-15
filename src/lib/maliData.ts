@@ -303,13 +303,14 @@ export async function createOrUpdateAccount(
   },
 ): Promise<Account> {
   const id = input.id || makeId('acc');
+  const resolvedCurrency: CurrencyCode = input.currency || 'RWF';
   const parsed = AccountSchema.parse(
     stripUndefined({
       id,
       ownerId: uid,
       name: input.name.trim().slice(0, 60),
       type: input.type,
-      currency: input.currency || undefined,
+      currency: resolvedCurrency,
       openingBalance: truncateTo2Decimals(input.openingBalance),
       currentBalance: truncateTo2Decimals(input.currentBalance ?? input.openingBalance),
       archived: input.archived,
@@ -323,7 +324,7 @@ export async function createOrUpdateAccount(
       await updateDoc(ref, {
         name: parsed.name,
         type: parsed.type,
-        currency: parsed.currency !== undefined ? parsed.currency : deleteField(),
+        currency: resolvedCurrency,
         openingBalance: parsed.openingBalance,
         currentBalance: parsed.currentBalance,
         ...(parsed.archived !== undefined ? { archived: parsed.archived } : {}),
@@ -334,9 +335,9 @@ export async function createOrUpdateAccount(
         entityId: id,
         action: 'edited',
         title: parsed.name,
-        summary: `Edited wallet ${parsed.name}${parsed.currency ? ` (${parsed.currency})` : ''}`,
-        before: prev ? `${prev.name} (${prev.type}${prev.currency ? ` · ${prev.currency}` : ''}) · bal ${prev.currentBalance}` : undefined,
-        after: `${parsed.name} (${parsed.type}${parsed.currency ? ` · ${parsed.currency}` : ''}) · bal ${parsed.currentBalance}`,
+        summary: `Edited wallet ${parsed.name} (${resolvedCurrency})`,
+        before: prev ? `${prev.name} (${prev.type} · ${prev.currency || 'RWF'}) · bal ${prev.currentBalance}` : undefined,
+        after: `${parsed.name} (${parsed.type} · ${resolvedCurrency}) · bal ${parsed.currentBalance}`,
       });
     } else {
       await setDoc(ref, {
@@ -771,8 +772,8 @@ export async function saveIncomeSource(
       await updateDoc(ref, {
         streamId: parsed.streamId,
         name: parsed.name,
-        ...(parsed.businessId ? { businessId: parsed.businessId } : {}),
-        ...(parsed.expectedAmount !== undefined ? { expectedAmount: parsed.expectedAmount } : {}),
+        businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
+        expectedAmount: parsed.expectedAmount !== undefined ? parsed.expectedAmount : deleteField(),
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -781,6 +782,33 @@ export async function saveIncomeSource(
     return parsed;
   } catch (err) {
     handleFirestoreError(err, input.id ? OperationType.UPDATE : OperationType.CREATE, `users/${uid}/incomeSources/${id}`);
+  }
+}
+
+export async function deleteIncomeSource(uid: string, id: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'incomeSources', id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/incomeSources/${id}`);
+  }
+}
+
+export async function deleteIncomeStream(uid: string, id: string): Promise<void> {
+  try {
+    const sourcesSnap = await getDocs(
+      query(collection(db, 'users', uid, 'incomeSources'), where('ownerId', '==', uid), limit(300)),
+    );
+    const batch = writeBatch(db);
+    for (const sDoc of sourcesSnap.docs) {
+      const s = sDoc.data() as IncomeSource;
+      if (s.streamId === id) {
+        batch.delete(sDoc.ref);
+      }
+    }
+    batch.delete(doc(db, 'users', uid, 'incomeStreams', id));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}/incomeStreams/${id}`);
   }
 }
 
@@ -1237,6 +1265,7 @@ export async function recordTransaction(
   let budgetTitle: string | undefined;
   let overspentBy = 0;
   let budgetPct = 0;
+  let resolvedTxCurrency: CurrencyCode = input.currency || 'RWF';
 
   try {
     await runTransaction(db, async (trx) => {
@@ -1455,8 +1484,10 @@ export async function recordTransaction(
       }
 
       // 5. Write transaction doc (+ linked charge expense doc if present)
+      resolvedTxCurrency = accData.currency || input.currency || 'RWF';
       const finalTxDoc = stripUndefined({
         ...txParsed,
+        currency: resolvedTxCurrency,
         savingsGoalId: resolvedGoalId || txParsed.savingsGoalId || undefined,
       });
       trx.set(doc(db, 'users', uid, 'transactions', txId), {
@@ -1467,6 +1498,7 @@ export async function recordTransaction(
       if (chargeTxParsed) {
         trx.set(doc(db, 'users', uid, 'transactions', chargeTxParsed.id), {
           ...chargeTxParsed,
+          currency: resolvedTxCurrency,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -1475,14 +1507,14 @@ export async function recordTransaction(
 
     // Overspend / near-limit alert (at most once per item per day via deterministic ID)
     const prefs = input.notificationPrefs;
-    const currency = input.currency || 'RWF';
+    const ledgerCurrency: CurrencyCode = 'RWF';
     if (budgetTitle && overspentBy > 0 && (prefs?.overspend ?? true)) {
       const dedupeId = `overspend_${txParsed.budgetItemId}_${date}`;
       await createNotification(uid, {
         id: dedupeId,
         type: 'overspend',
         title: `${budgetTitle} over budget`,
-        body: `Over by ${formatMoney(overspentBy, currency, { withSymbol: true })} this month.`,
+        body: `Over by ${formatMoney(overspentBy, ledgerCurrency, { withSymbol: true })} this month.`,
         actionRoute: '/budget',
         dedupeKey: dedupeId,
       });
@@ -1492,15 +1524,15 @@ export async function recordTransaction(
         id: dedupeId,
         type: 'near_limit',
         title: `${budgetTitle} at ${budgetPct}%`,
-        body: `${formatMoney(budgetRemaining ?? 0, currency, { withSymbol: true })} left for the month.`,
+        body: `${formatMoney(budgetRemaining ?? 0, ledgerCurrency, { withSymbol: true })} left for the month.`,
         actionRoute: '/budget',
         dedupeKey: dedupeId,
       });
     }
 
     return {
-      transaction: txParsed,
-      chargeTransaction: chargeTxParsed,
+      transaction: { ...txParsed, currency: resolvedTxCurrency },
+      chargeTransaction: chargeTxParsed ? { ...chargeTxParsed, currency: resolvedTxCurrency } : undefined,
       budgetRemaining,
       budgetTitle,
       overspentBy,
@@ -1651,6 +1683,7 @@ export async function updateTransaction(
   let budgetRemaining: number | undefined;
   let budgetTitle: string | undefined;
   let overspentBy = 0;
+  let resolvedTxCurrency: CurrencyCode = input.currency || oldTx.currency || 'RWF';
 
   try {
     await runTransaction(db, async (trx) => {
@@ -2036,11 +2069,15 @@ export async function updateTransaction(
         txParsed.savingsGoalId = newGoalId;
       }
 
+      const newAccData = accSnaps.get(txParsed.accountId)?.data() as Account | undefined;
+      resolvedTxCurrency = newAccData?.currency || input.currency || oldTx.currency || 'RWF';
+
       const txUpdatePayload: Record<string, unknown> = {
         month: txParsed.month,
         date: txParsed.date,
         type: txParsed.type,
         amount: txParsed.amount,
+        currency: resolvedTxCurrency,
         accountId: txParsed.accountId,
         updatedAt: serverTimestamp(),
       };
@@ -2061,6 +2098,7 @@ export async function updateTransaction(
             month: nextChargeTx.month,
             date: nextChargeTx.date,
             amount: nextChargeTx.amount,
+            currency: resolvedTxCurrency,
             accountId: nextChargeTx.accountId,
             freeCategory: nextChargeTx.freeCategory || 'charges',
             note: nextChargeTx.note || 'Charges',
@@ -2075,6 +2113,7 @@ export async function updateTransaction(
         } else if (!oldChargeTx && nextChargeTx) {
           trx.set(doc(db, 'users', uid, 'transactions', nextChargeTx.id), {
             ...nextChargeTx,
+            currency: resolvedTxCurrency,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -2101,7 +2140,7 @@ export async function updateTransaction(
     });
 
     return {
-      transaction: txParsed,
+      transaction: { ...txParsed, currency: resolvedTxCurrency },
       budgetRemaining,
       budgetTitle,
       overspentBy,
@@ -3606,6 +3645,7 @@ export async function executeRecurringTransaction(
   await ensureMonthContainer(uid, month);
 
   let posted = false;
+  let notifiedCurrency: CurrencyCode = options?.currency || 'RWF';
   try {
     await runTransaction(db, async (trx) => {
       const recRef = doc(db, 'users', uid, 'recurringTransactions', rec.id);
@@ -3742,8 +3782,11 @@ export async function executeRecurringTransaction(
         });
       }
 
+      const recCurrency: CurrencyCode = accData.currency || options?.currency || 'RWF';
+      notifiedCurrency = recCurrency;
       const finalRecTx = stripUndefined({
         ...txParsed,
+        currency: recCurrency,
         savingsGoalId: resolvedGoalId || txParsed.savingsGoalId || undefined,
       });
       trx.set(txRef, {
@@ -3754,6 +3797,7 @@ export async function executeRecurringTransaction(
       if (chargeTxParsed) {
         trx.set(doc(db, 'users', uid, 'transactions', chargeTxParsed.id), {
           ...chargeTxParsed,
+          currency: recCurrency,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -3767,12 +3811,11 @@ export async function executeRecurringTransaction(
     });
 
     if (posted && options?.notify) {
-      const currency = options.currency || 'RWF';
       await createNotification(uid, {
         id: `notif_${txId}`.slice(0, 128),
         type: 'system',
         title: `Scheduled: ${rec.title}`,
-        body: `Posted ${formatMoney(rec.amount, currency, { withSymbol: true })} for ${dueDate}.`,
+        body: `Posted ${formatMoney(rec.amount, notifiedCurrency, { withSymbol: true })} for ${dueDate}.`,
         actionRoute: '/',
         dedupeKey: `notif_${txId}`.slice(0, 160),
       });
@@ -3887,9 +3930,9 @@ export async function loadDemoData(uid: string): Promise<void> {
 
   // Accounts
   const accounts = [
-    { id: 'acc_momo', name: 'Mobile Money', type: 'mobile_money', openingBalance: 85000, currentBalance: 85000 },
-    { id: 'acc_equity', name: 'Equity Bank', type: 'bank', openingBalance: 240000, currentBalance: 240000 },
-    { id: 'acc_cash', name: 'Cash', type: 'cash', openingBalance: 25000, currentBalance: 25000 },
+    { id: 'acc_momo', name: 'Mobile Money', type: 'mobile_money', currency: 'RWF', openingBalance: 85000, currentBalance: 85000 },
+    { id: 'acc_equity', name: 'Equity Bank', type: 'bank', currency: 'RWF', openingBalance: 240000, currentBalance: 240000 },
+    { id: 'acc_cash', name: 'Cash', type: 'cash', currency: 'RWF', openingBalance: 25000, currentBalance: 25000 },
   ] as const;
 
   for (const a of accounts) {
@@ -4089,16 +4132,16 @@ export async function loadDemoData(uid: string): Promise<void> {
 
   // Transactions including 4 transactions grouped into "Kigali Coffee Event"
   const demoTxs = [
-    { id: 'tx_d1', month: prevMonth1, date: `${prevMonth1}-15`, type: 'income', amount: 350000, accountId: 'acc_equity', incomeStreamId: 'str_salary', incomeSourceId: 'src_comp_a', note: 'Salary' },
-    { id: 'tx_d2', month: prevMonth1, date: `${prevMonth1}-18`, type: 'debt_payment', amount: 10000, accountId: 'acc_momo', personId: 'per_mom', debtId: 'debt_mom', note: 'Paid Mom 10k' },
-    { id: 'tx_d3', month: nowMonth, date: `${nowMonth}-02`, type: 'expense', amount: 50000, accountId: 'acc_equity', budgetItemId: 'bi_rent', note: 'Monthly rent' },
-    { id: 'tx_d4', month: nowMonth, date: `${nowMonth}-03`, type: 'business_investment', amount: 50000, accountId: 'acc_equity', budgetItemId: 'bi_inv_roast', businessId: 'biz_roast', note: 'Roaster maintenance' },
-    { id: 'tx_d5', month: nowMonth, date: `${nowMonth}-05`, type: 'business_draw', amount: 20000, accountId: 'acc_momo', businessId: 'biz_roast', businessDrawKind: 'loan', debtId: 'debt_biz_loan', note: 'Short-term draw loan' },
-    { id: 'tx_d6', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 1500, accountId: 'acc_cash', budgetItemId: 'bi_trans', groupId: 'grp_event', taskId: 'tsk_event', note: 'Moto to event' },
-    { id: 'tx_d7', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 1500, accountId: 'acc_cash', budgetItemId: 'bi_trans', groupId: 'grp_event', taskId: 'tsk_event', note: 'Moto back' },
-    { id: 'tx_d8', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 6500, accountId: 'acc_momo', budgetItemId: 'bi_food', groupId: 'grp_event', taskId: 'tsk_event', note: 'Lunch at event' },
-    { id: 'tx_d9', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 12000, accountId: 'acc_momo', budgetItemId: 'bi_food', groupId: 'grp_event', taskId: 'tsk_event', note: 'Business book' },
-    { id: 'tx_d10', month: nowMonth, date: `${nowMonth}-09`, type: 'income', amount: 250000, accountId: 'acc_equity', incomeStreamId: 'str_salary', incomeSourceId: 'src_comp_a', note: 'Salary advance' },
+    { id: 'tx_d1', month: prevMonth1, date: `${prevMonth1}-15`, type: 'income', amount: 350000, currency: 'RWF', accountId: 'acc_equity', incomeStreamId: 'str_salary', incomeSourceId: 'src_comp_a', note: 'Salary' },
+    { id: 'tx_d2', month: prevMonth1, date: `${prevMonth1}-18`, type: 'debt_payment', amount: 10000, currency: 'RWF', accountId: 'acc_momo', personId: 'per_mom', debtId: 'debt_mom', note: 'Paid Mom 10k' },
+    { id: 'tx_d3', month: nowMonth, date: `${nowMonth}-02`, type: 'expense', amount: 50000, currency: 'RWF', accountId: 'acc_equity', budgetItemId: 'bi_rent', note: 'Monthly rent' },
+    { id: 'tx_d4', month: nowMonth, date: `${nowMonth}-03`, type: 'business_investment', amount: 50000, currency: 'RWF', accountId: 'acc_equity', budgetItemId: 'bi_inv_roast', businessId: 'biz_roast', note: 'Roaster maintenance' },
+    { id: 'tx_d5', month: nowMonth, date: `${nowMonth}-05`, type: 'business_draw', amount: 20000, currency: 'RWF', accountId: 'acc_momo', businessId: 'biz_roast', businessDrawKind: 'loan', debtId: 'debt_biz_loan', note: 'Short-term draw loan' },
+    { id: 'tx_d6', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 1500, currency: 'RWF', accountId: 'acc_cash', budgetItemId: 'bi_trans', groupId: 'grp_event', taskId: 'tsk_event', note: 'Moto to event' },
+    { id: 'tx_d7', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 1500, currency: 'RWF', accountId: 'acc_cash', budgetItemId: 'bi_trans', groupId: 'grp_event', taskId: 'tsk_event', note: 'Moto back' },
+    { id: 'tx_d8', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 6500, currency: 'RWF', accountId: 'acc_momo', budgetItemId: 'bi_food', groupId: 'grp_event', taskId: 'tsk_event', note: 'Lunch at event' },
+    { id: 'tx_d9', month: nowMonth, date: `${nowMonth}-07`, type: 'expense', amount: 12000, currency: 'RWF', accountId: 'acc_momo', budgetItemId: 'bi_food', groupId: 'grp_event', taskId: 'tsk_event', note: 'Business book' },
+    { id: 'tx_d10', month: nowMonth, date: `${nowMonth}-09`, type: 'income', amount: 250000, currency: 'RWF', accountId: 'acc_equity', incomeStreamId: 'str_salary', incomeSourceId: 'src_comp_a', note: 'Salary advance' },
   ];
   for (const tx of demoTxs) {
     batch.set(doc(db, 'users', uid, 'transactions', tx.id), {

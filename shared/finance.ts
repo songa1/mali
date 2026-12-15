@@ -1173,11 +1173,38 @@ export function convertAmountWithFx(
   };
 }
 
+export function convertTransactionAmountsForDisplay<
+  T extends Pick<Transaction, 'amount' | 'bonusAmount' | 'chargeAmount' | 'currency'>,
+>(
+  tx: T,
+  txCurrency: CurrencyCode,
+  targetCurrency: CurrencyCode,
+  ratesToTarget: Partial<Record<CurrencyCode, number>>,
+): T {
+  if (txCurrency === targetCurrency) return tx;
+  const amount = convertAmountWithFx(tx.amount, txCurrency, targetCurrency, ratesToTarget).converted;
+  const bonusAmount =
+    tx.bonusAmount !== undefined
+      ? convertAmountWithFx(tx.bonusAmount, txCurrency, targetCurrency, ratesToTarget).converted
+      : undefined;
+  const chargeAmount =
+    tx.chargeAmount !== undefined
+      ? convertAmountWithFx(tx.chargeAmount, txCurrency, targetCurrency, ratesToTarget).converted
+      : undefined;
+  return {
+    ...tx,
+    amount,
+    ...(bonusAmount !== undefined ? { bonusAmount } : {}),
+    ...(chargeAmount !== undefined ? { chargeAmount } : {}),
+  };
+}
+
 export function computeConsolidatedNetSummary(
   accounts: Array<Pick<Account, 'currentBalance' | 'currency' | 'archived'>>,
   debts: Array<Pick<Debt, 'direction' | 'status' | 'remainingBalance'>>,
   primaryCurrency: CurrencyCode,
   ratesToPrimary: Partial<Record<CurrencyCode, number>>,
+  defaultCurrency: CurrencyCode = 'RWF',
 ): {
   accountsTotal: number;
   positiveAccountsTotal: number;
@@ -1196,7 +1223,7 @@ export function computeConsolidatedNetSummary(
 
   for (const a of accounts) {
     if (a.archived) continue;
-    const accCur = a.currency || primaryCurrency;
+    const accCur = a.currency || defaultCurrency;
     const { converted, missingRate } = convertAmountWithFx(
       a.currentBalance,
       accCur,
@@ -1213,8 +1240,15 @@ export function computeConsolidatedNetSummary(
   let totalTheyOwe = 0;
   for (const d of debts) {
     if (d.status !== 'open' || d.remainingBalance <= 0) continue;
-    if (d.direction === 'iOwe') totalIOwe += d.remainingBalance;
-    else totalTheyOwe += d.remainingBalance;
+    const { converted, missingRate } = convertAmountWithFx(
+      d.remainingBalance,
+      defaultCurrency,
+      primaryCurrency,
+      ratesToPrimary,
+    );
+    if (missingRate) missingSet.add(defaultCurrency);
+    if (d.direction === 'iOwe') totalIOwe += converted;
+    else totalTheyOwe += converted;
   }
 
   accountsTotal = truncateTo2Decimals(accountsTotal);

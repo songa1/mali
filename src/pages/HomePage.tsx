@@ -54,7 +54,7 @@ import {
   markExpectedIncomeNeverComing,
   resolveExpectedIncomeEvent,
 } from '../lib/maliData';
-import { useFxRates } from '../lib/fxRates';
+import { useDisplayFx } from '../lib/fxRates';
 import { useBudgetStore } from '../store/budgetStore';
 import { useUiStore } from '../store/uiStore';
 import { BottomSheet } from '../components/BottomSheet';
@@ -127,21 +127,52 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   const [loadingDemo, setLoadingDemo] = useState(false);
 
   const activeAccounts = useMemo(() => accounts.filter((a) => !a.archived), [accounts]);
-  const netSummary = useMemo(() => computeNetSummary(accounts, debts, currency), [accounts, debts, currency]);
+  const normalizedAccounts = useMemo(
+    () => accounts.map((a) => ({ ...a, currency: (a.currency || 'RWF') as CurrencyCode })),
+    [accounts],
+  );
+  const displayFx = useDisplayFx(currency, accounts, transactions);
+  const fx = displayFx.fx;
+  const fxActive = displayFx.needsFx && fx.consolidated;
+
+  const netSummary = useMemo(() => {
+    const raw = computeNetSummary(normalizedAccounts, debts, currency);
+    if (!displayFx.needsFx) return raw;
+    return {
+      ...raw,
+      totalIOwe: displayFx.convertValue(raw.totalIOwe, 'RWF'),
+      totalTheyOwe: displayFx.convertValue(raw.totalTheyOwe, 'RWF'),
+      debtNet: displayFx.convertValue(raw.debtNet, 'RWF'),
+      netAfterDebts: truncateTo2Decimals(raw.accountsTotal - displayFx.convertValue(raw.totalIOwe, 'RWF')),
+      netPosition: truncateTo2Decimals(
+        raw.accountsTotal - displayFx.convertValue(raw.totalIOwe, 'RWF') + displayFx.convertValue(raw.totalTheyOwe, 'RWF'),
+      ),
+    };
+  }, [normalizedAccounts, debts, currency, displayFx]);
+
   const activeCurrencies = useMemo(
     () =>
       Array.from(
-        new Set(activeAccounts.map((a) => (a.currency || currency) as CurrencyCode)),
-      ),
-    [activeAccounts, currency],
+        new Set<CurrencyCode>([
+          'RWF',
+          ...activeAccounts.map((a) => (a.currency || 'RWF') as CurrencyCode),
+          ...transactions.map((t) => displayFx.getTxCurrency(t)),
+        ]),
+      ).filter((c) => c !== currency),
+    [activeAccounts, transactions, displayFx, currency],
   );
-  const fx = useFxRates(currency, netSummary.hasMultipleCurrencies);
+
   const consolidatedNet = useMemo(
     () =>
-      netSummary.hasMultipleCurrencies && fx.consolidated
-        ? computeConsolidatedNetSummary(accounts, debts, currency, fx.snapshot.rates)
+      fxActive
+        ? computeConsolidatedNetSummary(normalizedAccounts, debts, currency, fx.snapshot.rates, 'RWF')
         : null,
-    [netSummary.hasMultipleCurrencies, fx.consolidated, fx.snapshot.rates, accounts, debts, currency],
+    [fxActive, fx.snapshot.rates, normalizedAccounts, debts, currency],
+  );
+
+  const displayTransactions = useMemo(
+    () => transactions.map((tx) => displayFx.convertTx(tx)),
+    [transactions, displayFx],
   );
 
   useEffect(() => {
@@ -159,15 +190,19 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   );
   const homeSavingsSummary = useMemo(() => {
     const active = savingsGoals.filter((g) => g.status !== 'archived');
-    const totalSaved = truncateTo2Decimals(active.reduce((acc, g) => acc + g.savedAmount, 0));
-    const totalTarget = truncateTo2Decimals(active.reduce((acc, g) => acc + g.targetAmount, 0));
+    const totalSaved = truncateTo2Decimals(
+      active.reduce((acc, g) => acc + displayFx.convertValue(g.savedAmount, 'RWF'), 0),
+    );
+    const totalTarget = truncateTo2Decimals(
+      active.reduce((acc, g) => acc + displayFx.convertValue(g.targetAmount, 'RWF'), 0),
+    );
     const prog = computeSavingsGoalProgress(totalSaved, totalTarget);
     return { goals: active, totalSaved, totalTarget, pct: prog.pct };
-  }, [savingsGoals]);
+  }, [savingsGoals, displayFx]);
 
   const monthStats = useMemo(() => {
-    const monthTxs = transactions.filter((t) => t.month === currentMonth);
-    const incomeBreakdown = computeMonthIncomeBreakdown(currentMonth, transactions);
+    const monthTxs = displayTransactions.filter((t) => t.month === currentMonth);
+    const incomeBreakdown = computeMonthIncomeBreakdown(currentMonth, displayTransactions);
     const earned = incomeBreakdown.recognizedForMonth;
     const spent = truncateTo2Decimals(
       monthTxs
@@ -182,9 +217,11 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
     const plannedIncome = truncateTo2Decimals(
       incomeStreams
         .filter((s) => s.active)
-        .reduce((acc, s) => acc + s.expectedAmount, 0),
+        .reduce((acc, s) => acc + displayFx.convertValue(s.expectedAmount, 'RWF'), 0),
     );
-    const plannedBudget = truncateTo2Decimals(budgetItems.reduce((acc, b) => acc + b.plannedAmount, 0));
+    const plannedBudget = truncateTo2Decimals(
+      budgetItems.reduce((acc, b) => acc + displayFx.convertValue(b.plannedAmount, 'RWF'), 0),
+    );
     const leftToSpend = truncateTo2Decimals(Math.max(0, plannedBudget - spent));
     const budgetPct = plannedBudget > 0 ? Math.min(100, truncateTo2Decimals((spent / plannedBudget) * 100)) : 0;
 
@@ -199,7 +236,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
       leftToSpend,
       budgetPct,
     };
-  }, [transactions, currentMonth, incomeStreams, budgetItems]);
+  }, [displayTransactions, currentMonth, incomeStreams, budgetItems, displayFx]);
 
   // Actionable alerts (income due, scheduled recurring due, debt due dates, overspend, carried debts)
   const alerts = useMemo(() => {
@@ -222,14 +259,15 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         title: ev.status === 'delayed' ? `Delayed: ${ev.streamName}` : `Did ${ev.streamName} arrive?`,
         detail:
           ev.status === 'delayed'
-            ? `${formatMoney(ev.expectedAmount, currency)}${ev.expectedArrivalDate ? ` · expected ${ev.expectedArrivalDate}` : ` · due ${ev.dueDate}`}${ev.delayReason ? ` · ${ev.delayReason}` : ''}`
-            : `${formatMoney(ev.expectedAmount, currency)} expected ${ev.dueDate}`,
+            ? `${displayFx.format(ev.expectedAmount, 'RWF')}${ev.expectedArrivalDate ? ` · expected ${ev.expectedArrivalDate}` : ` · due ${ev.dueDate}`}${ev.delayReason ? ` · ${ev.delayReason}` : ''}`
+            : `${displayFx.format(ev.expectedAmount, 'RWF')} expected ${ev.dueDate}`,
         kind: ev.status === 'delayed' ? 'debt' : 'income',
         event: ev,
       });
     }
     for (const rem of getUpcomingRecurringReminders(recurringTransactions, today, 2)) {
       const rec = rem.recurring;
+      const recCur = displayFx.getAccountCurrency(rec.accountId);
       const prefix =
         rem.urgency === 'overdue'
           ? 'Overdue'
@@ -239,7 +277,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
       list.push({
         id: `rec_${rec.id}`,
         title: `${prefix}: ${rec.title}`,
-        detail: `${formatMoney(rec.amount, currency)} · ${rec.frequency} (${rec.nextDueDate})${rec.autoPost ? ' · Auto' : ''}`,
+        detail: `${displayFx.format(rec.amount, recCur)} · ${rec.frequency} (${rec.nextDueDate})${rec.autoPost ? ' · Auto' : ''}`,
         kind: rem.urgency === 'overdue' ? 'over' : 'recurring',
         recurring: rec,
       });
@@ -254,7 +292,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
       list.push({
         id: `due_${d.id}`,
         title: `${isOverdue ? 'Overdue' : 'Due soon'}: ${d.direction === 'iOwe' ? 'Pay' : 'Collect'} ${d.personName}`,
-        detail: `${formatMoney(d.remainingBalance, currency)} · due ${d.dueDate}`,
+        detail: `${displayFx.format(d.remainingBalance, 'RWF')} · due ${d.dueDate}`,
         kind: isOverdue ? 'over' : 'debt',
       });
     }
@@ -265,7 +303,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         list.push({
           id: `over_${b.id}`,
           title: `${b.title} over budget`,
-          detail: `${formatMoney(prog.overBy, currency)} over`,
+          detail: `${displayFx.format(prog.overBy, 'RWF')} over`,
           kind: 'over',
         });
       }
@@ -274,14 +312,14 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
       list.push({
         id: `debt_${d.id}`,
         title: `${d.direction === 'iOwe' ? 'Pay' : 'Collect'} ${d.personName}`,
-        detail: `${formatMoney(d.remainingBalance, currency)} left`,
+        detail: `${displayFx.format(d.remainingBalance, 'RWF')} left`,
         kind: 'debt',
       });
     }
     return list.slice(0, 6);
-  }, [expectedIncomeEvents, recurringTransactions, budgetItems, debts, currency]);
+  }, [expectedIncomeEvents, recurringTransactions, budgetItems, debts, displayFx]);
 
-  // 7-day spending chart data
+  // 7-day spending chart data (converted into display currency)
   const last7Days = useMemo(() => {
     const days: Array<{ day: string; date: string; spent: number }> = [];
     const now = new Date();
@@ -290,13 +328,15 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
       d.setDate(now.getDate() - i);
       const key = getDateKey(d);
       const dayLabel = d.toLocaleDateString('en-US', { weekday: 'short' }).slice(0, 2);
-      const spent = transactions
-        .filter((t) => t.date === key && isSpendTransactionType(t.type))
-        .reduce((acc, t) => acc + t.amount, 0);
+      const spent = truncateTo2Decimals(
+        displayTransactions
+          .filter((t) => t.date === key && isSpendTransactionType(t.type))
+          .reduce((acc, t) => acc + t.amount, 0),
+      );
       days.push({ day: dayLabel, date: key, spent });
     }
     return days;
-  }, [transactions]);
+  }, [displayTransactions]);
 
   const hasActiveFilters = Boolean(
     txSearch.trim() || txTypeFilter !== 'all' || txAccountFilter !== 'all' || txDateFrom || txDateTo || txPreset !== 'all',
@@ -373,7 +413,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
           t.date,
           t.type,
           t.amount,
-          acc?.currency || currency,
+          displayFx.getTxCurrency(t),
           JSON.stringify(acc?.name || t.accountId),
           JSON.stringify(t.note || ''),
           t.businessId || '',
@@ -515,88 +555,105 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
   };
 
   const getEntryDisplay = (tx: Transaction) => {
-    const txCurrency = accounts.find((a) => a.id === tx.accountId)?.currency || currency;
+    const nativeCurrency = displayFx.getTxCurrency(tx);
+    const convertedTx = displayFx.convertTx(tx);
+    const displayCurrencyForRow = fxActive || nativeCurrency !== currency ? currency : nativeCurrency;
+    const shownTx = displayCurrencyForRow === nativeCurrency ? tx : convertedTx;
+    const showNativeNote = displayCurrencyForRow !== nativeCurrency;
     const isSaving = isSavingsTransaction(tx, budgetItems);
     const linkedBi = tx.budgetItemId ? budgetItems.find((b) => b.id === tx.budgetItemId) : undefined;
     const goalId = tx.savingsGoalId || linkedBi?.savingsGoalId;
     const linkedGoal = goalId ? savingsGoals.find((g) => g.id === goalId) : undefined;
     const savingTag = linkedGoal ? `Saving · ${linkedGoal.title}` : 'Saving';
-    const { bonus } = getTransactionBaseAndBonus(tx);
+    const { bonus } = getTransactionBaseAndBonus(shownTx);
+    const nativeAmountTag = showNativeNote
+      ? formatMoney(tx.amount, nativeCurrency, { compact: true, withSymbol: true })
+      : undefined;
 
     switch (tx.type) {
       case 'income':
         return {
-          text: formatMoney(tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-emerald-600 dark:text-emerald-400',
           tag:
             tx.advanceMonths && tx.advanceMonths > 1
               ? `Earned · ${tx.advanceMonths}m advance`
               : 'Earned',
-          bonusText: bonus > 0 ? `+ ${formatMoney(bonus, txCurrency, { compact: true })} bonus` : undefined,
+          bonusText: bonus > 0 ? `+ ${formatMoney(bonus, displayCurrencyForRow, { compact: true })} bonus` : undefined,
+          nativeAmountTag,
         };
       case 'business_draw':
         if (tx.businessDrawKind === 'loan') {
           return {
-            text: formatMoney(tx.amount, txCurrency, { signed: true }),
+            text: formatMoney(shownTx.amount, displayCurrencyForRow, { signed: true }),
             cls: 'text-amber-700 dark:text-amber-400',
             tag: 'Biz loan · I owe',
             bonusText: undefined,
+            nativeAmountTag,
           };
         }
         return {
-          text: formatMoney(tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-emerald-600 dark:text-emerald-400',
           tag: 'Biz profit',
           bonusText: undefined,
+          nativeAmountTag,
         };
       case 'debt_borrowed':
         return {
-          text: formatMoney(tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-amber-700 dark:text-amber-400',
           tag: 'Borrowed · I owe',
           bonusText: undefined,
+          nativeAmountTag,
         };
       case 'debt_payment':
         return {
-          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(-shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-red-600 dark:text-red-400',
           tag: 'Paid debt',
           bonusText: undefined,
+          nativeAmountTag,
         };
       case 'lent':
         return {
-          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(-shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-sky-700 dark:text-sky-400',
           tag: 'Lent · owed to me',
           bonusText: undefined,
+          nativeAmountTag,
         };
       case 'lent_repayment':
         return {
-          text: formatMoney(tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-emerald-600 dark:text-emerald-400',
           tag: isEarnedIncomeTransaction(tx) ? 'Salary collected' : 'Repaid to me',
-          bonusText: bonus > 0 ? `+ ${formatMoney(bonus, txCurrency, { compact: true })} bonus` : undefined,
+          bonusText: bonus > 0 ? `+ ${formatMoney(bonus, displayCurrencyForRow, { compact: true })} bonus` : undefined,
+          nativeAmountTag,
         };
       case 'transfer':
         return {
-          text: formatMoney(tx.amount, txCurrency),
+          text: formatMoney(shownTx.amount, displayCurrencyForRow),
           cls: 'text-slate-600 dark:text-slate-300',
           tag: isSaving ? savingTag : 'Transfer',
           bonusText: undefined,
+          nativeAmountTag,
         };
       case 'business_investment':
         return {
-          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(-shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-slate-900 dark:text-slate-100',
           tag: isSaving ? savingTag : 'Biz in',
           bonusText: undefined,
+          nativeAmountTag,
         };
       default:
         return {
-          text: formatMoney(-tx.amount, txCurrency, { signed: true }),
+          text: formatMoney(-shownTx.amount, displayCurrencyForRow, { signed: true }),
           cls: 'text-slate-900 dark:text-slate-100',
           tag: isChargeTransaction(tx) ? 'Item charges' : isSaving ? savingTag : null,
           bonusText: undefined,
+          nativeAmountTag,
         };
     }
   };
@@ -615,7 +672,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                     <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                       Net position
                     </span>
-                    {netSummary.hasMultipleCurrencies ? (
+                    {displayFx.needsFx ? (
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
@@ -680,7 +737,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                   <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-2">
                     <div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {netSummary.hasMultipleCurrencies
+                        {displayFx.needsFx
                           ? fx.consolidated
                             ? `Wallets (all → ${currency})`
                             : `Wallets (${currency})`
@@ -732,7 +789,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
               );
             })()}
 
-            {netSummary.hasMultipleCurrencies && (
+            {(netSummary.hasMultipleCurrencies || displayFx.needsFx) && netSummary.currencyTotals.length > 0 && (
               <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 font-money">
                 <span>By currency:</span>
                 {netSummary.currencyTotals.map((ct) => {
@@ -806,7 +863,14 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
               </div>
             ) : (
               activeAccounts.map((acc) => {
-                const accCur = acc.currency || currency;
+                const accCur = acc.currency || 'RWF';
+                const convertedAcc =
+                  fxActive && accCur !== currency
+                    ? displayFx.format(acc.currentBalance, accCur, {
+                        compact: true,
+                        signed: acc.currentBalance < 0,
+                      })
+                    : null;
                 return (
                   <Link
                     key={acc.id}
@@ -828,6 +892,11 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                         withSymbol: accCur !== currency,
                         signed: acc.currentBalance < 0,
                       })}
+                      {convertedAcc && (
+                        <span className="font-normal text-slate-400 dark:text-slate-500">
+                          {' '}({convertedAcc})
+                        </span>
+                      )}
                     </span>
                   </Link>
                 );
@@ -981,7 +1050,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       )}
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="font-money font-semibold text-red-600 dark:text-red-400">
-                          {formatMoney(-d.remainingBalance, currency, { compact: true, signed: true })}
+                          {displayFx.format(-d.remainingBalance, 'RWF', { compact: true, signed: true })}
                         </span>
                         <button
                           type="button"
@@ -1041,21 +1110,26 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="font-money font-semibold text-emerald-600 dark:text-emerald-400">
-                          {formatMoney(d.remainingBalance, currency, { compact: true, signed: true })}
+                          {displayFx.format(d.remainingBalance, 'RWF', { compact: true, signed: true })}
                         </span>
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const rwfWallet = activeAccounts.find((a) => (a.currency || 'RWF') === 'RWF');
+                            const fallbackWallet = activeAccounts[0];
+                            const targetWallet = rwfWallet || fallbackWallet;
+                            const targetCur = targetWallet?.currency || 'RWF';
                             openAddSheet({
                               type: 'lent_repayment',
+                              accountId: targetWallet?.id,
                               personId: d.personId,
                               debtId: d.id,
                               businessId: d.businessId,
                               incomeStreamId: d.incomeStreamId,
                               incomeSourceId: d.incomeSourceId,
-                              amount: d.remainingBalance,
-                            })
-                          }
+                              amount: targetCur === 'RWF' ? d.remainingBalance : displayFx.convertValue(d.remainingBalance, 'RWF'),
+                            });
+                          }}
                           className="min-h-[28px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-medium"
                         >
                           Repaid
@@ -1096,7 +1170,11 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {homeSavingsSummary.goals.slice(0, 4).map((g) => {
-              const gp = computeSavingsGoalProgress(g.savedAmount, g.targetAmount, g.allocatedFromBudget);
+              const gp = computeSavingsGoalProgress(
+                displayFx.convertValue(g.savedAmount, 'RWF'),
+                displayFx.convertValue(g.targetAmount, 'RWF'),
+                displayFx.convertValue(g.allocatedFromBudget, 'RWF'),
+              );
               const linkedBiz = g.businessId ? businesses.find((b) => b.id === g.businessId) : undefined;
               return (
                 <div
@@ -1204,7 +1282,8 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                         disabled={busyRecurringId === a.recurring.id}
                         onClick={async () => {
                           if (!user || !a.recurring) return;
-                          await postScheduleNow(user.uid, a.recurring, debts, tasks, currency);
+                          const recCur = displayFx.getAccountCurrency(a.recurring.accountId);
+                          await postScheduleNow(user.uid, a.recurring, debts, tasks, recCur);
                           pushToast({ message: `Posted ${a.recurring.title}`, tone: 'success' });
                         }}
                         className="min-h-[36px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium inline-flex items-center justify-center gap-1 disabled:opacity-50"
@@ -1490,7 +1569,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
               const budgetTitle = budgetItems.find((b) => b.id === tx.budgetItemId)?.title;
               const accountObj = accounts.find((a) => a.id === tx.accountId);
               const accountName = accountObj?.name || '';
-              const txCurrency = accountObj?.currency || currency;
+              const txCurrency = accountObj?.currency || tx.currency || 'RWF';
               const toAccountName = tx.toAccountId ? accounts.find((a) => a.id === tx.toAccountId)?.name : '';
 
               return (
@@ -1570,6 +1649,11 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       <div className={`font-money text-sm font-semibold ${display.cls}`}>
                         {display.text}
                       </div>
+                      {display.nativeAmountTag && (
+                        <div className="font-money text-[10px] text-slate-400 dark:text-slate-500">
+                          {display.nativeAmountTag}
+                        </div>
+                      )}
                       {display.bonusText && (
                         <div className="font-money text-[10px] text-[#0D7A5F] dark:text-emerald-400">
                           {display.bonusText}
@@ -1577,7 +1661,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
                       )}
                       {tx.chargeAmount && tx.chargeAmount > 0 && (
                         <div className="font-money text-[10px] text-amber-700 dark:text-amber-400">
-                          + {formatMoney(tx.chargeAmount, txCurrency, { compact: true })} fee
+                          + {displayFx.format(tx.chargeAmount, txCurrency, { compact: true })} fee
                         </div>
                       )}
                     </div>
@@ -1624,7 +1708,7 @@ export const HomePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ d
         {incomeModalEvent && (
           <div className="space-y-4">
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Expected {formatMoney(incomeModalEvent.expectedAmount, currency, { withSymbol: true })} on{' '}
+              Expected {displayFx.format(incomeModalEvent.expectedAmount, 'RWF', { withSymbol: true })} on{' '}
               {incomeModalEvent.dueDate}
               {incomeModalEvent.status === 'delayed' && incomeModalEvent.expectedArrivalDate
                 ? ` · Delayed to ${incomeModalEvent.expectedArrivalDate}`

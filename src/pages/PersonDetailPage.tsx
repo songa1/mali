@@ -4,8 +4,10 @@ import { Archive, ArchiveRestore, ArrowLeft, CheckCircle2, Loader2, Pencil, Phon
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
 import { computePersonPosition, formatMoney, formatMonthLabel, getDateKey, truncateTo2Decimals } from '@shared/finance';
 import { strings } from '@shared/i18n';
+import type { CurrencyCode } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
+import { useDisplayFx } from '../lib/fxRates';
 import { archivePerson, deletePerson, savePerson, updateDebtMeta } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
@@ -16,7 +18,8 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
-  const currency = profile?.currency || 'RWF';
+  const currency = (profile?.currency || 'RWF') as CurrencyCode;
+  const displayFx = useDisplayFx(currency, accounts, transactions);
 
   const person = people.find((p) => p.id === id);
 
@@ -27,14 +30,34 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
   const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | null>(null);
   const [busyDebtId, setBusyDebtId] = useState<string | null>(null);
 
+  const displayTxs = useMemo(
+    () => transactions.map((tx) => displayFx.convertTx(tx)),
+    [transactions, displayFx],
+  );
+  const displayDebts = useMemo(
+    () =>
+      debts.map((d) => ({
+        ...d,
+        principalTotal: displayFx.convertValue(d.principalTotal, 'RWF'),
+        paidTotal: displayFx.convertValue(d.paidTotal, 'RWF'),
+        remainingBalance: displayFx.convertValue(d.remainingBalance, 'RWF'),
+      })),
+    [debts, displayFx],
+  );
+
   const pos = useMemo(
-    () => (id ? computePersonPosition(id, transactions, debts) : null),
-    [id, transactions, debts],
+    () => (id ? computePersonPosition(id, displayTxs, displayDebts) : null),
+    [id, displayTxs, displayDebts],
   );
 
   const personTxs = useMemo(
     () => transactions.filter((t) => t.personId === id),
     [transactions, id],
+  );
+
+  const displayPersonTxs = useMemo(
+    () => displayTxs.filter((t) => t.personId === id),
+    [displayTxs, id],
   );
 
   const personDebts = useMemo(
@@ -48,16 +71,20 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
   );
 
   const timeline = useMemo(() => {
-    const months = Array.from(new Set(personTxs.map((t) => t.month))).sort();
+    const months = Array.from(new Set(displayPersonTxs.map((t) => t.month))).sort();
     return months.map((m) => {
-      const mTxs = personTxs.filter((t) => t.month === m);
-      const borrowed = mTxs
-        .filter((t) => t.type === 'debt_borrowed')
-        .reduce((a, t) => a + t.amount, 0);
-      const lent = mTxs.filter((t) => t.type === 'lent').reduce((a, t) => a + t.amount, 0);
+      const mTxs = displayPersonTxs.filter((t) => t.month === m);
+      const borrowed = truncateTo2Decimals(
+        mTxs
+          .filter((t) => t.type === 'debt_borrowed')
+          .reduce((a, t) => a + t.amount, 0),
+      );
+      const lent = truncateTo2Decimals(
+        mTxs.filter((t) => t.type === 'lent').reduce((a, t) => a + t.amount, 0),
+      );
       return { month: formatMonthLabel(m), borrowed, lent };
     });
-  }, [personTxs]);
+  }, [displayPersonTxs]);
 
   if (!person || !pos) {
     return (
@@ -322,16 +349,16 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
                     >
                       {d.remainingBalance === 0
                         ? 'Settled'
-                        : formatMoney(
+                        : displayFx.format(
                             d.direction === 'iOwe' ? -d.remainingBalance : d.remainingBalance,
-                            currency,
+                            'RWF',
                             { signed: true },
                           )}
                     </span>
                   </div>
                   <div className="text-[11px] font-money text-slate-500">
-                    Total {formatMoney(d.principalTotal, currency, { compact: true })} · Paid{' '}
-                    {formatMoney(d.paidTotal, currency, { compact: true })}
+                    Total {displayFx.format(d.principalTotal, 'RWF', { compact: true })} · Paid{' '}
+                    {displayFx.format(d.paidTotal, 'RWF', { compact: true })}
                   </div>
                   <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                     <div className="h-full bg-[#0D7A5F]" style={{ width: `${pct}%` }} />
@@ -408,7 +435,7 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
                     <CheckCircle2 className={`w-3.5 h-3.5 ${t.status === 'done' ? 'text-emerald-600' : 'text-slate-400'}`} />
                     {t.title}
                   </span>
-                  <span className="font-money font-semibold">{formatMoney(t.totalSpent, currency)}</span>
+                  <span className="font-money font-semibold">{displayFx.format(t.totalSpent, 'RWF')}</span>
                 </div>
               ))}
             </div>
@@ -423,8 +450,11 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
             <div className="space-y-1">
               {personTxs.slice(0, 20).map((tx) => {
                 const accName = accounts.find((a) => a.id === tx.accountId)?.name;
+                const txCur = displayFx.getTxCurrency(tx);
                 const isDebtInflow = tx.type === 'debt_borrowed';
                 const isEarned = tx.type === 'lent_repayment';
+                const signedAmt =
+                  tx.type === 'debt_borrowed' || tx.type === 'lent_repayment' ? tx.amount : -tx.amount;
                 return (
                   <button
                     key={tx.id}
@@ -436,23 +466,26 @@ export const PersonDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }
                       {tx.date} · {tx.note || strings.add.types[tx.type]}
                       {accName ? ` · ${accName}` : ''}
                     </span>
-                    <span
-                      className={`font-money font-semibold shrink-0 ${
-                        isDebtInflow
-                          ? 'text-amber-700 dark:text-amber-400'
-                          : isEarned
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : tx.type === 'debt_payment'
-                              ? 'text-red-600 dark:text-red-400'
-                              : 'text-slate-900 dark:text-slate-100'
-                      }`}
-                    >
-                      {formatMoney(
-                        tx.type === 'debt_borrowed' || tx.type === 'lent_repayment' ? tx.amount : -tx.amount,
-                        currency,
-                        { signed: true },
+                    <div className="text-right shrink-0">
+                      <span
+                        className={`font-money font-semibold block ${
+                          isDebtInflow
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : isEarned
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : tx.type === 'debt_payment'
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {displayFx.format(signedAmt, txCur, { signed: true })}
+                      </span>
+                      {txCur !== currency && (
+                        <span className="font-money text-[10px] text-slate-400 block">
+                          {formatMoney(tx.amount, txCur, { withSymbol: true })}
+                        </span>
                       )}
-                    </span>
+                    </div>
                   </button>
                 );
               })}

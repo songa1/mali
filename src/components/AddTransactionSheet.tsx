@@ -38,6 +38,7 @@ import type {
   TransactionType,
 } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
+import { useDisplayFx } from '../lib/fxRates';
 import {
   createOrUpdateAccount,
   deleteTransaction,
@@ -98,6 +99,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
 
   const isEditing = Boolean(editingTransaction);
   const currency = profile?.currency || 'RWF';
+  const displayFx = useDisplayFx(currency, accounts, transactions);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [amountStr, setAmountStr] = useState('');
   const [chargeStr, setChargeStr] = useState('');
@@ -154,7 +156,12 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     if (!open) return;
     const defaultAccs = accounts.filter((a) => !a.archived);
     const firstAcc = defaultAccs[0] || accounts[0];
-    const secondAcc = defaultAccs.find((a) => a.id !== firstAcc?.id && (a.currency || currency) === (firstAcc?.currency || currency)) || defaultAccs[1] || firstAcc;
+    const secondAcc =
+      defaultAccs.find(
+        (a) => a.id !== firstAcc?.id && (a.currency || 'RWF') === (firstAcc?.currency || 'RWF'),
+      ) ||
+      defaultAccs[1] ||
+      firstAcc;
 
     if (editingTransaction) {
       const { base, bonus } = getTransactionBaseAndBonus(editingTransaction);
@@ -222,14 +229,25 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
     setRepeatTitle('');
     setRepeatAutoPost(true);
     setRepeatReminderDays(2);
-  }, [open, preset, editingTransaction, accounts, incomeStreams, debts, currency]);
+  }, [open, preset, editingTransaction, accounts, incomeStreams, debts]);
 
   const activeAccount = accounts.find((a) => a.id === accountId);
-  const walletCurrency = activeAccount?.currency || currency;
+  const walletCurrency = activeAccount?.currency || 'RWF';
   const toAccount = accounts.find((a) => a.id === toAccountId);
-  const toWalletCurrency = toAccount?.currency || currency;
+  const toWalletCurrency = toAccount?.currency || 'RWF';
   const crossCurrencyTransfer =
     type === 'transfer' && Boolean(accountId && toAccountId) && walletCurrency !== toWalletCurrency;
+
+  const toWalletFromRwf = (rwfAmt: number): number => {
+    if (walletCurrency === 'RWF') return truncateTo2Decimals(rwfAmt);
+    if (walletCurrency === currency) return displayFx.convertValue(rwfAmt, 'RWF');
+    const rwfRate = displayFx.fx.snapshot.rates.RWF;
+    const targetRate = displayFx.fx.snapshot.rates[walletCurrency];
+    if (rwfRate && targetRate) {
+      return truncateTo2Decimals((rwfAmt * rwfRate) / targetRate);
+    }
+    return truncateTo2Decimals(rwfAmt);
+  };
 
   const amount = parseDecimalInput(amountStr);
   const openTheyOweDebts = useMemo(
@@ -482,7 +500,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
         pushToast({
           message:
             res.overspentBy && res.overspentBy > 0 && res.budgetTitle
-              ? `Entry updated · ${res.budgetTitle} over by ${formatMoney(res.overspentBy, currency)}`
+              ? `Entry updated · ${res.budgetTitle} over by ${displayFx.format(res.overspentBy, 'RWF')}`
               : chargeAmount > 0
                 ? `Entry updated (+ ${formatMoney(chargeAmount, walletCurrency)} item charges)`
                 : 'Entry updated',
@@ -599,8 +617,8 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
       const baseMsg =
         res.budgetTitle && res.budgetRemaining !== undefined
           ? res.budgetRemaining >= 0
-            ? `${res.budgetTitle}: ${formatMoney(res.budgetRemaining, currency)} left`
-            : `${res.budgetTitle}: ${formatMoney(Math.abs(res.budgetRemaining), currency)} over`
+            ? `${res.budgetTitle}: ${displayFx.format(res.budgetRemaining, 'RWF')} left`
+            : `${res.budgetTitle}: ${displayFx.format(Math.abs(res.budgetRemaining), 'RWF')} over`
           : `Saved ${formatMoney(totalAmount, walletCurrency, { withSymbol: true })}`;
       const withBonusMsg =
         resolvedBonusAmount && resolvedBonusAmount > 0
@@ -729,6 +747,11 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
             + {formatMoney(bonusAmount, walletCurrency)} bonus = {formatMoney(totalAmount, walletCurrency, { withSymbol: true })} total
           </div>
         )}
+        {walletCurrency !== currency && totalAmount > 0 && (
+          <div className="mt-0.5 text-xs font-money text-slate-500 dark:text-slate-400">
+            ≈ {displayFx.format(totalAmount, walletCurrency, { withSymbol: true })}
+          </div>
+        )}
         {isEditing && (
           <div className="mt-1.5 flex items-center justify-center gap-2">
             <button
@@ -785,16 +808,19 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 Scheduled presets
               </div>
               <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
-                {activeRecurringTemplates.map((rec) => (
+                {activeRecurringTemplates.map((rec) => {
+                  const recCur = displayFx.getAccountCurrency(rec.accountId);
+                  return (
                   <button
                     key={rec.id}
                     type="button"
                     onClick={() => applyRecurringPreset(rec)}
                     className="min-h-[36px] px-3 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
                   >
-                    {rec.title} · <span className="font-money">{formatMoney(rec.amount, currency, { compact: true })}</span>
+                    {rec.title} · <span className="font-money">{displayFx.format(rec.amount, recCur, { compact: true })}</span>
                   </button>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -877,7 +903,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 <div className="mt-2.5 flex items-center gap-2 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 px-3 py-2 text-xs text-red-700 dark:text-red-300">
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>
-                    {overspendInfo.title} goes over by {formatMoney(overspendInfo.overBy, currency)}
+                    {overspendInfo.title} goes over by {displayFx.format(overspendInfo.overBy, 'RWF')}
                   </span>
                 </div>
               )}
@@ -1006,16 +1032,16 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                       /mo
                     </div>
                     {unitStreamAmount > 0 &&
-                      truncateTo2Decimals(unitStreamAmount * advanceMonths) !== amount && (
+                      toWalletFromRwf(unitStreamAmount * advanceMonths) !== amount && (
                         <button
                           type="button"
                           onClick={() =>
-                            setAmountStr(String(truncateTo2Decimals(unitStreamAmount * advanceMonths)))
+                            setAmountStr(String(toWalletFromRwf(unitStreamAmount * advanceMonths)))
                           }
                           className="text-[11px] font-medium text-[#0D7A5F] dark:text-emerald-400 underline"
                         >
-                          Use {advanceMonths} × {formatMoney(unitStreamAmount, walletCurrency)} ={' '}
-                          {formatMoney(truncateTo2Decimals(unitStreamAmount * advanceMonths), walletCurrency)}
+                          Use {advanceMonths} × {formatMoney(toWalletFromRwf(unitStreamAmount), walletCurrency)} ={' '}
+                          {formatMoney(toWalletFromRwf(unitStreamAmount * advanceMonths), walletCurrency)}
                         </button>
                       )}
                   </div>
@@ -1084,7 +1110,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                             setStreamId(d.incomeStreamId || '');
                             setSourceId(d.incomeSourceId || '');
                             if (amount <= 0 && d.remainingBalance > 0) {
-                              setAmountStr(String(d.remainingBalance));
+                              setAmountStr(String(toWalletFromRwf(d.remainingBalance)));
                             }
                           }}
                           className={`w-full text-left px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
@@ -1104,7 +1130,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                               <span className="text-[11px] text-amber-600 dark:text-amber-400"> · Delayed</span>
                             )}
                           </div>
-                          <span className="font-money shrink-0">{formatMoney(d.remainingBalance, currency)} left</span>
+                          <span className="font-money shrink-0">{displayFx.format(d.remainingBalance, 'RWF')} left</span>
                         </button>
                       );
                     })}
@@ -1216,7 +1242,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                           : 'border-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      {d.personName} · {formatMoney(d.remainingBalance, currency)} left
+                      {d.personName} · {displayFx.format(d.remainingBalance, 'RWF')} left
                     </button>
                   ))}
             </div>
@@ -1368,7 +1394,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 >
                   {selectableAccounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name} ({formatMoney(a.currentBalance, a.currency || currency, { compact: true })})
+                      {a.name} ({formatMoney(a.currentBalance, a.currency || 'RWF', { compact: true })})
                     </option>
                   ))}
                 </select>
@@ -1384,7 +1410,7 @@ export const AddTransactionSheet: React.FC<{ data: ReturnType<typeof useMaliUser
                 >
                   {selectableAccounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {a.name} ({a.currency || currency})
+                      {a.name} ({a.currency || 'RWF'})
                     </option>
                   ))}
                 </select>

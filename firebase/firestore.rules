@@ -248,7 +248,7 @@ service cloud.firestore {
     function isValidTransaction(data, userId, txId) {
       return data.keys().hasAll(['id', 'ownerId', 'month', 'date', 'type', 'amount', 'accountId', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly([
-          'id', 'ownerId', 'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
+          'id', 'ownerId', 'month', 'date', 'type', 'amount', 'currency', 'accountId', 'toAccountId',
           'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId', 'businessId',
           'businessDrawKind', 'taskId', 'groupId', 'savingsGoalId', 'incomeStreamId', 'incomeSourceId',
           'expectedIncomeEventId', 'bonusAmount', 'bonusNote', 'advanceMonths', 'coveredMonths',
@@ -261,6 +261,7 @@ service cloud.firestore {
         && isValidDate(data.date)
         && data.type in ['expense', 'income', 'debt_borrowed', 'debt_payment', 'lent', 'lent_repayment', 'business_investment', 'business_draw', 'transfer']
         && data.amount is number && data.amount > 0
+        && (!('currency' in data) || data.currency in ['RWF', 'USD', 'EUR', 'KES', 'UGX', 'GBP'])
         && isValidId(data.accountId)
         && (!('toAccountId' in data) || isValidId(data.toAccountId))
         && (!('budgetItemId' in data) || isValidId(data.budgetItemId))
@@ -751,7 +752,7 @@ service cloud.firestore {
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['note', 'taskId', 'groupId', 'businessId', 'savingsGoalId', 'chargeAmount', 'chargeTransactionId', 'updatedAt'])
             || incoming().diff(existing()).affectedKeys().hasOnly([
-              'month', 'date', 'type', 'amount', 'accountId', 'toAccountId',
+              'month', 'date', 'type', 'amount', 'currency', 'accountId', 'toAccountId',
               'budgetItemId', 'freeCategory', 'note', 'personId', 'debtId',
               'businessId', 'businessDrawKind', 'taskId', 'groupId', 'savingsGoalId',
               'incomeStreamId', 'incomeSourceId', 'bonusAmount', 'bonusNote',

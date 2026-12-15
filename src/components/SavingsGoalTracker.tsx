@@ -24,8 +24,9 @@ import {
   truncateTo2Decimals,
 } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { SavingsGoal, SavingsGoalStatus, Transaction } from '@shared/schemas';
+import type { CurrencyCode, SavingsGoal, SavingsGoalStatus, Transaction } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
+import { useDisplayFx } from '../lib/fxRates';
 import {
   allocateBudgetToSavingsGoal,
   deleteSavingsGoal,
@@ -35,13 +36,14 @@ import { useUiStore } from '../store/uiStore';
 import { BottomSheet } from './BottomSheet';
 
 export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
-  const { user, profile, savingsGoals, budgetItems, businesses, transactions } = data;
+  const { user, profile, accounts, savingsGoals, budgetItems, businesses, transactions } = data;
   const activeMonth = useUiStore((s) => s.activeMonth);
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
 
-  const currency = profile?.currency || 'RWF';
+  const currency = (profile?.currency || 'RWF') as CurrencyCode;
+  const displayFx = useDisplayFx(currency, accounts, transactions);
 
   const [showArchived, setShowArchived] = useState(false);
   const [expandedGoalId, setExpandedGoalId] = useState<string | null>(null);
@@ -125,10 +127,14 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
 
   const overallSummary = useMemo(() => {
     const nonArchived = savingsGoals.filter((g) => g.status !== 'archived');
-    const totalSaved = truncateTo2Decimals(nonArchived.reduce((acc, g) => acc + g.savedAmount, 0));
-    const totalTarget = truncateTo2Decimals(nonArchived.reduce((acc, g) => acc + g.targetAmount, 0));
+    const totalSaved = truncateTo2Decimals(
+      nonArchived.reduce((acc, g) => acc + displayFx.convertValue(g.savedAmount, 'RWF'), 0),
+    );
+    const totalTarget = truncateTo2Decimals(
+      nonArchived.reduce((acc, g) => acc + displayFx.convertValue(g.targetAmount, 'RWF'), 0),
+    );
     const totalAllocated = truncateTo2Decimals(
-      nonArchived.reduce((acc, g) => acc + (g.allocatedFromBudget ?? 0), 0),
+      nonArchived.reduce((acc, g) => acc + displayFx.convertValue(g.allocatedFromBudget ?? 0, 'RWF'), 0),
     );
     const completedCount = nonArchived.filter((g) => g.status === 'completed' || g.savedAmount >= g.targetAmount).length;
     const activeCount = nonArchived.length - completedCount;
@@ -142,7 +148,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
       totalAllocated,
       pct: progress.pct,
     };
-  }, [savingsGoals]);
+  }, [savingsGoals, displayFx]);
 
   const resetGoalForm = () => {
     setEditingGoal(null);
@@ -249,7 +255,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
       setAllocBudgetItemId('');
       setAllocGoal(null);
       pushToast({
-        message: `Allocated ${formatMoney(amt, currency, { withSymbol: true })} to ${goalTitle}`,
+        message: `Allocated ${displayFx.format(amt, 'RWF', { withSymbol: true })} to ${goalTitle}`,
         tone: 'success',
       });
     } finally {
@@ -366,9 +372,11 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
         <div className="space-y-3">
           {visibleGoals.map((goal) => {
             const prog = computeSavingsGoalProgress(
-              goal.savedAmount,
-              goal.targetAmount,
-              goal.allocatedFromBudget,
+              displayFx.convertValue(goal.savedAmount, 'RWF'),
+              displayFx.convertValue(goal.targetAmount, 'RWF'),
+              typeof goal.allocatedFromBudget === 'number'
+                ? displayFx.convertValue(goal.allocatedFromBudget, 'RWF')
+                : undefined,
             );
             const linkedBiz = goal.businessId
               ? businesses.find((b) => b.id === goal.businessId)
@@ -379,7 +387,10 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
             const linkedTxs = goalTransactionsMap.get(goal.id) || [];
             const isExpanded = expandedGoalId === goal.id;
             const totalSavingsSpent = truncateTo2Decimals(
-              linkedTxs.reduce((acc, tx) => acc + tx.amount, 0),
+              linkedTxs.reduce(
+                (acc, tx) => acc + displayFx.convertValue(tx.amount, displayFx.getTxCurrency(tx)),
+                0,
+              ),
             );
 
             return (
@@ -486,21 +497,24 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
 
                     {isExpanded && (
                       <div className="mt-1.5 space-y-1 max-h-48 overflow-y-auto">
-                        {linkedTxs.map((tx) => (
-                          <button
-                            key={tx.id}
-                            type="button"
-                            onClick={() => openEditTransaction(tx)}
-                            className="w-full text-left flex items-center justify-between gap-2 py-1.5 px-2 -mx-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/50 text-xs transition-colors"
-                          >
-                            <span className="text-slate-600 dark:text-slate-300 truncate">
-                              {tx.date} · {tx.note || strings.add.types[tx.type]}
-                            </span>
-                            <span className="font-money font-semibold text-[#0D7A5F] dark:text-emerald-400 shrink-0">
-                              {formatMoney(tx.amount, currency)}
-                            </span>
-                          </button>
-                        ))}
+                        {linkedTxs.map((tx) => {
+                          const txCur = displayFx.getTxCurrency(tx);
+                          return (
+                            <button
+                              key={tx.id}
+                              type="button"
+                              onClick={() => openEditTransaction(tx)}
+                              className="w-full text-left flex items-center justify-between gap-2 py-1.5 px-2 -mx-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/50 text-xs transition-colors"
+                            >
+                              <span className="text-slate-600 dark:text-slate-300 truncate">
+                                {tx.date} · {tx.note || strings.add.types[tx.type]}
+                              </span>
+                              <span className="font-money font-semibold text-[#0D7A5F] dark:text-emerald-400 shrink-0">
+                                {displayFx.format(tx.amount, txCur)}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -556,7 +570,12 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
             </h3>
             <span className="font-money text-xs font-semibold text-slate-500">
               {formatMoney(
-                truncateTo2Decimals(unlinkedSavingsTxs.reduce((acc, t) => acc + t.amount, 0)),
+                truncateTo2Decimals(
+                  unlinkedSavingsTxs.reduce(
+                    (acc, t) => acc + displayFx.convertValue(t.amount, displayFx.getTxCurrency(t)),
+                    0,
+                  ),
+                ),
                 currency,
                 { withSymbol: true },
               )}
@@ -566,6 +585,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
             {unlinkedSavingsTxs.slice(0, 8).map((tx) => {
               const biTitle = budgetItems.find((b) => b.id === tx.budgetItemId)?.title;
               const bizName = tx.businessId ? businesses.find((b) => b.id === tx.businessId)?.name : undefined;
+              const txCur = displayFx.getTxCurrency(tx);
               return (
                 <button
                   key={tx.id}
@@ -584,7 +604,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
                     </div>
                   </div>
                   <span className="font-money font-semibold text-[#0D7A5F] dark:text-emerald-400 shrink-0">
-                    {formatMoney(tx.amount, currency)}
+                    {displayFx.format(tx.amount, txCur)}
                   </span>
                 </button>
               );
@@ -652,7 +672,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
 
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">Target amount ({currency})</label>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Target amount (RWF)</label>
               <input
                 type="text"
                 inputMode="decimal"
@@ -664,7 +684,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">Already saved ({currency})</label>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Already saved (RWF)</label>
               <input
                 type="text"
                 inputMode="decimal"
@@ -785,7 +805,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
                 <option value="">Create &ldquo;{allocGoal.title}&rdquo; in savings budget</option>
                 {savingsBudgetItems.map((bi) => (
                   <option key={bi.id} value={bi.id}>
-                    {bi.title} (planned {formatMoney(bi.plannedAmount, currency, { compact: true })})
+                    {bi.title} (planned {displayFx.format(bi.plannedAmount, 'RWF', { compact: true })})
                   </option>
                 ))}
               </select>
@@ -793,7 +813,7 @@ export const SavingsGoalTracker: React.FC<{ data: ReturnType<typeof useMaliUser>
 
             <div>
               <label className="block text-xs font-medium text-slate-500 mb-1">
-                Allocation amount ({currency})
+                Allocation amount (RWF)
               </label>
               <input
                 type="text"

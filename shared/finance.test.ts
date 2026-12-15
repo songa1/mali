@@ -20,6 +20,7 @@ import {
   computeTaskProgress,
   computeTransactionChargesSummary,
   convertAmountWithFx,
+  convertTransactionAmountsForDisplay,
   formatMoney,
   generateDueIncomeEvents,
   getAccountDeltas,
@@ -855,5 +856,36 @@ describe('Mali Financial Engine (decimal math up to 2 places & rules)', () => {
     expect(consolidated.netAfterDebts).toBe(218000);
     expect(consolidated.netPosition).toBe(218000);
     expect(consolidated.missingCurrencies).toEqual([]);
+
+    // Switching primary display currency to USD converts legacy (undefined -> RWF) accounts & RWF debts
+    const usdRate = 1 / 1476.17;
+    const usdSummary = computeConsolidatedNetSummary(
+      [
+        { currentBalance: 147617 }, // legacy undefined currency defaults to RWF
+        { currentBalance: 50, currency: 'USD' },
+      ],
+      [{ direction: 'theyOwe', status: 'open', remainingBalance: 14761.7 }],
+      'USD',
+      { RWF: usdRate },
+    );
+    expect(usdSummary.accountsTotal).toBe(150);
+    expect(usdSummary.totalTheyOwe).toBe(10);
+    expect(usdSummary.netPosition).toBe(160);
+    expect(usdSummary.missingCurrencies).toEqual([]);
+
+    const convertedTx = convertTransactionAmountsForDisplay(
+      {
+        amount: 147617,
+        bonusAmount: 14761.7,
+        chargeAmount: 1476.17,
+        currency: 'RWF',
+      },
+      'RWF',
+      'USD',
+      { RWF: usdRate },
+    );
+    expect(convertedTx.amount).toBe(100);
+    expect(convertedTx.bonusAmount).toBe(10);
+    expect(convertedTx.chargeAmount).toBe(1);
   });
 });

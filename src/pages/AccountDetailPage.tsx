@@ -25,7 +25,9 @@ import {
 import { strings } from '@shared/i18n';
 import { CURRENCY_META, type AccountType, type CurrencyCode } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
+import { FxRatesSheet } from '../components/FxRatesSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
+import { useDisplayFx } from '../lib/fxRates';
 import { archiveAccount, createOrUpdateAccount, deleteAccount } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
@@ -54,13 +56,15 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
   const openDuplicateTransaction = useUiStore((s) => s.openDuplicateTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
+  const displayFx = useDisplayFx(currency, accounts, transactions);
+  const [fxSheetOpen, setFxSheetOpen] = useState(false);
 
   const account = accounts.find((a) => a.id === id);
 
   const [editOpen, setEditOpen] = useState(false);
   const [editName, setEditName] = useState('');
   const [editType, setEditType] = useState<AccountType>('mobile_money');
-  const [editCurrency, setEditCurrency] = useState<CurrencyCode>(currency);
+  const [editCurrency, setEditCurrency] = useState<CurrencyCode>('RWF');
   const [editOpening, setEditOpening] = useState('');
   const [editCurrent, setEditCurrent] = useState('');
   const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | 'reconcile' | null>(null);
@@ -119,7 +123,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
     );
   }
 
-  const walletCurrency = account.currency || currency;
+  const walletCurrency = account.currency || 'RWF';
   const refCount = accountTxs.length + linkedRecurring.length;
 
   const openEdit = () => {
@@ -140,7 +144,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
         id: account.id,
         name: editName.trim(),
         type: editType,
-        currency: editCurrency === currency ? undefined : editCurrency,
+        currency: editCurrency,
         openingBalance: parseDecimalInput(editOpening, { allowNegative: true }),
         currentBalance: parseDecimalInput(editCurrent, { allowNegative: true }),
       });
@@ -271,6 +275,15 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
                 signed: summary.currentBalance < 0,
               })}
             </div>
+            {walletCurrency !== currency && (
+              <button
+                type="button"
+                onClick={() => setFxSheetOpen(true)}
+                className="text-[11px] font-money text-[#0D7A5F] dark:text-emerald-400 hover:underline mt-0.5 text-left"
+              >
+                ≈ {displayFx.format(summary.currentBalance, walletCurrency, { withSymbol: true, signed: summary.currentBalance < 0 })}
+              </button>
+            )}
           </div>
           <div>
             <div className="text-xs text-slate-500">Opening</div>
@@ -373,7 +386,7 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
                       id: account.id,
                       name: account.name,
                       type: account.type,
-                      currency: account.currency,
+                      currency: walletCurrency,
                       openingBalance: account.openingBalance,
                       currentBalance: reconciliation.expectedBalance,
                     });
@@ -620,6 +633,18 @@ export const AccountDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> 
           )}
         </form>
       </BottomSheet>
+
+      <FxRatesSheet
+        open={fxSheetOpen}
+        onClose={() => setFxSheetOpen(false)}
+        baseCurrency={currency}
+        activeCurrencies={walletCurrency !== currency ? [walletCurrency] : []}
+        snapshot={displayFx.fx.snapshot}
+        loading={displayFx.fx.loading}
+        error={displayFx.fx.error}
+        onRefresh={displayFx.fx.refreshLiveRates}
+        onSetCustomRate={displayFx.fx.setCustomRate}
+      />
     </div>
   );
 };

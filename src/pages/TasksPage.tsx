@@ -17,6 +17,7 @@ import {
 import { computeTaskProgress, formatMoney, getDateKey } from '@shared/finance';
 import { strings } from '@shared/i18n';
 import type {
+  CurrencyCode,
   Subtask,
   Task,
   TaskHistoryAction,
@@ -25,6 +26,7 @@ import type {
 } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
+import { useDisplayFx } from '../lib/fxRates';
 import {
   addTaskNote,
   attachSpendToTask,
@@ -92,12 +94,13 @@ function toTimestampMs(raw: string | unknown): number {
 }
 
 export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
-  const { user, profile, tasks, people, businesses, transactions, transactionGroups, activityLogs } = data;
+  const { user, profile, accounts, tasks, people, businesses, transactions, transactionGroups, activityLogs } = data;
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
 
-  const currency = profile?.currency || 'RWF';
+  const currency = (profile?.currency || 'RWF') as CurrencyCode;
+  const displayFx = useDisplayFx(currency, accounts, transactions);
   const today = getDateKey();
 
   const [filter, setFilter] = useState<TaskFilter>('active');
@@ -444,7 +447,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
             </span>
             {task.totalSpent > 0 && (
               <span className="font-money text-xs font-semibold text-slate-700 dark:text-slate-300 shrink-0">
-                {formatMoney(task.totalSpent, currency, { compact: true })}
+                {displayFx.format(task.totalSpent, 'RWF', { compact: true })}
               </span>
             )}
           </div>
@@ -945,7 +948,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                   <option value="done">Done</option>
                 </select>
                 <span className="font-money font-semibold text-slate-800 dark:text-slate-200">
-                  Total spent: {formatMoney(selectedTask.totalSpent, currency, { withSymbol: true })}
+                  Total spent: {displayFx.format(selectedTask.totalSpent, 'RWF', { withSymbol: true })}
                 </span>
               </div>
 
@@ -1076,13 +1079,14 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                         <Layers className="w-3.5 h-3.5 text-[#0D7A5F]" />
                         {grp.name} ({grp.transactionIds.length})
                       </span>
-                      <span className="font-money font-semibold">{formatMoney(grp.totalAmount, currency)}</span>
+                      <span className="font-money font-semibold">{displayFx.format(grp.totalAmount, 'RWF')}</span>
                     </div>
                   );
                 })}
                 {selectedTask.linkedTransactionIds.map((tid) => {
                   const tx = transactions.find((t) => t.id === tid);
                   if (!tx) return null;
+                  const txCur = displayFx.getTxCurrency(tx);
                   return (
                     <button
                       key={tid}
@@ -1096,7 +1100,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                       <span className="text-slate-600 dark:text-slate-400 truncate">
                         {tx.date} · {tx.note || strings.add.types[tx.type]}
                       </span>
-                      <span className="font-money shrink-0">{formatMoney(tx.amount, currency)}</span>
+                      <span className="font-money shrink-0">{displayFx.format(tx.amount, txCur)}</span>
                     </button>
                   );
                 })}
@@ -1211,7 +1215,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                         }`}
                       >
                         <span>{g.name}</span>
-                        <span className="font-money font-semibold">{formatMoney(g.totalAmount, currency)}</span>
+                        <span className="font-money font-semibold">{displayFx.format(g.totalAmount, 'RWF')}</span>
                       </button>
                     );
                   })}
@@ -1224,6 +1228,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
               <div className="space-y-1.5 max-h-40 overflow-y-auto">
                 {transactions.slice(0, 12).map((tx) => {
                   const checked = attachTxIds.includes(tx.id);
+                  const txCur = displayFx.getTxCurrency(tx);
                   return (
                     <button
                       key={tx.id}
@@ -1238,7 +1243,7 @@ export const TasksPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ 
                       }`}
                     >
                       <span className="truncate">{tx.date} · {tx.note || strings.add.types[tx.type]}</span>
-                      <span className="font-money font-semibold shrink-0 ml-2">{formatMoney(tx.amount, currency)}</span>
+                      <span className="font-money font-semibold shrink-0 ml-2">{displayFx.format(tx.amount, txCur)}</span>
                     </button>
                   );
                 })}

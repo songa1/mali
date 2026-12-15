@@ -10,9 +10,9 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { formatMoney } from '@shared/finance';
+import { convertAmountWithFx, formatMoney, truncateTo2Decimals } from '@shared/finance';
 import { strings } from '@shared/i18n';
-import type { AiAnalysisLog } from '@shared/schemas';
+import type { AiAnalysisLog, BudgetCategory, CategoryLimits, CurrencyCode } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
 import {
   buildAiInsightsPayload,
@@ -21,6 +21,7 @@ import {
   type AiBudgetAdjustment,
   type AiInsightsResult,
 } from '../lib/aiInsights';
+import { fetchFrankfurterRatesToBase, readStoredFx, useDisplayFx } from '../lib/fxRates';
 import { recordAiAnalysisAction, saveBudgetItem, updateCategoryLimit } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 import { AiAnalysisHistorySheet } from './AiAnalysisHistorySheet';
@@ -36,21 +37,59 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
   activeMonth,
   source = 'budget',
 }) => {
-  const { user, profile, activeMonthDoc, budgetItems, transactions, debts, aiAnalyses } = data;
+  const { user, profile, accounts, activeMonthDoc, budgetItems, transactions, debts, aiAnalyses } = data;
   const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
+  const displayFx = useDisplayFx(currency, accounts, transactions);
+
+  const displayTransactions = useMemo(
+    () => transactions.map((tx) => displayFx.convertTx(tx)),
+    [transactions, displayFx],
+  );
+
+  const displayBudgetItems = useMemo(
+    () =>
+      budgetItems.map((b) => ({
+        ...b,
+        plannedAmount: displayFx.convertValue(b.plannedAmount, 'RWF'),
+        spentAmount: displayFx.convertValue(b.spentAmount, 'RWF'),
+      })),
+    [budgetItems, displayFx],
+  );
+
+  const displayCategoryLimits = useMemo<CategoryLimits | undefined>(() => {
+    if (!activeMonthDoc?.categoryLimits) return undefined;
+    const out: CategoryLimits = {};
+    for (const [k, v] of Object.entries(activeMonthDoc.categoryLimits)) {
+      if (typeof v === 'number') {
+        out[k as BudgetCategory] = displayFx.convertValue(v, 'RWF');
+      }
+    }
+    return out;
+  }, [activeMonthDoc?.categoryLimits, displayFx]);
+
+  const displayDebts = useMemo(
+    () =>
+      debts.map((d) => ({
+        ...d,
+        principalTotal: displayFx.convertValue(d.principalTotal, 'RWF'),
+        paidTotal: displayFx.convertValue(d.paidTotal, 'RWF'),
+        remainingBalance: displayFx.convertValue(d.remainingBalance, 'RWF'),
+      })),
+    [debts, displayFx],
+  );
 
   const payload = useMemo(
     () =>
       buildAiInsightsPayload({
         month: activeMonth,
         currency,
-        transactions,
-        budgetItems,
-        categoryLimits: activeMonthDoc?.categoryLimits,
-        debts,
+        transactions: displayTransactions,
+        budgetItems: displayBudgetItems,
+        categoryLimits: displayCategoryLimits,
+        debts: displayDebts,
       }),
-    [activeMonth, currency, transactions, budgetItems, activeMonthDoc?.categoryLimits, debts],
+    [activeMonth, currency, displayTransactions, displayBudgetItems, displayCategoryLimits, displayDebts],
   );
 
   const latestSavedForMonth = useMemo<AiAnalysisLog | null>(
@@ -77,6 +116,7 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
     } else if (latestSavedForMonth) {
       setResult({
         analysisId: latestSavedForMonth.id,
+        currency: latestSavedForMonth.currency || 'RWF',
         headline: latestSavedForMonth.headline,
         summary: latestSavedForMonth.summary,
         habits: latestSavedForMonth.habits,
@@ -138,22 +178,56 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
     return localStatuses[adjId] ?? 'pending';
   };
 
+  const resultCurrency: CurrencyCode =
+    result?.currency ||
+    (result?.analysisId && activeLog?.id === result.analysisId ? activeLog.currency : undefined) ||
+    currency;
+
   const handleApplyAdjustment = async (adj: AiBudgetAdjustment, idx: number) => {
     if (!user || typeof adj.suggestedAmount !== 'number') return;
     const adjId = adj.id || `adj_${idx}`;
     setBusyKey(`apply_${adjId}`);
     try {
+      let rwfRate = 1;
+      if (resultCurrency !== 'RWF') {
+        const fromCurrent =
+          resultCurrency === currency ? displayFx.fx.snapshot.rates.RWF : undefined;
+        const storedRate = fromCurrent || readStoredFx(resultCurrency).rates.RWF;
+        if (storedRate && Number.isFinite(storedRate) && storedRate > 0) {
+          rwfRate = storedRate;
+        } else {
+          const fetched = await fetchFrankfurterRatesToBase(resultCurrency);
+          if (!fetched.rates.RWF || !Number.isFinite(fetched.rates.RWF) || fetched.rates.RWF <= 0) {
+            pushToast({
+              message: `Could not fetch live ${resultCurrency} to RWF rate. Refresh FX rates and retry.`,
+              tone: 'error',
+            });
+            return;
+          }
+          rwfRate = fetched.rates.RWF;
+        }
+      }
+
+      const rwfSuggestedAmount =
+        resultCurrency === 'RWF'
+          ? truncateTo2Decimals(adj.suggestedAmount)
+          : truncateTo2Decimals(adj.suggestedAmount / rwfRate);
+
       let actionDetail = '';
       if (adj.targetType === 'budget_item' && adj.targetId) {
         const item = budgetItems.find((b) => b.id === adj.targetId);
         if (!item) return;
-        const prevAmount = item.plannedAmount;
+        const prevAmountRwf = item.plannedAmount;
+        const prevDisplay =
+          resultCurrency === 'RWF'
+            ? prevAmountRwf
+            : convertAmountWithFx(prevAmountRwf, 'RWF', resultCurrency, { RWF: rwfRate }).converted;
         await saveBudgetItem(user.uid, {
           id: item.id,
           month: item.month,
           category: item.category,
           title: item.title,
-          plannedAmount: adj.suggestedAmount,
+          plannedAmount: rwfSuggestedAmount,
           spentAmount: item.spentAmount,
           personId: item.personId,
           businessId: item.businessId,
@@ -162,16 +236,16 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
           carriedFromMonth: item.carriedFromMonth,
           sortOrder: item.sortOrder,
         });
-        actionDetail = `${item.title}: ${formatMoney(prevAmount, currency)} → ${formatMoney(adj.suggestedAmount, currency)}`;
+        actionDetail = `${item.title}: ${formatMoney(prevDisplay, resultCurrency)} → ${formatMoney(adj.suggestedAmount, resultCurrency)}`;
         pushToast({
-          message: `Updated ${item.title} to ${formatMoney(adj.suggestedAmount, currency)}`,
+          message: `Updated ${item.title} to ${formatMoney(adj.suggestedAmount, resultCurrency)}`,
           tone: 'success',
         });
       } else if (adj.targetType === 'category_limit' && adj.category) {
-        await updateCategoryLimit(user.uid, activeMonth, adj.category, adj.suggestedAmount);
-        actionDetail = `${strings.budget.categories[adj.category]} limit: ${formatMoney(adj.suggestedAmount, currency)}`;
+        await updateCategoryLimit(user.uid, activeMonth, adj.category, rwfSuggestedAmount);
+        actionDetail = `${strings.budget.categories[adj.category]} limit: ${formatMoney(adj.suggestedAmount, resultCurrency)}`;
         pushToast({
-          message: `Set ${strings.budget.categories[adj.category]} cap to ${formatMoney(adj.suggestedAmount, currency)}`,
+          message: `Set ${strings.budget.categories[adj.category]} cap to ${formatMoney(adj.suggestedAmount, resultCurrency)}`,
           tone: 'success',
         });
       } else {
@@ -396,9 +470,15 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
                               {typeof adj.suggestedAmount === 'number' && (
                                 <span className="font-money text-[11px] font-semibold text-[#0D7A5F] dark:text-emerald-400">
                                   {typeof adj.currentAmount === 'number'
-                                    ? `${formatMoney(adj.currentAmount, currency, { compact: true })} → `
+                                    ? `${formatMoney(adj.currentAmount, resultCurrency, {
+                                        compact: resultCurrency === currency,
+                                        withSymbol: resultCurrency !== currency,
+                                      })} → `
                                     : '→ '}
-                                  {formatMoney(adj.suggestedAmount, currency, { compact: true })}
+                                  {formatMoney(adj.suggestedAmount, resultCurrency, {
+                                    compact: resultCurrency === currency,
+                                    withSymbol: resultCurrency !== currency,
+                                  })}
                                 </span>
                               )}
                             </div>

@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Globe,
   History,
   Loader2,
   LogOut,
@@ -39,9 +40,11 @@ import {
 } from '@shared/schemas';
 import { AiAnalysisHistorySheet } from '../components/AiAnalysisHistorySheet';
 import { BottomSheet } from '../components/BottomSheet';
+import { FxRatesSheet } from '../components/FxRatesSheet';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { auth, db } from '../lib/firebase';
+import { fetchFrankfurterRatesToBase, useDisplayFx } from '../lib/fxRates';
 import {
   archiveAccount,
   archiveBusiness,
@@ -49,6 +52,8 @@ import {
   createOrUpdateAccount,
   deleteAccount,
   deleteBusiness,
+  deleteIncomeSource,
+  deleteIncomeStream,
   deletePerson,
   exportUserSnapshot,
   loadDemoData,
@@ -113,6 +118,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     recurringTransactions,
     debts,
     tasks,
+    expectedIncomeEvents,
     transactions,
     activityLogs,
     aiAnalyses,
@@ -130,6 +136,8 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const busyRecurringId = useBudgetStore((s) => s.busyRecurringId);
   const busyRecurringAction = useBudgetStore((s) => s.busyRecurringAction);
   const currency = profile?.currency || 'RWF';
+  const displayFx = useDisplayFx(currency, accounts, transactions);
+  const [fxSheetOpen, setFxSheetOpen] = useState(false);
 
   const [sheet, setSheet] = useState<ManageSheet>(null);
   const [resetInput, setResetInput] = useState('');
@@ -140,11 +148,11 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const [savingStream, setSavingStream] = useState(false);
   const [savingSource, setSavingSource] = useState(false);
   const [busyEntityId, setBusyEntityId] = useState<string | null>(null);
-  const [busyEntityAction, setBusyEntityAction] = useState<'archive' | 'restore' | 'delete' | null>(null);
+  const [busyEntityAction, setBusyEntityAction] = useState<'archive' | 'restore' | 'delete' | 'toggle' | null>(null);
   const [busyRefAction, setBusyRefAction] = useState<'archive' | 'delete' | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [pendingRefAction, setPendingRefAction] = useState<{
-    kind: 'account' | 'person' | 'business';
+    kind: 'account' | 'person' | 'business' | 'income_stream' | 'income_source';
     id: string;
     name: string;
     refs: number;
@@ -154,7 +162,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const [editingAccId, setEditingAccId] = useState<string | null>(null);
   const [accName, setAccName] = useState('');
   const [accType, setAccType] = useState<AccountType>('mobile_money');
-  const [accCurrency, setAccCurrency] = useState<CurrencyCode>(currency);
+  const [accCurrency, setAccCurrency] = useState<CurrencyCode>('RWF');
   const [accOpening, setAccOpening] = useState('');
   const [accBal, setAccBal] = useState('');
 
@@ -167,12 +175,18 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   const [bizName, setBizName] = useState('');
   const [bizNote, setBizNote] = useState('');
 
+  const [editingStreamId, setEditingStreamId] = useState<string | null>(null);
   const [streamName, setStreamName] = useState('');
   const [streamAmt, setStreamAmt] = useState('');
   const [streamFreq, setStreamFreq] = useState<IncomeFrequency>('monthly');
+  const [streamNextDueDate, setStreamNextDueDate] = useState(getDateKey());
+  const [streamActive, setStreamActive] = useState(true);
+
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [sourceStreamId, setSourceStreamId] = useState('');
   const [sourceName, setSourceName] = useState('');
   const [sourceBizId, setSourceBizId] = useState('');
+  const [sourceAmt, setSourceAmt] = useState('');
 
   // Scheduled recurring edit state
   const [editingRec, setEditingRec] = useState<RecurringTransaction | null>(null);
@@ -191,7 +205,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     setEditingAccId(null);
     setAccName('');
     setAccType('mobile_money');
-    setAccCurrency(currency);
+    setAccCurrency('RWF');
     setAccOpening('');
     setAccBal('');
   };
@@ -207,6 +221,23 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
     setEditingBizId(null);
     setBizName('');
     setBizNote('');
+  };
+
+  const resetStreamForm = () => {
+    setEditingStreamId(null);
+    setStreamName('');
+    setStreamAmt('');
+    setStreamFreq('monthly');
+    setStreamNextDueDate(getDateKey());
+    setStreamActive(true);
+  };
+
+  const resetSourceForm = () => {
+    setEditingSourceId(null);
+    setSourceStreamId('');
+    setSourceName('');
+    setSourceBizId('');
+    setSourceAmt('');
   };
 
   const resetScheduleForm = () => {
@@ -335,10 +366,19 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
   };
 
   const exportCsv = () => {
-    const header = 'date,type,amount,accountId,note,businessId,taskId\n';
+    const header = 'date,type,amount,currency,accountId,note,businessId,taskId\n';
     const rows = transactions
       .map((t) =>
-        [t.date, t.type, t.amount, t.accountId, JSON.stringify(t.note || ''), t.businessId || '', t.taskId || ''].join(','),
+        [
+          t.date,
+          t.type,
+          t.amount,
+          t.currency || displayFx.getAccountCurrency(t.accountId),
+          t.accountId,
+          JSON.stringify(t.note || ''),
+          t.businessId || '',
+          t.taskId || '',
+        ].join(','),
       )
       .join('\n');
     const blob = new Blob([header + rows], { type: 'text/csv;charset=utf-8;' });
@@ -414,26 +454,44 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             {profile.email} · {profile.timezone}
           </p>
         </div>
-        <select
-          aria-label="Currency"
-          disabled={busyAction === 'currency'}
-          value={currency}
-          onChange={async (e) => {
-            setBusyAction('currency');
-            try {
-              await updateUserProfile(user.uid, { currency: e.target.value as CurrencyCode });
-            } finally {
-              setBusyAction(null);
-            }
-          }}
-          className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-xs font-semibold disabled:opacity-50"
-        >
-          {(Object.keys(CURRENCY_META) as CurrencyCode[]).map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
+        <div className="flex items-center gap-2">
+          {displayFx.needsFx && (
+            <button
+              type="button"
+              onClick={() => setFxSheetOpen(true)}
+              className="min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-[#0D7A5F] dark:text-emerald-400 inline-flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              FX
+            </button>
+          )}
+          <select
+            aria-label="Currency"
+            disabled={busyAction === 'currency'}
+            value={currency}
+            onChange={async (e) => {
+              const nextCur = e.target.value as CurrencyCode;
+              setBusyAction('currency');
+              try {
+                await updateUserProfile(user.uid, { currency: nextCur });
+                void fetchFrankfurterRatesToBase(nextCur);
+                pushToast({
+                  message: `Display currency set to ${nextCur} (saved ledger figures unchanged)`,
+                  tone: 'success',
+                });
+              } finally {
+                setBusyAction(null);
+              }
+            }}
+            className="min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-3 text-xs font-semibold disabled:opacity-50"
+          >
+            {(Object.keys(CURRENCY_META) as CurrencyCode[]).map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </div>
       </section>
 
       {/* Manage Lists */}
@@ -718,7 +776,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
 
           <div className="space-y-2">
             {activeAccounts.map((a) => {
-              const accCur = a.currency || currency;
+              const accCur = a.currency || 'RWF';
               const refs =
                 transactions.filter((t) => t.accountId === a.id || t.toAccountId === a.id).length +
                 recurringTransactions.filter((r) => r.accountId === a.id || r.toAccountId === a.id).length;
@@ -742,6 +800,12 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                         withSymbol: true,
                         signed: a.currentBalance < 0,
                       })}
+                      {accCur !== currency && (
+                        <span className="text-slate-400">
+                          {' · ≈ '}
+                          {displayFx.format(a.currentBalance, accCur, { compact: true })}
+                        </span>
+                      )}
                     </div>
                   </Link>
                   <div className="flex items-center gap-1 shrink-0">
@@ -752,7 +816,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                         setEditingAccId(a.id);
                         setAccName(a.name);
                         setAccType(a.type);
-                        setAccCurrency(a.currency || currency);
+                        setAccCurrency(a.currency || 'RWF');
                         setAccOpening(String(a.openingBalance));
                         setAccBal(String(a.currentBalance));
                       }}
@@ -827,12 +891,15 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
               </button>
               {showArchived && (
                 <div className="mt-2 space-y-2">
-                  {archivedAccounts.map((a) => (
+                  {archivedAccounts.map((a) => {
+                    const accCur = a.currency || 'RWF';
+                    return (
                     <div key={a.id} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/70 dark:border-slate-800/70 px-3.5 py-2 opacity-75">
                       <Link to={`/account/${a.id}`} onClick={() => setSheet(null)} className="min-w-0 flex-1">
                         <div className="text-xs font-medium truncate">{a.name}</div>
                         <div className="text-[11px] font-money text-slate-500">
-                          {formatMoney(a.currentBalance, a.currency || currency, { withSymbol: true })}
+                          {formatMoney(a.currentBalance, accCur, { withSymbol: true })}
+                          {accCur !== currency && ` · ≈ ${displayFx.format(a.currentBalance, accCur, { compact: true })}`}
                         </div>
                       </Link>
                       <button
@@ -859,7 +926,8 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                         {busyEntityId === a.id && busyEntityAction === 'restore' ? 'Restoring...' : 'Restore'}
                       </button>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -942,7 +1010,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                       id: editingAccId || undefined,
                       name: accName.trim(),
                       type: accType,
-                      currency: accCurrency === currency ? undefined : accCurrency,
+                      currency: accCurrency,
                       openingBalance: openBal,
                       currentBalance: bal,
                     });
@@ -1500,31 +1568,291 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
       </BottomSheet>
 
       {/* Manage Income Streams & Sources */}
-      <BottomSheet open={sheet === 'streams'} onClose={() => setSheet(null)} title="Income streams & sources">
+      <BottomSheet
+        open={sheet === 'streams'}
+        onClose={() => {
+          setSheet(null);
+          resetStreamForm();
+          resetSourceForm();
+          setPendingRefAction(null);
+        }}
+        title="Income streams & sources"
+      >
         <div className="space-y-4">
-          <div className="space-y-2">
-            {incomeStreams.map((s) => (
-              <div key={s.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
-                <div className="flex justify-between font-semibold">
-                  <span>{s.name}</span>
-                  <span className="font-money">{formatMoney(s.expectedAmount, currency)} · {s.frequency}</span>
-                </div>
-                <div className="mt-1 text-slate-500">
-                  Sources: {incomeSources.filter((src) => src.streamId === s.id).map((src) => src.name).join(', ') || 'None'}
-                </div>
+          {(pendingRefAction?.kind === 'income_stream' || pendingRefAction?.kind === 'income_source') && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 p-3 space-y-2">
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                <span className="font-semibold">{pendingRefAction.name}</span>{' '}
+                {pendingRefAction.kind === 'income_stream'
+                  ? `has ${pendingRefAction.refs} linked source/entry record${pendingRefAction.refs === 1 ? '' : 's'}. Deleting removes the stream and its sources (past transactions stay intact).`
+                  : `is referenced by ${pendingRefAction.refs} record${pendingRefAction.refs === 1 ? '' : 's'}. Deleting removes this source from pickers (past transactions stay intact).`}
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={busyRefAction !== null}
+                  onClick={() => setPendingRefAction(null)}
+                  className="min-h-[36px] rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busyRefAction !== null}
+                  onClick={async () => {
+                    setBusyRefAction('delete');
+                    try {
+                      if (pendingRefAction.kind === 'income_stream') {
+                        await deleteIncomeStream(user.uid, pendingRefAction.id);
+                        if (editingStreamId === pendingRefAction.id) resetStreamForm();
+                        pushToast({ message: 'Income stream deleted', tone: 'neutral' });
+                      } else {
+                        await deleteIncomeSource(user.uid, pendingRefAction.id);
+                        if (editingSourceId === pendingRefAction.id) resetSourceForm();
+                        pushToast({ message: 'Income source deleted', tone: 'neutral' });
+                      }
+                      setPendingRefAction(null);
+                    } finally {
+                      setBusyRefAction(null);
+                    }
+                  }}
+                  className="min-h-[36px] rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1"
+                >
+                  {busyRefAction === 'delete' && <Loader2 className="w-3 h-3 animate-spin" />}
+                  {busyRefAction === 'delete' ? 'Deleting...' : 'Delete permanently'}
+                </button>
               </div>
-            ))}
-          </div>
+            </div>
+          )}
+
+          {incomeStreams.length === 0 ? (
+            <div className="py-4 text-center text-xs text-slate-500 dark:text-slate-400">
+              No income streams yet. Add a stream below to track expected paydays and sources.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {incomeStreams.map((s) => {
+                const childSources = incomeSources.filter((src) => src.streamId === s.id);
+                const streamRefs =
+                  childSources.length +
+                  transactions.filter((t) => t.incomeStreamId === s.id).length +
+                  debts.filter((d) => d.incomeStreamId === s.id).length +
+                  expectedIncomeEvents.filter((ev) => ev.streamId === s.id).length +
+                  recurringTransactions.filter((r) => r.incomeStreamId === s.id).length;
+                const isStreamBusy = busyEntityId === s.id;
+                return (
+                  <div
+                    key={s.id}
+                    className={`rounded-xl border p-3 text-xs space-y-2 ${
+                      s.active
+                        ? 'border-slate-200 dark:border-slate-800'
+                        : 'border-slate-200/70 dark:border-slate-800/70 opacity-70'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">{s.name}</span>
+                          {!s.active && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-medium text-slate-500">
+                              Paused
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-slate-500 font-money">
+                          {displayFx.format(s.expectedAmount, 'RWF', { withSymbol: true })} · {s.frequency} · Next{' '}
+                          {s.nextDueDate}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={isStreamBusy}
+                          aria-label={`Edit ${s.name}`}
+                          onClick={() => {
+                            setEditingStreamId(s.id);
+                            setStreamName(s.name);
+                            setStreamAmt(String(s.expectedAmount));
+                            setStreamFreq(s.frequency);
+                            setStreamNextDueDate(s.nextDueDate);
+                            setStreamActive(s.active);
+                          }}
+                          className="p-1.5 text-slate-400 hover:text-[#0D7A5F] disabled:opacity-50"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isStreamBusy}
+                          aria-label={s.active ? `Pause ${s.name}` : `Resume ${s.name}`}
+                          onClick={async () => {
+                            setBusyEntityId(s.id);
+                            setBusyEntityAction('toggle');
+                            try {
+                              await saveIncomeStream(user.uid, {
+                                id: s.id,
+                                name: s.name,
+                                expectedAmount: s.expectedAmount,
+                                frequency: s.frequency,
+                                nextDueDate: s.nextDueDate,
+                                active: !s.active,
+                              });
+                              pushToast({
+                                message: s.active ? `${s.name} paused` : `${s.name} resumed`,
+                                tone: 'neutral',
+                              });
+                            } finally {
+                              setBusyEntityId(null);
+                              setBusyEntityAction(null);
+                            }
+                          }}
+                          className="p-1.5 text-slate-400 hover:text-amber-600 disabled:opacity-50"
+                        >
+                          {isStreamBusy && busyEntityAction === 'toggle' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : s.active ? (
+                            <Pause className="w-3.5 h-3.5" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isStreamBusy}
+                          aria-label={`Delete ${s.name}`}
+                          onClick={async () => {
+                            if (streamRefs > 0) {
+                              setPendingRefAction({
+                                kind: 'income_stream',
+                                id: s.id,
+                                name: s.name,
+                                refs: streamRefs,
+                              });
+                              return;
+                            }
+                            setBusyEntityId(s.id);
+                            setBusyEntityAction('delete');
+                            try {
+                              await deleteIncomeStream(user.uid, s.id);
+                              if (editingStreamId === s.id) resetStreamForm();
+                              pushToast({ message: 'Income stream deleted', tone: 'neutral' });
+                            } finally {
+                              setBusyEntityId(null);
+                              setBusyEntityAction(null);
+                            }
+                          }}
+                          className="p-1.5 text-slate-400 hover:text-red-500 disabled:opacity-50"
+                        >
+                          {isStreamBusy && busyEntityAction === 'delete' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {childSources.length === 0 ? (
+                      <div className="text-[11px] text-slate-400">No sources linked yet</div>
+                    ) : (
+                      <div className="space-y-1 pt-1.5 border-t border-slate-100 dark:border-slate-800/80">
+                        {childSources.map((src) => {
+                          const linkedBiz = src.businessId
+                            ? businesses.find((b) => b.id === src.businessId)?.name
+                            : undefined;
+                          const srcRefs =
+                            transactions.filter((t) => t.incomeSourceId === src.id).length +
+                            debts.filter((d) => d.incomeSourceId === src.id).length +
+                            expectedIncomeEvents.filter((ev) => ev.sourceId === src.id).length +
+                            recurringTransactions.filter((r) => r.incomeSourceId === src.id).length;
+                          const isSrcBusy = busyEntityId === src.id;
+                          return (
+                            <div
+                              key={src.id}
+                              className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 px-2.5 py-1.5"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-medium text-slate-700 dark:text-slate-200">{src.name}</span>
+                                {linkedBiz && <span className="text-slate-400"> · {linkedBiz}</span>}
+                                {src.expectedAmount !== undefined && (
+                                  <span className="text-slate-500 font-money">
+                                    {' · '}
+                                    {displayFx.format(src.expectedAmount, 'RWF', { compact: true })}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={isSrcBusy}
+                                  aria-label={`Edit ${src.name}`}
+                                  onClick={() => {
+                                    setEditingSourceId(src.id);
+                                    setSourceStreamId(src.streamId);
+                                    setSourceName(src.name);
+                                    setSourceBizId(src.businessId || '');
+                                    setSourceAmt(src.expectedAmount !== undefined ? String(src.expectedAmount) : '');
+                                  }}
+                                  className="p-1 text-slate-400 hover:text-[#0D7A5F] disabled:opacity-50"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSrcBusy}
+                                  aria-label={`Delete ${src.name}`}
+                                  onClick={async () => {
+                                    if (srcRefs > 0) {
+                                      setPendingRefAction({
+                                        kind: 'income_source',
+                                        id: src.id,
+                                        name: src.name,
+                                        refs: srcRefs,
+                                      });
+                                      return;
+                                    }
+                                    setBusyEntityId(src.id);
+                                    setBusyEntityAction('delete');
+                                    try {
+                                      await deleteIncomeSource(user.uid, src.id);
+                                      if (editingSourceId === src.id) resetSourceForm();
+                                      pushToast({ message: 'Income source deleted', tone: 'neutral' });
+                                    } finally {
+                                      setBusyEntityId(null);
+                                      setBusyEntityAction(null);
+                                    }
+                                  }}
+                                  className="p-1 text-slate-400 hover:text-red-500 disabled:opacity-50"
+                                >
+                                  {isSrcBusy && busyEntityAction === 'delete' ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-            <div className="text-xs font-semibold">New stream</div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              {editingStreamId ? 'Edit stream' : 'New stream'}
+            </div>
+            <div className="grid grid-cols-12 gap-2">
               <input
                 type="text"
                 value={streamName}
                 onChange={(e) => setStreamName(e.target.value)}
                 placeholder="Stream name"
-                className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+                className="col-span-5 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
               />
               <input
                 type="number"
@@ -1533,13 +1861,13 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                 step="0.01"
                 value={streamAmt}
                 onChange={(e) => setStreamAmt(e.target.value)}
-                placeholder="Expected"
-                className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs font-money"
+                placeholder="Expected (RWF)"
+                className="col-span-4 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs font-money"
               />
               <select
                 value={streamFreq}
                 onChange={(e) => setStreamFreq(e.target.value as IncomeFrequency)}
-                className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
+                className="col-span-3 min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
               >
                 <option value="weekly">Weekly</option>
                 <option value="biweekly">2 weeks</option>
@@ -1548,45 +1876,87 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                 <option value="one_off">One-off</option>
               </select>
             </div>
-            <button
-              type="button"
-              disabled={savingStream || !streamName.trim()}
-              onClick={async () => {
-                if (!streamName.trim() || savingStream) return;
-                setSavingStream(true);
-                try {
-                  await saveIncomeStream(user.uid, {
-                    name: streamName.trim(),
-                    expectedAmount: parseDecimalInput(streamAmt),
-                    frequency: streamFreq,
-                    nextDueDate: getDateKey(),
-                  });
-                  setStreamName('');
-                  setStreamAmt('');
-                  setStreamFreq('monthly');
-                  pushToast({ message: 'Income stream added', tone: 'success' });
-                } finally {
-                  setSavingStream(false);
-                }
-              }}
-              className="w-full min-h-[40px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
-            >
-              {savingStream && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {savingStream ? 'Adding...' : 'Add stream'}
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="date"
+                aria-label="Stream next due date"
+                value={streamNextDueDate}
+                onChange={(e) => setStreamNextDueDate(e.target.value)}
+                className="min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => setStreamActive((v) => !v)}
+                className="min-h-[38px] rounded-xl border border-slate-200 dark:border-slate-700 px-3 text-xs font-medium text-left"
+              >
+                Status: {streamActive ? 'Active' : 'Paused'}
+              </button>
+            </div>
+            <div className={`grid gap-2 ${editingStreamId ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              {editingStreamId && (
+                <button
+                  type="button"
+                  disabled={savingStream}
+                  onClick={resetStreamForm}
+                  className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={savingStream || !streamName.trim()}
+                onClick={async () => {
+                  if (!streamName.trim() || savingStream) return;
+                  setSavingStream(true);
+                  try {
+                    await saveIncomeStream(user.uid, {
+                      id: editingStreamId || undefined,
+                      name: streamName.trim(),
+                      expectedAmount: parseDecimalInput(streamAmt),
+                      frequency: streamFreq,
+                      nextDueDate: streamNextDueDate || getDateKey(),
+                      active: streamActive,
+                    });
+                    pushToast({
+                      message: editingStreamId ? 'Income stream updated' : 'Income stream added',
+                      tone: 'success',
+                    });
+                    resetStreamForm();
+                  } finally {
+                    setSavingStream(false);
+                  }
+                }}
+                className="min-h-[40px] rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+              >
+                {savingStream && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {savingStream
+                  ? editingStreamId
+                    ? 'Saving...'
+                    : 'Adding...'
+                  : editingStreamId
+                    ? 'Save stream'
+                    : 'Add stream'}
+              </button>
+            </div>
           </div>
 
           {incomeStreams.length > 0 && (
             <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
-              <div className="text-xs font-semibold">Add source to stream</div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {editingSourceId ? 'Edit source' : 'Add source to stream'}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
                 <select
+                  aria-label="Stream for source"
                   value={sourceStreamId || incomeStreams[0]?.id}
                   onChange={(e) => setSourceStreamId(e.target.value)}
                   className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
                 >
                   {incomeStreams.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
                   ))}
                 </select>
                 <input
@@ -1597,42 +1967,77 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                   className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs"
                 />
                 <select
+                  aria-label="Linked business"
                   value={sourceBizId}
                   onChange={(e) => setSourceBizId(e.target.value)}
                   className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] px-2 text-xs"
                 >
                   <option value="">No biz</option>
                   {activeBusinesses.map((b) => (
-                    <option key={b.id} value={b.id}>{b.name}</option>
+                    <option key={b.id} value={b.id}>
+                      {b.name}
+                    </option>
                   ))}
                 </select>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  step="0.01"
+                  value={sourceAmt}
+                  onChange={(e) => setSourceAmt(e.target.value)}
+                  placeholder="Expected (RWF, opt.)"
+                  className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-2.5 text-xs font-money"
+                />
               </div>
-              <button
-                type="button"
-                disabled={savingSource || !sourceName.trim()}
-                onClick={async () => {
-                  const sid = sourceStreamId || incomeStreams[0]?.id;
-                  if (!sid || !sourceName.trim() || savingSource) return;
-                  setSavingSource(true);
-                  try {
-                    await saveIncomeSource(user.uid, {
-                      streamId: sid,
-                      name: sourceName.trim(),
-                      businessId: sourceBizId || undefined,
-                    });
-                    setSourceName('');
-                    setSourceStreamId('');
-                    setSourceBizId('');
-                    pushToast({ message: 'Source added', tone: 'success' });
-                  } finally {
-                    setSavingSource(false);
-                  }
-                }}
-                className="w-full min-h-[40px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
-              >
-                {savingSource && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {savingSource ? 'Adding...' : 'Add source'}
-              </button>
+              <div className={`grid gap-2 ${editingSourceId ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                {editingSourceId && (
+                  <button
+                    type="button"
+                    disabled={savingSource}
+                    onClick={resetSourceForm}
+                    className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={savingSource || !sourceName.trim()}
+                  onClick={async () => {
+                    const sid = sourceStreamId || incomeStreams[0]?.id;
+                    if (!sid || !sourceName.trim() || savingSource) return;
+                    setSavingSource(true);
+                    try {
+                      const parsedSrcAmt = sourceAmt.trim() ? parseDecimalInput(sourceAmt) : undefined;
+                      await saveIncomeSource(user.uid, {
+                        id: editingSourceId || undefined,
+                        streamId: sid,
+                        name: sourceName.trim(),
+                        businessId: sourceBizId || undefined,
+                        expectedAmount: parsedSrcAmt,
+                      });
+                      pushToast({
+                        message: editingSourceId ? 'Source updated' : 'Source added',
+                        tone: 'success',
+                      });
+                      resetSourceForm();
+                    } finally {
+                      setSavingSource(false);
+                    }
+                  }}
+                  className="min-h-[40px] rounded-xl bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                >
+                  {savingSource && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {savingSource
+                    ? editingSourceId
+                      ? 'Saving...'
+                      : 'Adding...'
+                    : editingSourceId
+                      ? 'Save source'
+                      : 'Add source'}
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -1728,7 +2133,9 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block text-xs font-medium text-slate-500 mb-1">Amount ({currency})</label>
+                <label className="block text-xs font-medium text-slate-500 mb-1">
+                  Amount ({displayFx.getAccountCurrency(recAccountId || editingRec.accountId)})
+                </label>
                 <input
                   type="number"
                   inputMode="decimal"
@@ -1824,7 +2231,9 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
         ) : (
           <div className="space-y-2.5">
             {recurringTransactions.map((rec) => {
-              const accName = accounts.find((a) => a.id === rec.accountId)?.name || '';
+              const recAcc = accounts.find((a) => a.id === rec.accountId);
+              const accName = recAcc?.name || '';
+              const recCur = recAcc?.currency || 'RWF';
               const isRowBusy = busyRecurringId === rec.id;
               const leadDays = rec.reminderDaysBefore ?? 2;
               return (
@@ -1842,7 +2251,7 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
                         {rec.title}
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400 font-money mt-0.5">
-                        {formatMoney(rec.amount, currency, { withSymbol: true })} · {rec.frequency} · Next {rec.nextDueDate}
+                        {displayFx.format(rec.amount, recCur, { withSymbol: true })} · {rec.frequency} · Next {rec.nextDueDate}
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5">
                         {strings.add.types[rec.type]} {accName ? `· ${accName}` : ''} · {rec.autoPost ? 'Auto-post' : 'Remind'} ·{' '}
@@ -2032,6 +2441,24 @@ export const MePage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ dat
           </button>
         </div>
       </BottomSheet>
+
+      <FxRatesSheet
+        open={fxSheetOpen}
+        onClose={() => setFxSheetOpen(false)}
+        baseCurrency={currency}
+        activeCurrencies={Array.from(
+          new Set<CurrencyCode>([
+            'RWF',
+            ...accounts.map((a) => a.currency || 'RWF'),
+            ...transactions.map((t) => displayFx.getTxCurrency(t)),
+          ]),
+        ).filter((c) => c !== currency)}
+        snapshot={displayFx.fx.snapshot}
+        loading={displayFx.fx.loading}
+        error={displayFx.fx.error}
+        onRefresh={displayFx.fx.refreshLiveRates}
+        onSetCustomRate={displayFx.fx.setCustomRate}
+      />
     </div>
   );
 };

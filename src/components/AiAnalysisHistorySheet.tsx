@@ -12,15 +12,22 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { formatMoney, formatMonthLabel } from '@shared/finance';
+import {
+  convertAmountWithFx,
+  formatMoney,
+  formatMonthLabel,
+  truncateTo2Decimals,
+} from '@shared/finance';
 import { strings } from '@shared/i18n';
 import type {
   AiAnalysisAdjustment,
   AiAnalysisLog,
   BudgetItem,
+  CurrencyCode,
 } from '@shared/schemas';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { db } from '../lib/firebase';
+import { fetchFrankfurterRatesToBase, readStoredFx, useDisplayFx } from '../lib/fxRates';
 import {
   deleteAiAnalysisLog,
   recordAiAnalysisAction,
@@ -84,9 +91,20 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
   activeMonth,
   initialAnalysisId = null,
 }) => {
-  const { user, aiAnalyses, budgetItems, profile } = data;
+  const { user, aiAnalyses, budgetItems, profile, accounts, transactions } = data;
   const pushToast = useUiStore((s) => s.pushToast);
   const currency = profile?.currency || 'RWF';
+  const displayFx = useDisplayFx(currency, accounts, transactions);
+
+  const formatLogMoney = (amount: number, logCurrency: CurrencyCode) => {
+    if (logCurrency === currency) {
+      return formatMoney(amount, currency, { compact: true });
+    }
+    if (displayFx.fx.snapshot.rates[logCurrency]) {
+      return formatMoney(displayFx.convertValue(amount, logCurrency), currency, { compact: true });
+    }
+    return formatMoney(amount, logCurrency, { compact: true, withSymbol: true });
+  };
 
   const [filter, setFilter] = useState<HistoryFilter>(activeMonth ? 'month' : 'all');
   const [selectedId, setSelectedId] = useState<string | null>(initialAnalysisId);
@@ -132,8 +150,34 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
   const handleApply = async (log: AiAnalysisLog, adj: AiAnalysisAdjustment) => {
     if (!user || typeof adj.suggestedAmount !== 'number') return;
     const key = `apply_${adj.id}`;
+    const logCurrency: CurrencyCode = log.currency || 'RWF';
     setBusyKey(key);
     try {
+      let rwfRate = 1;
+      if (logCurrency !== 'RWF') {
+        const storedRate =
+          (logCurrency === currency ? displayFx.fx.snapshot.rates.RWF : undefined) ||
+          readStoredFx(logCurrency).rates.RWF;
+        if (storedRate && Number.isFinite(storedRate) && storedRate > 0) {
+          rwfRate = storedRate;
+        } else {
+          const fetched = await fetchFrankfurterRatesToBase(logCurrency);
+          if (!fetched.rates.RWF || !Number.isFinite(fetched.rates.RWF) || fetched.rates.RWF <= 0) {
+            pushToast({
+              message: `Could not fetch live ${logCurrency} to RWF rate. Try again.`,
+              tone: 'error',
+            });
+            return;
+          }
+          rwfRate = fetched.rates.RWF;
+        }
+      }
+
+      const rwfSuggestedAmount =
+        logCurrency === 'RWF'
+          ? truncateTo2Decimals(adj.suggestedAmount)
+          : truncateTo2Decimals(adj.suggestedAmount / rwfRate);
+
       let actionDetail = '';
       if (adj.targetType === 'budget_item' && adj.targetId) {
         let item =
@@ -155,13 +199,17 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
           });
           return;
         }
-        const prevAmount = item.plannedAmount;
+        const prevAmountRwf = item.plannedAmount;
+        const prevDisplay =
+          logCurrency === 'RWF'
+            ? prevAmountRwf
+            : convertAmountWithFx(prevAmountRwf, 'RWF', logCurrency, { RWF: rwfRate }).converted;
         await saveBudgetItem(user.uid, {
           id: item.id,
           month: item.month,
           category: item.category,
           title: item.title,
-          plannedAmount: adj.suggestedAmount,
+          plannedAmount: rwfSuggestedAmount,
           spentAmount: item.spentAmount,
           personId: item.personId,
           businessId: item.businessId,
@@ -170,10 +218,10 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
           carriedFromMonth: item.carriedFromMonth,
           sortOrder: item.sortOrder,
         });
-        actionDetail = `${item.title}: ${formatMoney(prevAmount, log.currency)} → ${formatMoney(adj.suggestedAmount, log.currency)}`;
+        actionDetail = `${item.title}: ${formatMoney(prevDisplay, logCurrency)} → ${formatMoney(adj.suggestedAmount, logCurrency)}`;
       } else if (adj.targetType === 'category_limit' && adj.category) {
-        await updateCategoryLimit(user.uid, log.month, adj.category, adj.suggestedAmount);
-        actionDetail = `${strings.budget.categories[adj.category]} limit (${formatMonthLabel(log.month)}): ${formatMoney(adj.suggestedAmount, log.currency)}`;
+        await updateCategoryLimit(user.uid, log.month, adj.category, rwfSuggestedAmount);
+        actionDetail = `${strings.budget.categories[adj.category]} limit (${formatMonthLabel(log.month)}): ${formatMoney(adj.suggestedAmount, logCurrency)}`;
       } else {
         return;
       }
@@ -335,6 +383,12 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
               >
                 {selectedLog.reviewed ? 'Reviewed' : 'Needs review'}
               </span>
+              {(selectedLog.currency || 'RWF') !== currency && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Logged in {selectedLog.currency || 'RWF'}</span>
+                </>
+              )}
             </div>
             <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
               {selectedLog.headline}
@@ -349,19 +403,19 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
             <div>
               <div className="text-[11px] text-slate-500">Earned</div>
               <div className="font-money text-xs font-semibold text-slate-900 dark:text-slate-100">
-                {formatMoney(selectedLog.snapshot.earned, selectedLog.currency, { compact: true })}
+                {formatLogMoney(selectedLog.snapshot.earned, selectedLog.currency || 'RWF')}
               </div>
             </div>
             <div>
               <div className="text-[11px] text-slate-500">Spent</div>
               <div className="font-money text-xs font-semibold text-slate-900 dark:text-slate-100">
-                {formatMoney(selectedLog.snapshot.spent, selectedLog.currency, { compact: true })}
+                {formatLogMoney(selectedLog.snapshot.spent, selectedLog.currency || 'RWF')}
               </div>
             </div>
             <div>
               <div className="text-[11px] text-slate-500">Charges</div>
               <div className="font-money text-xs font-semibold text-slate-900 dark:text-slate-100">
-                {formatMoney(selectedLog.snapshot.totalCharges, selectedLog.currency, { compact: true })}
+                {formatLogMoney(selectedLog.snapshot.totalCharges, selectedLog.currency || 'RWF')}
               </div>
             </div>
             <div>
@@ -425,9 +479,9 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
                             {typeof adj.suggestedAmount === 'number' && (
                               <span className="font-money text-[11px] font-semibold text-[#0D7A5F] dark:text-emerald-400">
                                 {typeof adj.currentAmount === 'number'
-                                  ? `${formatMoney(adj.currentAmount, selectedLog.currency, { compact: true })} → `
+                                  ? `${formatLogMoney(adj.currentAmount, selectedLog.currency || 'RWF')} → `
                                   : '→ '}
-                                {formatMoney(adj.suggestedAmount, selectedLog.currency, { compact: true })}
+                                {formatLogMoney(adj.suggestedAmount, selectedLog.currency || 'RWF')}
                               </span>
                             )}
                           </div>
@@ -513,7 +567,7 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
                 maxLength={280}
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
-                placeholder="e.g. Moving RWF 15,000 from dining to savings"
+                placeholder={`e.g. Moving ${displayFx.format(15000, 'RWF', { withSymbol: true })} from dining to savings`}
                 className="flex-1 min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-xs"
               />
               <button
@@ -642,7 +696,7 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-money">
-                      <span>Spent {formatMoney(log.snapshot.spent, log.currency || currency, { compact: true })}</span>
+                      <span>Spent {formatLogMoney(log.snapshot.spent, log.currency || 'RWF')}</span>
                       <span aria-hidden="true">·</span>
                       <span>{appliedCount} applied</span>
                       <span aria-hidden="true">·</span>

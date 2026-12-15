@@ -35,6 +35,7 @@ export interface AiBudgetAdjustment {
 
 export interface AiInsightsResult {
   analysisId?: string;
+  currency?: CurrencyCode;
   headline: string;
   summary: string;
   habits: AiHabitInsight[];
@@ -189,7 +190,7 @@ export function buildAiInsightsPayload(params: {
 
 function getCacheKey(uid: string, payload: AiInsightsPayload): string {
   const plannedSum = payload.budgetItems.reduce((a, b) => a + b.plannedAmount, 0);
-  const fp = `${payload.month}_${payload.earned}_${payload.spent}_${payload.totalCharges}_${plannedSum}_${payload.budgetItems.length}`;
+  const fp = `${payload.month}_${payload.currency}_${payload.earned}_${payload.spent}_${payload.totalCharges}_${plannedSum}_${payload.budgetItems.length}`;
   return `mali_ai_insights_${uid}_${fp}`;
 }
 
@@ -260,6 +261,7 @@ export async function fetchAiInsights(
   }));
   let finalResult: AiInsightsResult = {
     ...result,
+    currency: payload.currency,
     adjustments: normalizedAdjustments,
   };
 

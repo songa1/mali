@@ -99,12 +99,13 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
     try {
       const validAccounts = accountsDraft.filter((a) => a.name.trim());
       if (validAccounts.length === 0) {
-        await createOrUpdateAccount(uid, { name: 'Cash', type: 'cash', openingBalance: 0 });
+        await createOrUpdateAccount(uid, { name: 'Cash', type: 'cash', currency, openingBalance: 0 });
       } else {
         for (const a of validAccounts) {
           await createOrUpdateAccount(uid, {
             name: a.name.trim(),
             type: a.type,
+            currency,
             openingBalance: parseDecimalInput(a.balance, { allowNegative: true }),
           });
         }
@@ -370,7 +371,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
             <div>
               <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100">Income streams</h1>
               <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                Used to remind you when paydays arrive.
+                Used to remind you when paydays arrive.{currency !== 'RWF' ? ' Planned stream budgets are saved in RWF and converted on display.' : ''}
               </p>
               <div className="mt-4 space-y-3">
                 {streamsDraft.map((s, i) => (
@@ -452,7 +453,7 @@ export const SetupWizard: React.FC<SetupWizardProps> = ({ uid, profile }) => {
             <div>
               <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100">Monthly necessities</h1>
               <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                Pre-filled essentials. Adjust amounts or add your own.
+                Pre-filled essentials. Adjust amounts or add your own.{currency !== 'RWF' ? ' Monthly plan figures are stored in RWF.' : ''}
               </p>
               <div className="mt-4 space-y-2 max-h-[260px] overflow-y-auto pr-1">
                 {necessitiesDraft.map((n, i) => (

@@ -2,21 +2,24 @@ import React, { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, CheckCircle2, Loader2, Pencil, PiggyBank, Plus, Trash2, TrendingDown, TrendingUp } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis } from 'recharts';
-import { computeBusinessPosition, computeSavingsGoalProgress, formatMoney, formatMonthLabel } from '@shared/finance';
+import { computeBusinessPosition, computeSavingsGoalProgress, formatMoney, formatMonthLabel, truncateTo2Decimals } from '@shared/finance';
 import { strings } from '@shared/i18n';
+import type { CurrencyCode } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { useMaliUser } from '../hooks/useMaliUser';
+import { useDisplayFx } from '../lib/fxRates';
 import { archiveBusiness, deleteBusiness, saveBusiness } from '../lib/maliData';
 import { useUiStore } from '../store/uiStore';
 
 export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({ data }) => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user, profile, businesses, transactions, debts, tasks, savingsGoals } = data;
+  const { user, profile, accounts, businesses, transactions, debts, tasks, savingsGoals } = data;
   const openAddSheet = useUiStore((s) => s.openAddSheet);
   const openEditTransaction = useUiStore((s) => s.openEditTransaction);
   const pushToast = useUiStore((s) => s.pushToast);
-  const currency = profile?.currency || 'RWF';
+  const currency = (profile?.currency || 'RWF') as CurrencyCode;
+  const displayFx = useDisplayFx(currency, accounts, transactions);
 
   const biz = businesses.find((b) => b.id === id);
 
@@ -25,12 +28,28 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
   const [editNote, setEditNote] = useState('');
   const [busyAction, setBusyAction] = useState<'save' | 'archive' | 'delete' | null>(null);
 
+  const displayTxs = useMemo(
+    () => transactions.map((tx) => displayFx.convertTx(tx)),
+    [transactions, displayFx],
+  );
+  const displayDebts = useMemo(
+    () =>
+      debts.map((d) => ({
+        ...d,
+        principalTotal: displayFx.convertValue(d.principalTotal, 'RWF'),
+        paidTotal: displayFx.convertValue(d.paidTotal, 'RWF'),
+        remainingBalance: displayFx.convertValue(d.remainingBalance, 'RWF'),
+      })),
+    [debts, displayFx],
+  );
+
   const pos = useMemo(
-    () => (id ? computeBusinessPosition(id, transactions, debts) : null),
-    [id, transactions, debts],
+    () => (id ? computeBusinessPosition(id, displayTxs, displayDebts) : null),
+    [id, displayTxs, displayDebts],
   );
 
   const bizTxs = useMemo(() => transactions.filter((t) => t.businessId === id), [transactions, id]);
+  const displayBizTxs = useMemo(() => displayTxs.filter((t) => t.businessId === id), [displayTxs, id]);
   const bizTasks = useMemo(
     () => tasks.filter((t) => t.associationType === 'business' && t.associationId === id),
     [tasks, id],
@@ -41,16 +60,20 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
   );
 
   const timeline = useMemo(() => {
-    const months = Array.from(new Set(bizTxs.map((t) => t.month))).sort();
+    const months = Array.from(new Set(displayBizTxs.map((t) => t.month))).sort();
     return months.map((m) => {
-      const mTxs = bizTxs.filter((t) => t.month === m);
-      const invested = mTxs
-        .filter((t) => t.type === 'business_investment' || t.type === 'expense')
-        .reduce((a, t) => a + t.amount, 0);
-      const returned = mTxs.filter((t) => t.type === 'business_draw').reduce((a, t) => a + t.amount, 0);
+      const mTxs = displayBizTxs.filter((t) => t.month === m);
+      const invested = truncateTo2Decimals(
+        mTxs
+          .filter((t) => t.type === 'business_investment' || t.type === 'expense')
+          .reduce((a, t) => a + t.amount, 0),
+      );
+      const returned = truncateTo2Decimals(
+        mTxs.filter((t) => t.type === 'business_draw').reduce((a, t) => a + t.amount, 0),
+      );
       return { month: formatMonthLabel(m), invested, returned };
     });
-  }, [bizTxs]);
+  }, [displayBizTxs]);
 
   if (!biz || !pos) {
     return (
@@ -237,7 +260,13 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {bizSavingsGoals.map((g) => {
-              const gp = computeSavingsGoalProgress(g.savedAmount, g.targetAmount, g.allocatedFromBudget);
+              const gp = computeSavingsGoalProgress(
+                displayFx.convertValue(g.savedAmount, 'RWF'),
+                displayFx.convertValue(g.targetAmount, 'RWF'),
+                typeof g.allocatedFromBudget === 'number'
+                  ? displayFx.convertValue(g.allocatedFromBudget, 'RWF')
+                  : undefined,
+              );
               const goalTxCount = transactions.filter(
                 (t) =>
                   t.type !== 'income' &&
@@ -309,7 +338,7 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
                     <CheckCircle2 className={`w-3.5 h-3.5 ${t.status === 'done' ? 'text-emerald-600' : 'text-slate-400'}`} />
                     {t.title}
                   </span>
-                  <span className="font-money font-semibold">{formatMoney(t.totalSpent, currency)}</span>
+                  <span className="font-money font-semibold">{displayFx.format(t.totalSpent, 'RWF')}</span>
                 </div>
               ))}
             </div>
@@ -325,6 +354,8 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
               {bizTxs.slice(0, 20).map((tx) => {
                 const isLoan = tx.type === 'business_draw' && tx.businessDrawKind === 'loan';
                 const isProfit = tx.type === 'business_draw' && tx.businessDrawKind !== 'loan';
+                const txCur = displayFx.getTxCurrency(tx);
+                const signedAmt = isProfit || isLoan ? tx.amount : -tx.amount;
                 return (
                   <button
                     key={tx.id}
@@ -336,17 +367,24 @@ export const BusinessDetailPage: React.FC<{ data: ReturnType<typeof useMaliUser>
                       {tx.date} · {tx.note || strings.add.types[tx.type]}
                       {isLoan ? ' · Loan (I owe)' : ''}
                     </span>
-                    <span
-                      className={`font-money font-semibold shrink-0 ${
-                        isLoan
-                          ? 'text-amber-700 dark:text-amber-400'
-                          : isProfit
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-slate-900 dark:text-slate-100'
-                      }`}
-                    >
-                      {formatMoney(isProfit || isLoan ? tx.amount : -tx.amount, currency, { signed: true })}
-                    </span>
+                    <div className="text-right shrink-0">
+                      <span
+                        className={`font-money font-semibold block ${
+                          isLoan
+                            ? 'text-amber-700 dark:text-amber-400'
+                            : isProfit
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {displayFx.format(signedAmt, txCur, { signed: true })}
+                      </span>
+                      {txCur !== currency && (
+                        <span className="font-money text-[10px] text-slate-400 block">
+                          {formatMoney(tx.amount, txCur, { withSymbol: true })}
+                        </span>
+                      )}
+                    </div>
                   </button>
                 );
               })}

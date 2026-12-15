@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Globe,
   Loader2,
   Pause,
   Pencil,
@@ -41,6 +42,7 @@ import { strings } from '@shared/i18n';
 import type {
   BudgetCategory,
   BudgetItem,
+  CurrencyCode,
   Debt,
   ExpectedIncomeEvent,
   RecurringFrequency,
@@ -49,9 +51,11 @@ import type {
 } from '@shared/schemas';
 import { BottomSheet } from '../components/BottomSheet';
 import { CompactAiInsights } from '../components/CompactAiInsights';
+import { FxRatesSheet } from '../components/FxRatesSheet';
 import { SavingsGoalTracker } from '../components/SavingsGoalTracker';
 import { useMaliUser } from '../hooks/useMaliUser';
 import { db } from '../lib/firebase';
+import { useDisplayFx } from '../lib/fxRates';
 import {
   createSalaryReceivable,
   markExpectedIncomeDelayed,
@@ -145,7 +149,26 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const toggleScheduleActive = useBudgetStore((s) => s.toggleScheduleActive);
   const toggleScheduleAutoPost = useBudgetStore((s) => s.toggleScheduleAutoPost);
 
-  const currency = profile?.currency || 'RWF';
+  const currency = (profile?.currency || 'RWF') as CurrencyCode;
+  const displayFx = useDisplayFx(currency, accounts, transactions);
+  const [fxSheetOpen, setFxSheetOpen] = useState(false);
+  const activeAccounts = useMemo(() => accounts.filter((a) => !a.archived), [accounts]);
+  const activeCurrencies = useMemo(
+    () =>
+      Array.from(
+        new Set<CurrencyCode>([
+          'RWF',
+          ...activeAccounts.map((a) => (a.currency || 'RWF') as CurrencyCode),
+          ...transactions.map((t) => displayFx.getTxCurrency(t)),
+        ]),
+      ).filter((c) => c !== currency),
+    [activeAccounts, transactions, displayFx, currency],
+  );
+  const displayTransactions = useMemo(
+    () => transactions.map((tx) => displayFx.convertTx(tx)),
+    [transactions, displayFx],
+  );
+
   const [searchParams, setSearchParams] = useSearchParams();
   const paramTab = searchParams.get('tab') as TabKey | null;
   const [tab, setTab] = useState<TabKey>(() => {
@@ -231,33 +254,47 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const categoryLimits = activeMonthDoc?.categoryLimits ?? {};
 
   const categoryStats = useMemo(() => {
-    const monthTxs = transactions.filter((t) => t.month === activeMonth);
+    const monthTxs = displayTransactions.filter((t) => t.month === activeMonth);
 
     return BUDGET_CATEGORIES.reduce(
       (acc, cat) => {
         const items = budgetItems.filter((b) => b.category === cat);
-        const itemsSpent = items.reduce((sum, i) => sum + i.spentAmount, 0);
-        const itemsPlanned = items.reduce((sum, i) => sum + i.plannedAmount, 0);
+        const rawPlanned = truncateTo2Decimals(
+          items.reduce((sum, i) => sum + i.plannedAmount, 0),
+        );
+        const itemsSpent = truncateTo2Decimals(
+          items.reduce((sum, i) => sum + displayFx.convertValue(i.spentAmount, 'RWF'), 0),
+        );
+        const itemsPlanned = truncateTo2Decimals(
+          items.reduce((sum, i) => sum + displayFx.convertValue(i.plannedAmount, 'RWF'), 0),
+        );
 
         let spent = itemsSpent;
         if (cat === 'debts') {
-          const txPaid = monthTxs
-            .filter((t) => t.type === 'debt_payment')
-            .reduce((sum, t) => sum + t.amount, 0);
+          const txPaid = truncateTo2Decimals(
+            monthTxs
+              .filter((t) => t.type === 'debt_payment')
+              .reduce((sum, t) => sum + t.amount, 0),
+          );
           spent = Math.max(itemsSpent, txPaid);
         } else if (cat === 'receivables') {
-          const txLent = monthTxs
-            .filter((t) => t.type === 'lent')
-            .reduce((sum, t) => sum + t.amount, 0);
+          const txLent = truncateTo2Decimals(
+            monthTxs
+              .filter((t) => t.type === 'lent')
+              .reduce((sum, t) => sum + t.amount, 0),
+          );
           spent = Math.max(itemsSpent, txLent);
         }
 
-        const limitAmount = categoryLimits[cat];
+        const rawLimit = categoryLimits[cat];
+        const limitAmount =
+          rawLimit !== undefined ? displayFx.convertValue(rawLimit, 'RWF') : undefined;
         const progress = computeCategoryLimitProgress(spent, limitAmount);
 
         acc[cat] = {
           spent,
           planned: itemsPlanned,
+          rawPlanned,
           limit: limitAmount ?? 0,
           progress,
         };
@@ -268,12 +305,13 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         {
           spent: number;
           planned: number;
+          rawPlanned: number;
           limit: number;
           progress: ReturnType<typeof computeCategoryLimitProgress>;
         }
       >,
     );
-  }, [activeMonth, budgetItems, categoryLimits, transactions]);
+  }, [activeMonth, budgetItems, categoryLimits, displayTransactions, displayFx]);
 
   const activeCategoryStat = tab !== 'income' && tab !== 'recurring' ? categoryStats[tab] : null;
   const categoriesWithWarningsCount = useMemo(
@@ -301,15 +339,13 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     [recurringTransactions, freqFilter],
   );
 
-  const activeAccounts = useMemo(() => accounts.filter((a) => !a.archived), [accounts]);
-
   const monthChargesSummary = useMemo(
     () =>
       computeTransactionChargesSummary(
-        transactions.filter((t) => t.month === activeMonth),
-        transactions,
+        displayTransactions.filter((t) => t.month === activeMonth),
+        displayTransactions,
       ),
-    [transactions, activeMonth],
+    [displayTransactions, activeMonth],
   );
 
   const resetScheduleForm = () => {
@@ -409,9 +445,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
   const openLimitEditor = (cat: BudgetCategory) => {
     const existing = categoryLimits[cat];
-    const planned = categoryStats[cat].planned;
+    const rawPlanned = categoryStats[cat].rawPlanned;
     setLimitSheetCat(cat);
-    setLimitInput(existing ? String(existing) : planned > 0 ? String(planned) : '');
+    setLimitInput(existing ? String(existing) : rawPlanned > 0 ? String(rawPlanned) : '');
   };
 
   const handleSaveCategoryLimit = async (e: React.FormEvent) => {
@@ -991,8 +1027,8 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                     {expanded ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
                   </div>
                   <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-money">
-                    {formatMoney(d.principalTotal, currency, { compact: true })}, paid{' '}
-                    {formatMoney(d.paidTotal, currency, { compact: true })},{' '}
+                    {displayFx.format(d.principalTotal, 'RWF', { compact: true })}, paid{' '}
+                    {displayFx.format(d.paidTotal, 'RWF', { compact: true })},{' '}
                     <strong
                       className={
                         d.status === 'uncollectible'
@@ -1008,9 +1044,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                         ? 'Will never come'
                         : d.remainingBalance === 0
                           ? 'Settled'
-                          : formatMoney(
+                          : displayFx.format(
                               direction === 'iOwe' ? -d.remainingBalance : d.remainingBalance,
-                              currency,
+                              'RWF',
                               { compact: true, signed: true },
                             )}{' '}
                       {d.status === 'open' && d.remainingBalance > 0 ? 'left' : ''}
@@ -1027,17 +1063,23 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   {d.status === 'open' && (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        const rwfAcc =
+                          activeAccounts.find((a) => (a.currency || 'RWF') === 'RWF') || activeAccounts[0];
                         openAddSheet({
                           type: direction === 'iOwe' ? 'debt_payment' : 'lent_repayment',
+                          accountId: rwfAcc?.id,
                           personId: d.personId,
                           debtId: d.id,
                           businessId: d.businessId,
                           incomeStreamId: d.incomeStreamId,
                           incomeSourceId: d.incomeSourceId,
-                          amount: d.remainingBalance,
-                        })
-                      }
+                          amount:
+                            (rwfAcc?.currency || 'RWF') === 'RWF'
+                              ? d.remainingBalance
+                              : displayFx.convertValue(d.remainingBalance, 'RWF'),
+                        });
+                      }}
                       className="min-h-[36px] px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-medium"
                     >
                       {direction === 'iOwe' ? 'Pay' : 'Repaid'}
@@ -1199,21 +1241,24 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                     <div className="text-xs text-slate-400">No recorded transactions yet.</div>
                   ) : (
                     <div className="space-y-1">
-                      {history.map((h) => (
-                        <button
-                          key={h.id}
-                          type="button"
-                          onClick={() => openEditTransaction(h)}
-                          className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                        >
-                          <span className="text-slate-500">
-                            {h.date} · {h.note || strings.add.types[h.type]}
-                          </span>
-                          <span className="font-money font-medium text-slate-800 dark:text-slate-200">
-                            {formatMoney(h.amount, currency)}
-                          </span>
-                        </button>
-                      ))}
+                      {history.map((h) => {
+                        const hCur = displayFx.getTxCurrency(h);
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            onClick={() => openEditTransaction(h)}
+                            className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                          >
+                            <span className="text-slate-500">
+                              {h.date} · {h.note || strings.add.types[h.type]}
+                            </span>
+                            <span className="font-money font-medium text-slate-800 dark:text-slate-200">
+                              {displayFx.format(h.amount, hCur)}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1263,7 +1308,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                           Due {ev.dueDate}
                           {ev.expectedArrivalDate ? ` · Expected ${ev.expectedArrivalDate}` : ''}
                           {' · '}
-                          {formatMoney(ev.expectedAmount, currency, { withSymbol: true })}
+                          {displayFx.format(ev.expectedAmount, 'RWF', { withSymbol: true })}
                         </div>
                         {ev.delayReason && (
                           <div className="text-[11px] text-amber-800 dark:text-amber-300 mt-0.5 truncate">
@@ -1276,14 +1321,20 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() =>
+                        onClick={() => {
+                          const rwfAcc =
+                            activeAccounts.find((a) => (a.currency || 'RWF') === 'RWF') || activeAccounts[0];
                           openAddSheet({
                             type: 'income',
+                            accountId: rwfAcc?.id,
                             incomeStreamId: ev.streamId,
                             incomeSourceId: ev.sourceId,
-                            amount: ev.expectedAmount,
-                          })
-                        }
+                            amount:
+                              (rwfAcc?.currency || 'RWF') === 'RWF'
+                                ? ev.expectedAmount
+                                : displayFx.convertValue(ev.expectedAmount, 'RWF'),
+                          });
+                        }}
                         className="min-h-[36px] px-2 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-semibold disabled:opacity-50"
                       >
                         Received
@@ -1338,11 +1389,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           </div>
         ) : (
           incomeStreams.map((stream) => {
-            const breakdown = computeMonthIncomeBreakdown(activeMonth, transactions, { streamId: stream.id });
+            const breakdown = computeMonthIncomeBreakdown(activeMonth, displayTransactions, { streamId: stream.id });
             const actual = breakdown.recognizedForMonth;
-            const diff = truncateTo2Decimals(actual - stream.expectedAmount);
+            const expectedDisplay = displayFx.convertValue(stream.expectedAmount, 'RWF');
+            const diff = truncateTo2Decimals(actual - expectedDisplay);
             const pct =
-              stream.expectedAmount > 0 ? Math.min(100, truncateTo2Decimals((actual / stream.expectedAmount) * 100)) : 0;
+              expectedDisplay > 0 ? Math.min(100, truncateTo2Decimals((actual / expectedDisplay) * 100)) : 0;
             const sources = incomeSources.filter((s) => s.streamId === stream.id);
             const streamTxs = transactions.filter(
               (t) =>
@@ -1360,7 +1412,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                   <div>
                     <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{stream.name}</div>
                     <div className="text-xs text-slate-500 dark:text-slate-400 font-money mt-0.5">
-                      {formatMoney(actual, currency)} of {formatMoney(stream.expectedAmount, currency)}
+                      {formatMoney(actual, currency)} of {formatMoney(expectedDisplay, currency)}
                     </div>
                     {(breakdown.bonusReceived > 0 || breakdown.advanceCarriedIn > 0 || breakdown.advanceCarriedOut > 0) && (
                       <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 font-money">
@@ -1396,7 +1448,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 {sources.length > 0 && (
                   <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
                     {sources.map((src) => {
-                      const srcBreakdown = computeMonthIncomeBreakdown(activeMonth, transactions, {
+                      const srcBreakdown = computeMonthIncomeBreakdown(activeMonth, displayTransactions, {
                         sourceId: src.id,
                       });
                       return (
@@ -1425,11 +1477,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 ) && (
                   <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
                     {streamTxs.map((t) => {
+                      const txCur = displayFx.getTxCurrency(t);
                       const { bonus } = getTransactionBaseAndBonus(t);
                       const tags: string[] = [];
                       if (t.type === 'lent_repayment') tags.push('Salary collected');
                       if (t.advanceMonths && t.advanceMonths > 1) tags.push(`${t.advanceMonths}m advance`);
-                      if (bonus > 0) tags.push(`+${formatMoney(bonus, currency, { compact: true })} bonus`);
+                      if (bonus > 0) tags.push(`+${displayFx.format(bonus, txCur, { compact: true })} bonus`);
                       return (
                         <button
                           key={t.id}
@@ -1442,7 +1495,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                             {tags.length > 0 ? ` · ${tags.join(' · ')}` : ''}
                           </span>
                           <span className="font-money font-medium text-slate-800 dark:text-slate-200 shrink-0">
-                            {formatMoney(t.amount, currency)}
+                            {displayFx.format(t.amount, txCur)}
                           </span>
                         </button>
                       );
@@ -1464,7 +1517,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 <span className="truncate">
                   {ev.streamName} ({ev.dueDate}) · {ev.willNeverCome ? 'Will never come' : 'Missed'}
                 </span>
-                <span className="font-money shrink-0">{formatMoney(ev.expectedAmount, currency)}</span>
+                <span className="font-money shrink-0">{displayFx.format(ev.expectedAmount, 'RWF')}</span>
               </div>
             ))}
           </div>
@@ -1517,53 +1570,61 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                     key={rec.id}
                     className="rounded-xl bg-white dark:bg-[#131922] border border-amber-200/70 dark:border-slate-800 px-3 py-2.5 flex items-center justify-between gap-3"
                   >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {rec.title}
-                        </span>
-                        <span className={`text-[11px] font-semibold ${badgeTone}`}>{badgeText}</span>
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-money mt-0.5">
-                        {formatMoney(rec.amount, currency, { withSymbol: true })} · {rec.frequency} · {rec.nextDueDate}
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5 shrink-0 min-w-[136px]">
-                      <button
-                        type="button"
-                        disabled={isRowBusy}
-                        onClick={async () => {
-                          if (!user) return;
-                          await postScheduleNow(user.uid, rec, debts, tasks, currency);
-                          pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
-                        }}
-                        className="min-h-[34px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
-                      >
-                        {isRowBusy && busyRecurringAction === 'post' ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Play className="w-3 h-3" />
-                        )}
-                        {isRowBusy && busyRecurringAction === 'post' ? 'Posting...' : 'Post'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isRowBusy}
-                        onClick={async () => {
-                          if (!user) return;
-                          const nextDue = await skipScheduleNext(user.uid, rec);
-                          if (nextDue) pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
-                        }}
-                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
-                      >
-                        {isRowBusy && busyRecurringAction === 'skip' ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <SkipForward className="w-3 h-3" />
-                        )}
-                        Skip
-                      </button>
-                    </div>
+                    {(() => {
+                      const recCur = displayFx.getAccountCurrency(rec.accountId);
+                      return (
+                        <>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {rec.title}
+                              </span>
+                              <span className={`text-[11px] font-semibold ${badgeTone}`}>{badgeText}</span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 font-money mt-0.5">
+                              {displayFx.format(rec.amount, recCur, { withSymbol: true })}
+                              {recCur !== currency ? ` (${formatMoney(rec.amount, recCur, { compact: true })})` : ''} · {rec.frequency} · {rec.nextDueDate}
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5 shrink-0 min-w-[136px]">
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={async () => {
+                                if (!user) return;
+                                await postScheduleNow(user.uid, rec, debts, tasks, recCur);
+                                pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#0D7A5F] text-white text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                            >
+                              {isRowBusy && busyRecurringAction === 'post' ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Play className="w-3 h-3" />
+                              )}
+                              {isRowBusy && busyRecurringAction === 'post' ? 'Posting...' : 'Post'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={async () => {
+                                if (!user) return;
+                                const nextDue = await skipScheduleNext(user.uid, rec);
+                                if (nextDue) pushToast({ message: `Skipped to ${nextDue}`, tone: 'neutral' });
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                            >
+                              {isRowBusy && busyRecurringAction === 'skip' ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <SkipForward className="w-3 h-3" />
+                              )}
+                              Skip
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 );
               })}
@@ -1633,6 +1694,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             {filteredRecurring.map((rec) => {
               const isRowBusy = busyRecurringId === rec.id;
               const accName = accounts.find((a) => a.id === rec.accountId)?.name || 'Wallet';
+              const recCur = displayFx.getAccountCurrency(rec.accountId);
               const leadDays = rec.reminderDaysBefore ?? 2;
               return (
                 <div
@@ -1656,8 +1718,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                         </span>
                       </div>
                       <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-money">
-                        {formatMoney(rec.amount, currency, { withSymbol: true })}
-                        {rec.chargeAmount && rec.chargeAmount > 0 ? ` (+${formatMoney(rec.chargeAmount, currency, { compact: true })} fee)` : ''}
+                        {displayFx.format(rec.amount, recCur, { withSymbol: true })}
+                        {recCur !== currency ? ` (${formatMoney(rec.amount, recCur, { compact: true })})` : ''}
+                        {rec.chargeAmount && rec.chargeAmount > 0 ? ` (+${displayFx.format(rec.chargeAmount, recCur, { compact: true })} fee)` : ''}
                         {' · '}
                         {accName} · Next due {rec.nextDueDate}
                       </div>
@@ -1683,7 +1746,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                       disabled={isRowBusy}
                       onClick={async () => {
                         if (!user) return;
-                        await postScheduleNow(user.uid, rec, debts, tasks, currency);
+                        await postScheduleNow(user.uid, rec, debts, tasks, recCur);
                         pushToast({ message: `Posted ${rec.title}`, tone: 'success' });
                       }}
                       className="min-h-[36px] rounded-xl bg-[#0D7A5F] text-white text-[11px] font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
@@ -1801,6 +1864,18 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {displayFx.needsFx && (
+            <button
+              type="button"
+              aria-label="FX rates"
+              title="Live FX rates"
+              onClick={() => setFxSheetOpen(true)}
+              className="min-h-[44px] min-w-[44px] sm:min-w-0 sm:px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#131922] text-slate-700 dark:text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Globe className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-[#0D7A5F] shrink-0" />
+              <span className="hidden sm:inline">{currency}</span>
+            </button>
+          )}
           <button
             type="button"
             aria-label="Limits"
@@ -1999,9 +2074,11 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           ) : (
             <div className="rounded-2xl bg-white dark:bg-[#131922] border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
               {filteredItems.map((item) => {
-                const prog = computeBudgetProgress(item.plannedAmount, item.spentAmount, item.status === 'carried');
+                const displayPlanned = displayFx.convertValue(item.plannedAmount, 'RWF');
+                const displaySpent = displayFx.convertValue(item.spentAmount, 'RWF');
+                const prog = computeBudgetProgress(displayPlanned, displaySpent, item.status === 'carried');
                 const isOver = prog.overBy > 0;
-                const isNear = !isOver && prog.pct >= 80 && item.plannedAmount > 0;
+                const isNear = !isOver && prog.pct >= 80 && displayPlanned > 0;
                 const barColor = isOver ? 'bg-red-600' : isNear ? 'bg-amber-500' : 'bg-[#0D7A5F]';
                 const linkedGoal = item.savingsGoalId
                   ? savingsGoals.find((g) => g.id === item.savingsGoalId)
@@ -2052,8 +2129,8 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                         <div className={`h-full transition-all duration-300 ${barColor}`} style={{ width: `${prog.pct}%` }} />
                       </div>
                       <span className="text-[11px] font-money text-slate-500 dark:text-slate-400 shrink-0">
-                        {formatMoney(item.spentAmount, currency, { compact: true })} /{' '}
-                        {formatMoney(item.plannedAmount, currency, { compact: true })}
+                        {formatMoney(displaySpent, currency, { compact: true })} /{' '}
+                        {formatMoney(displayPlanned, currency, { compact: true })}
                       </span>
                     </div>
                   </button>
@@ -2092,15 +2169,15 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="text-xs font-medium text-slate-500">
-                  Monthly cap ({currency})
+                  Monthly cap (RWF)
                 </label>
-                {categoryStats[limitSheetCat].planned > 0 && (
+                {categoryStats[limitSheetCat].rawPlanned > 0 && (
                   <button
                     type="button"
-                    onClick={() => setLimitInput(String(categoryStats[limitSheetCat].planned))}
+                    onClick={() => setLimitInput(String(categoryStats[limitSheetCat].rawPlanned))}
                     className="text-xs font-medium text-[#0D7A5F] dark:text-emerald-400"
                   >
-                    Use planned ({formatMoney(categoryStats[limitSheetCat].planned, currency, { compact: true })})
+                    Use planned ({formatMoney(categoryStats[limitSheetCat].rawPlanned, 'RWF', { compact: true })})
                   </button>
                 )}
               </div>
@@ -2235,7 +2312,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount ({currency})</label>
+                <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount (RWF)</label>
                 <input
                   type="number"
                   inputMode="decimal"
@@ -2271,32 +2348,35 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             <div className="space-y-3">
               <div className="flex justify-between text-sm">
                 <span className="text-slate-500">Planned</span>
-                <span className="font-money font-semibold">{formatMoney(selectedItem.plannedAmount, currency, { withSymbol: true })}</span>
+                <span className="font-money font-semibold">{displayFx.format(selectedItem.plannedAmount, 'RWF', { withSymbol: true })}</span>
               </div>
               <div className="flex justify-between text-sm">
                 <span className="text-slate-500">Spent</span>
-                <span className="font-money font-semibold">{formatMoney(selectedItem.spentAmount, currency, { withSymbol: true })}</span>
+                <span className="font-money font-semibold">{displayFx.format(selectedItem.spentAmount, 'RWF', { withSymbol: true })}</span>
               </div>
               <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-1">
                 <div className="text-xs font-medium text-slate-500 mb-1">Transactions</div>
                 {transactions
                   .filter((t) => t.budgetItemId === selectedItem.id && t.month === selectedItem.month)
-                  .map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedItem(null);
-                        openEditTransaction(t);
-                      }}
-                      className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <span className="text-slate-600 dark:text-slate-300 truncate">
-                        {t.date} · {t.note || strings.add.types[t.type]}
-                      </span>
-                      <span className="font-money font-semibold shrink-0">{formatMoney(t.amount, currency)}</span>
-                    </button>
-                  ))}
+                  .map((t) => {
+                    const tCur = displayFx.getTxCurrency(t);
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedItem(null);
+                          openEditTransaction(t);
+                        }}
+                        className="w-full text-left flex items-center justify-between text-xs py-1.5 px-1.5 -mx-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <span className="text-slate-600 dark:text-slate-300 truncate">
+                          {t.date} · {t.note || strings.add.types[t.type]}
+                        </span>
+                        <span className="font-money font-semibold shrink-0">{displayFx.format(t.amount, tCur)}</span>
+                      </button>
+                    );
+                  })}
               </div>
             </div>
           ))}
@@ -2317,7 +2397,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount ({currency})</label>
+            <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount (RWF)</label>
             <input
               type="number"
               inputMode="decimal"
@@ -2422,7 +2502,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">Amount ({currency})</label>
+              <label className="block text-xs font-medium text-slate-500 mb-1">
+                Amount ({displayFx.getAccountCurrency(schedAccountId)})
+              </label>
               <input
                 type="number"
                 inputMode="decimal"
@@ -2666,7 +2748,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
         }
       >
         <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
-          Copies recurring items and carries unpaid debts automatically. Adjust amounts before confirming.
+          Copies recurring items and carries unpaid debts automatically. Adjust amounts (RWF) before confirming.
         </p>
         <div className="space-y-2 max-h-72 overflow-y-auto">
           {copyDraft.map((item, idx) => (
@@ -2807,7 +2889,7 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">Amount owed ({currency})</label>
+              <label className="block text-xs font-medium text-slate-500 mb-1">Amount owed (RWF)</label>
               <input
                 type="number"
                 inputMode="decimal"
@@ -2987,6 +3069,17 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
           </form>
         )}
       </BottomSheet>
+      <FxRatesSheet
+        open={fxSheetOpen}
+        onClose={() => setFxSheetOpen(false)}
+        baseCurrency={currency}
+        activeCurrencies={activeCurrencies}
+        snapshot={displayFx.fx.snapshot}
+        loading={displayFx.fx.loading}
+        error={displayFx.fx.error}
+        onRefresh={displayFx.fx.refreshLiveRates}
+        onSetCustomRate={displayFx.fx.setCustomRate}
+      />
     </div>
   );
 };

@@ -260,6 +260,7 @@ export const TransactionSchema = z.object({
   date: z.string().regex(DATE_REGEX),
   type: TransactionTypeSchema,
   amount: moneyPositiveSchema,
+  currency: CurrencyCodeSchema.optional(),
   accountId: z.string().regex(ID_REGEX),
   toAccountId: z.string().regex(ID_REGEX).optional(),
   budgetItemId: z.string().regex(ID_REGEX).optional(),
