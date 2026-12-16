@@ -4,6 +4,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   query,
@@ -813,16 +814,25 @@ export async function deleteIncomeStream(uid: string, id: string): Promise<void>
 }
 
 export async function ensureMonthContainer(uid: string, month: string): Promise<void> {
-  const monthRef = doc(db, 'users', uid, 'months', month);
+  const validated = MonthContainerSchema.parse({ id: month, ownerId: uid });
+  const monthRef = doc(db, 'users', uid, 'months', validated.id);
   try {
     const snap = await getDoc(monthRef);
     if (!snap.exists()) {
-      await setDoc(monthRef, {
-        id: month,
-        ownerId: uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(monthRef, {
+          id: validated.id,
+          ownerId: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (writeErr) {
+        const serverSnap = await getDocFromServer(monthRef).catch(() => null);
+        if (serverSnap?.exists()) {
+          return;
+        }
+        throw writeErr;
+      }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${uid}/months/${month}`);
@@ -980,32 +990,86 @@ export async function commitMonthBudgetDraft(
   toMonth: string,
   items: Array<Omit<BudgetItem, 'createdAt' | 'updatedAt'>>,
 ): Promise<void> {
+  await ensureMonthContainer(uid, toMonth);
   try {
-    await ensureMonthContainer(uid, toMonth);
+    const [existingItemsSnap, notifSnap] = await Promise.all([
+      getDocs(
+        query(
+          collection(db, 'users', uid, 'months', toMonth, 'budgetItems'),
+          where('ownerId', '==', uid),
+          limit(250),
+        ),
+      ),
+      getDoc(doc(db, 'users', uid, 'notifications', `month_start_${toMonth}`)),
+    ]);
+
+    const existingById = new Map<string, BudgetItem>();
+    for (const d of existingItemsSnap.docs) {
+      existingById.set(d.id, d.data() as BudgetItem);
+    }
+
     const batch = writeBatch(db);
 
-    for (const item of items) {
-      const parsed = BudgetItemSchema.parse(stripUndefined({ ...item, ownerId: uid, month: toMonth }));
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      const safeSortOrder = Number.isFinite(item.sortOrder)
+        ? Math.min(10000, Math.max(0, Math.trunc(item.sortOrder)))
+        : Math.min(10000, idx);
+      const parsed = BudgetItemSchema.parse(
+        stripUndefined({
+          ...item,
+          ownerId: uid,
+          month: toMonth,
+          title: item.title.trim().slice(0, 100) || 'Budget item',
+          plannedAmount: Math.max(0, truncateTo2Decimals(item.plannedAmount)),
+          spentAmount: Math.max(0, truncateTo2Decimals(item.spentAmount ?? 0)),
+          sortOrder: safeSortOrder,
+        }),
+      );
       const ref = doc(db, 'users', uid, 'months', toMonth, 'budgetItems', parsed.id);
-      batch.set(ref, {
-        ...parsed,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const prev = existingById.get(parsed.id);
+      if (prev) {
+        const preservedSpent = Math.max(0, truncateTo2Decimals(prev.spentAmount ?? parsed.spentAmount));
+        const nextStatus =
+          parsed.status === 'carried' || prev.status === 'carried'
+            ? 'carried'
+            : computeBudgetProgress(parsed.plannedAmount, preservedSpent, false).status;
+        batch.update(ref, {
+          title: parsed.title,
+          category: parsed.category,
+          plannedAmount: parsed.plannedAmount,
+          spentAmount: preservedSpent,
+          status: nextStatus,
+          sortOrder: parsed.sortOrder,
+          personId: parsed.personId !== undefined ? parsed.personId : deleteField(),
+          businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
+          debtId: parsed.debtId !== undefined ? parsed.debtId : deleteField(),
+          savingsGoalId: parsed.savingsGoalId !== undefined ? parsed.savingsGoalId : deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(ref, {
+          ...parsed,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
 
     const notifId = `month_start_${toMonth}`;
-    batch.set(doc(db, 'users', uid, 'notifications', notifId), {
-      id: notifId,
-      ownerId: uid,
-      type: 'month_start',
-      title: 'New month ready',
-      body: `Budget for ${toMonth} created with recurring items and carried debts.`,
-      read: false,
-      actionRoute: '/budget',
-      dedupeKey: notifId,
-      createdAt: serverTimestamp(),
-    });
+    if (!notifSnap.exists()) {
+      batch.set(doc(db, 'users', uid, 'notifications', notifId), {
+        id: notifId,
+        ownerId: uid,
+        type: 'month_start',
+        title: 'New month ready',
+        body: `Budget for ${toMonth} created with recurring items and carried debts.`,
+        read: false,
+        actionRoute: '/budget',
+        dedupeKey: notifId,
+        createdAt: serverTimestamp(),
+      });
+    }
 
     await batch.commit();
   } catch (err) {
