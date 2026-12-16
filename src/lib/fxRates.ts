@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   convertAmountWithFx,
   convertTransactionAmountsForDisplay,
@@ -250,25 +250,35 @@ export function useFxRates(baseCurrency: CurrencyCode, active: boolean) {
     [baseCurrency],
   );
 
+  const lastAutoFetchAttemptRef = useRef<string | null>(null);
+
   // Auto-fetch live Frankfurter FX rates whenever FX conversion is needed & cache is stale or missing
   useEffect(() => {
     if (!active) return;
     const isStale = !snapshot.fetchedAt || Date.now() - snapshot.fetchedAt > STALE_MS;
     const missingAnyRate = ALL_CURRENCIES.some((c) => c !== baseCurrency && !snapshot.rates[c]);
-    if (isStale || missingAnyRate) {
-      void refreshLiveRates();
+    if (!isStale && !missingAnyRate) {
+      lastAutoFetchAttemptRef.current = null;
+      return;
     }
+    const attemptKey = `${baseCurrency}:${Math.floor(Date.now() / (5 * 60 * 1000))}`;
+    if (lastAutoFetchAttemptRef.current === attemptKey) return;
+    lastAutoFetchAttemptRef.current = attemptKey;
+    void refreshLiveRates();
   }, [active, baseCurrency, snapshot.fetchedAt, snapshot.rates, refreshLiveRates]);
 
-  return {
-    snapshot,
-    loading,
-    error,
-    consolidated,
-    setConsolidated,
-    refreshLiveRates,
-    setCustomRate,
-  };
+  return useMemo(
+    () => ({
+      snapshot,
+      loading,
+      error,
+      consolidated,
+      setConsolidated,
+      refreshLiveRates,
+      setCustomRate,
+    }),
+    [snapshot, loading, error, consolidated, setConsolidated, refreshLiveRates, setCustomRate],
+  );
 }
 
 /**
@@ -364,16 +374,30 @@ export function useDisplayFx(
     return Array.from(missing);
   }, [displayCurrency, rates, accounts, transactions, accountCurrencyMap]);
 
-  return {
-    displayCurrency,
-    fx,
-    needsFx,
-    getAccountCurrency,
-    getTxCurrency,
-    convert,
-    convertValue,
-    convertTx,
-    format,
-    missingCurrencies,
-  };
+  return useMemo(
+    () => ({
+      displayCurrency,
+      fx,
+      needsFx,
+      getAccountCurrency,
+      getTxCurrency,
+      convert,
+      convertValue,
+      convertTx,
+      format,
+      missingCurrencies,
+    }),
+    [
+      displayCurrency,
+      fx,
+      needsFx,
+      getAccountCurrency,
+      getTxCurrency,
+      convert,
+      convertValue,
+      convertTx,
+      format,
+      missingCurrencies,
+    ],
+  );
 }

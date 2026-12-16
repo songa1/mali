@@ -885,6 +885,9 @@ export async function saveBudgetItem(
   const spent = Math.max(0, truncateTo2Decimals(input.spentAmount ?? 0));
   const planned = Math.max(0, truncateTo2Decimals(input.plannedAmount));
   const prog = computeBudgetProgress(planned, spent, input.status === 'carried');
+  const safeSortOrder = Number.isFinite(input.sortOrder)
+    ? Math.min(10000, Math.max(0, Math.trunc(input.sortOrder!)))
+    : 0;
   const parsed = BudgetItemSchema.parse(
     stripUndefined({
       id,
@@ -900,7 +903,7 @@ export async function saveBudgetItem(
       savingsGoalId: input.savingsGoalId || undefined,
       status: input.status ?? prog.status,
       carriedFromMonth: input.carriedFromMonth || undefined,
-      sortOrder: input.sortOrder ?? 0,
+      sortOrder: safeSortOrder,
     }),
   );
 
@@ -908,36 +911,41 @@ export async function saveBudgetItem(
   try {
     if (input.id) {
       const prevSnap = await getDoc(ref);
-      const prev = prevSnap.exists() ? (prevSnap.data() as BudgetItem) : null;
-      await updateDoc(ref, {
-        title: parsed.title,
-        category: parsed.category,
-        plannedAmount: parsed.plannedAmount,
-        spentAmount: parsed.spentAmount,
-        status: parsed.status,
-        sortOrder: parsed.sortOrder,
-        personId: parsed.personId !== undefined ? parsed.personId : deleteField(),
-        businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
-        debtId: parsed.debtId !== undefined ? parsed.debtId : deleteField(),
-        savingsGoalId: parsed.savingsGoalId !== undefined ? parsed.savingsGoalId : deleteField(),
-        updatedAt: serverTimestamp(),
-      });
-      await logActivity(uid, {
-        entityType: 'budget_item',
-        entityId: id,
-        action: 'edited',
-        title: parsed.title,
-        summary: `Edited budget item ${parsed.title} (${parsed.month})`,
-        before: prev ? `${prev.title} · planned ${prev.plannedAmount}` : undefined,
-        after: `${parsed.title} · planned ${parsed.plannedAmount}`,
-      });
-    } else {
-      await setDoc(ref, {
-        ...parsed,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      if (prevSnap.exists()) {
+        const prev = prevSnap.data() as BudgetItem;
+        await updateDoc(ref, {
+          title: parsed.title,
+          category: parsed.category,
+          plannedAmount: parsed.plannedAmount,
+          spentAmount: parsed.spentAmount,
+          status: parsed.status,
+          sortOrder: parsed.sortOrder,
+          personId: parsed.personId !== undefined ? parsed.personId : deleteField(),
+          businessId: parsed.businessId !== undefined ? parsed.businessId : deleteField(),
+          debtId: parsed.debtId !== undefined ? parsed.debtId : deleteField(),
+          savingsGoalId: parsed.savingsGoalId !== undefined ? parsed.savingsGoalId : deleteField(),
+          updatedAt: serverTimestamp(),
+        });
+        await logActivity(uid, {
+          entityType: 'budget_item',
+          entityId: id,
+          action: 'edited',
+          title: parsed.title,
+          summary: `Edited budget item ${parsed.title} (${parsed.month})`,
+          before: `${prev.title} · planned ${prev.plannedAmount}`,
+          after: `${parsed.title} · planned ${parsed.plannedAmount}`,
+        });
+        return {
+          ...parsed,
+          carriedFromMonth: parsed.carriedFromMonth ?? prev.carriedFromMonth,
+        };
+      }
     }
+    await setDoc(ref, {
+      ...parsed,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     return parsed;
   } catch (err) {
     handleFirestoreError(

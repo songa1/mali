@@ -215,6 +215,7 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
           businessId: item.businessId,
           debtId: item.debtId,
           savingsGoalId: item.savingsGoalId,
+          status: item.status === 'carried' ? 'carried' : undefined,
           carriedFromMonth: item.carriedFromMonth,
           sortOrder: item.sortOrder,
         });
@@ -235,6 +236,11 @@ export const AiAnalysisHistorySheet: React.FC<AiAnalysisHistorySheetProps> = ({
         actionNote: actionDetail,
       });
       pushToast({ message: `Applied: ${adj.title}`, tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not apply adjustment',
+        tone: 'error',
+      });
     } finally {
       setBusyKey(null);
     }

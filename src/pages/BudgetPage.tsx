@@ -35,6 +35,7 @@ import {
   getUpcomingRecurringReminders,
   isEarnedIncomeTransaction,
   parseDecimalInput,
+  sanitizeDecimalInput,
   shiftMonth,
   truncateTo2Decimals,
 } from '@shared/finance';
@@ -186,6 +187,16 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
   const [editItemTitle, setEditItemTitle] = useState('');
   const [editItemPlanned, setEditItemPlanned] = useState('');
   const [editItemBizId, setEditItemBizId] = useState('');
+
+  useEffect(() => {
+    if (!selectedItem || editingItem) return;
+    const live = budgetItems.find((b) => b.id === selectedItem.id && b.month === selectedItem.month);
+    if (live) {
+      if (live !== selectedItem) setSelectedItem(live);
+    } else if (budgetItems.length > 0 && selectedItem.month === activeMonth) {
+      setSelectedItem(null);
+    }
+  }, [budgetItems, selectedItem, editingItem, activeMonth]);
   const [expandedDebtId, setExpandedDebtId] = useState<string | null>(null);
   const [busyDebtId, setBusyDebtId] = useState<string | null>(null);
   const [showAllLimits, setShowAllLimits] = useState(false);
@@ -403,44 +414,51 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
       ? recurringTransactions.find((r) => r.id === editingScheduleId)
       : undefined;
 
-    await saveSchedule(user.uid, {
-      id: editingScheduleId || undefined,
-      title: schedTitle.trim(),
-      type: schedType,
-      amount: amt,
-      accountId: schedAccountId,
-      toAccountId: schedType === 'transfer' ? schedToAccountId : undefined,
-      budgetItemId:
-        schedType === 'expense' || schedType === 'business_investment'
-          ? schedBudgetItemId || undefined
-          : undefined,
-      personId:
-        schedType === 'debt_borrowed' ||
-        schedType === 'debt_payment' ||
-        schedType === 'lent' ||
-        schedType === 'lent_repayment'
-          ? schedPersonId || undefined
-          : undefined,
-      businessId:
-        schedType === 'business_investment' || schedType === 'business_draw'
-          ? schedBusinessId || undefined
-          : undefined,
-      note: schedNote.trim() || undefined,
-      chargeAmount: chg > 0 ? chg : undefined,
-      frequency: schedFreq,
-      nextDueDate: schedNextDueDate,
-      reminderDaysBefore: schedReminderDays,
-      autoPost: schedAutoPost,
-      active: existing ? existing.active : true,
-    });
-    const savedLabel = schedTitle.trim();
-    const isEdit = Boolean(editingScheduleId);
-    resetScheduleForm();
-    setScheduleSheetOpen(false);
-    pushToast({
-      message: isEdit ? `Updated schedule: ${savedLabel}` : `Scheduled ${savedLabel} (${schedFreq})`,
-      tone: 'success',
-    });
+    try {
+      await saveSchedule(user.uid, {
+        id: editingScheduleId || undefined,
+        title: schedTitle.trim(),
+        type: schedType,
+        amount: amt,
+        accountId: schedAccountId,
+        toAccountId: schedType === 'transfer' ? schedToAccountId : undefined,
+        budgetItemId:
+          schedType === 'expense' || schedType === 'business_investment'
+            ? schedBudgetItemId || undefined
+            : undefined,
+        personId:
+          schedType === 'debt_borrowed' ||
+          schedType === 'debt_payment' ||
+          schedType === 'lent' ||
+          schedType === 'lent_repayment'
+            ? schedPersonId || undefined
+            : undefined,
+        businessId:
+          schedType === 'business_investment' || schedType === 'business_draw'
+            ? schedBusinessId || undefined
+            : undefined,
+        note: schedNote.trim() || undefined,
+        chargeAmount: chg > 0 ? chg : undefined,
+        frequency: schedFreq,
+        nextDueDate: schedNextDueDate,
+        reminderDaysBefore: schedReminderDays,
+        autoPost: schedAutoPost,
+        active: existing ? existing.active : true,
+      });
+      const savedLabel = schedTitle.trim();
+      const isEdit = Boolean(editingScheduleId);
+      resetScheduleForm();
+      setScheduleSheetOpen(false);
+      pushToast({
+        message: isEdit ? `Updated schedule: ${savedLabel}` : `Scheduled ${savedLabel} (${schedFreq})`,
+        tone: 'success',
+      });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not save schedule',
+        tone: 'error',
+      });
+    }
   };
 
   const openLimitEditor = (cat: BudgetCategory) => {
@@ -496,51 +514,72 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
 
   const openStartMonth = async () => {
     if (!user) return;
-    const prevMonth = shiftMonth(activeMonth, -1);
-    const prevSnap = await getDocs(
-      query(
-        collection(db, 'users', user.uid, 'months', prevMonth, 'budgetItems'),
-        where('ownerId', '==', user.uid),
-        limit(100),
-      ),
-    );
-    const prevItems = prevSnap.docs.map((d) => d.data() as BudgetItem);
-    const draft = prepareMonthDraft({
-      ownerId: user.uid,
-      fromMonth: prevMonth,
-      toMonth: activeMonth,
-      previousItems: prevItems,
-      openDebts: debts.filter((d) => d.status === 'open' && d.remainingBalance > 0),
-      recurringTemplate: profile?.recurringTemplate,
-    });
-    setCopyDraft(draft);
-    setCopySheetOpen(true);
+    try {
+      const prevMonth = shiftMonth(activeMonth, -1);
+      const prevSnap = await getDocs(
+        query(
+          collection(db, 'users', user.uid, 'months', prevMonth, 'budgetItems'),
+          where('ownerId', '==', user.uid),
+          limit(100),
+        ),
+      );
+      const prevItems = prevSnap.docs.map((d) => d.data() as BudgetItem);
+      const draft = prepareMonthDraft({
+        ownerId: user.uid,
+        fromMonth: prevMonth,
+        toMonth: activeMonth,
+        previousItems: prevItems,
+        openDebts: debts.filter((d) => d.status === 'open' && d.remainingBalance > 0),
+        recurringTemplate: profile?.recurringTemplate,
+      });
+      setCopyDraft(draft);
+      setCopySheetOpen(true);
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not prepare month draft',
+        tone: 'error',
+      });
+    }
   };
 
   const handleConfirmNewMonth = async () => {
     if (!user) return;
-    await confirmMonthDraft(user.uid, activeMonth, copyDraft);
-    setCopyDraft([]);
-    setCopySheetOpen(false);
-    pushToast({ message: `Created budget for ${formatMonthLabel(activeMonth)}`, tone: 'success' });
+    try {
+      await confirmMonthDraft(user.uid, activeMonth, copyDraft);
+      setCopyDraft([]);
+      setCopySheetOpen(false);
+      pushToast({ message: `Created budget for ${formatMonthLabel(activeMonth)}`, tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not create month budget',
+        tone: 'error',
+      });
+    }
   };
 
   const handleCreateBudgetItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || tab === 'income' || tab === 'recurring' || !itemTitle.trim()) return;
-    await createBudgetItem(user.uid, {
-      month: activeMonth,
-      category: tab,
-      title: itemTitle.trim(),
-      plannedAmount: parseDecimalInput(itemPlanned),
-      businessId: tab === 'investments' && itemBizId ? itemBizId : undefined,
-      sortOrder: budgetItems.length,
-    });
-    setItemTitle('');
-    setItemPlanned('');
-    setItemBizId('');
-    setNewItemOpen(false);
-    pushToast({ message: 'Budget item saved', tone: 'success' });
+    try {
+      await createBudgetItem(user.uid, {
+        month: activeMonth,
+        category: tab,
+        title: itemTitle.trim(),
+        plannedAmount: parseDecimalInput(itemPlanned),
+        businessId: tab === 'investments' && itemBizId ? itemBizId : undefined,
+        sortOrder: budgetItems.length,
+      });
+      setItemTitle('');
+      setItemPlanned('');
+      setItemBizId('');
+      setNewItemOpen(false);
+      pushToast({ message: 'Budget item saved', tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not save budget item',
+        tone: 'error',
+      });
+    }
   };
 
   const resetSalaryForm = () => {
@@ -677,31 +716,49 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
     setEditItemBizId(item.businessId || '');
   };
 
+  const submitSelectedItem = async () => {
+    if (!user || !selectedItem || savingBudgetItem) return;
+    const cleanTitle = editItemTitle.trim();
+    if (!cleanTitle) {
+      pushToast({ message: 'Enter a title for this budget item', tone: 'error' });
+      return;
+    }
+    try {
+      const updated = await updateBudgetItem(user.uid, {
+        id: selectedItem.id,
+        month: selectedItem.month,
+        category: selectedItem.category,
+        title: cleanTitle,
+        plannedAmount: parseDecimalInput(editItemPlanned),
+        spentAmount: selectedItem.spentAmount ?? 0,
+        personId: selectedItem.personId,
+        businessId:
+          selectedItem.category === 'investments'
+            ? editItemBizId || undefined
+            : selectedItem.businessId,
+        debtId: selectedItem.debtId,
+        savingsGoalId: selectedItem.savingsGoalId,
+        status: selectedItem.status === 'carried' ? 'carried' : undefined,
+        carriedFromMonth: selectedItem.carriedFromMonth,
+        sortOrder: selectedItem.sortOrder,
+      });
+      setSelectedItem(updated);
+      setEditItemTitle(updated.title);
+      setEditItemPlanned(String(updated.plannedAmount));
+      setEditItemBizId(updated.businessId || '');
+      setEditingItem(false);
+      pushToast({ message: 'Budget item updated', tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not update budget item',
+        tone: 'error',
+      });
+    }
+  };
+
   const handleSaveSelectedItem = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !selectedItem || !editItemTitle.trim()) return;
-    const updated = await updateBudgetItem(user.uid, {
-      id: selectedItem.id,
-      month: selectedItem.month,
-      category: selectedItem.category,
-      title: editItemTitle.trim(),
-      plannedAmount: parseDecimalInput(editItemPlanned),
-      spentAmount: selectedItem.spentAmount,
-      personId: selectedItem.personId,
-      businessId:
-        selectedItem.category === 'investments'
-          ? editItemBizId || undefined
-          : selectedItem.businessId,
-      debtId: selectedItem.debtId,
-      savingsGoalId: selectedItem.savingsGoalId,
-      sortOrder: selectedItem.sortOrder,
-    });
-    setSelectedItem(updated);
-    setEditItemTitle('');
-    setEditItemPlanned('');
-    setEditItemBizId('');
-    setEditingItem(false);
-    pushToast({ message: 'Budget item updated', tone: 'success' });
+    await submitSelectedItem();
   };
 
   const renderCategoryLimitCard = () => {
@@ -2242,9 +2299,9 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 Cancel
               </button>
               <button
-                type="submit"
-                form="edit-budget-item-form"
+                type="button"
                 disabled={savingBudgetItem || !editItemTitle.trim()}
+                onClick={() => void submitSelectedItem()}
                 className="flex-1 min-h-[46px] rounded-xl bg-[#0D7A5F] text-white text-sm font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
                 {savingBudgetItem && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -2258,9 +2315,16 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
                 disabled={deletingBudgetItemId === selectedItem.id}
                 onClick={async () => {
                   if (!user) return;
-                  await removeBudgetItem(user.uid, selectedItem.month, selectedItem.id);
-                  setSelectedItem(null);
-                  pushToast({ message: 'Budget item deleted (logged)', tone: 'neutral' });
+                  try {
+                    await removeBudgetItem(user.uid, selectedItem.month, selectedItem.id);
+                    setSelectedItem(null);
+                    pushToast({ message: 'Budget item deleted (logged)', tone: 'neutral' });
+                  } catch (err) {
+                    pushToast({
+                      message: err instanceof Error ? err.message : 'Could not delete budget item',
+                      tone: 'error',
+                    });
+                  }
                 }}
                 aria-label="Delete item"
                 className="min-h-[46px] min-w-[46px] shrink-0 flex items-center justify-center rounded-xl border border-red-200 dark:border-red-900 text-red-600 disabled:opacity-50"
@@ -2273,7 +2337,12 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setEditingItem(true)}
+                onClick={() => {
+                  setEditItemTitle(selectedItem.title);
+                  setEditItemPlanned(String(selectedItem.plannedAmount));
+                  setEditItemBizId(selectedItem.businessId || '');
+                  setEditingItem(true);
+                }}
                 className="flex-1 min-h-[46px] rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <Pencil className="w-3.5 h-3.5" />
@@ -2314,15 +2383,18 @@ export const BudgetPage: React.FC<{ data: ReturnType<typeof useMaliUser> }> = ({
               <div>
                 <label className="block text-xs font-medium text-slate-500 mb-1">Planned amount (RWF)</label>
                 <input
-                  type="number"
+                  type="text"
                   inputMode="decimal"
-                  min={0}
-                  step="0.01"
                   required
                   value={editItemPlanned}
-                  onChange={(e) => setEditItemPlanned(e.target.value)}
+                  onChange={(e) => setEditItemPlanned(sanitizeDecimalInput(e.target.value))}
                   className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-transparent px-3 text-sm font-money"
                 />
+                {currency !== 'RWF' && (
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 font-money">
+                    Displays as {displayFx.format(parseDecimalInput(editItemPlanned), 'RWF', { withSymbol: true })} in {currency}
+                  </p>
+                )}
               </div>
               {selectedItem.category === 'investments' && businesses.length > 0 && (
                 <div>

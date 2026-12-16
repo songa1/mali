@@ -111,6 +111,8 @@ interface BudgetStoreState {
       businessId?: string;
       debtId?: string;
       savingsGoalId?: string;
+      status?: BudgetItem['status'];
+      carriedFromMonth?: string;
       sortOrder?: number;
     },
   ) => Promise<BudgetItem>;

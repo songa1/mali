@@ -108,6 +108,13 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
   const [localStatuses, setLocalStatuses] = useState<Record<string, 'applied' | 'dismissed'>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  const plannedSum = useMemo(
+    () => payload.budgetItems.reduce((a, b) => a + b.plannedAmount, 0),
+    [payload.budgetItems],
+  );
+
+  const syncKey = `${user?.uid ?? ''}|${payload.month}|${payload.currency}|${payload.earned}|${payload.spent}|${payload.totalCharges}|${plannedSum}|${payload.budgetItems.length}|${latestSavedForMonth?.id ?? ''}|${latestSavedForMonth?.reviewedAt ?? ''}`;
+
   useEffect(() => {
     if (!user) return;
     const cached = getCachedAiInsights(user.uid, payload);
@@ -124,11 +131,12 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
         generatedAt: latestSavedForMonth.reviewedAt || '',
       });
     } else {
-      setResult(null);
+      setResult((prev) => (prev === null ? prev : null));
     }
-    setError(null);
-    setLocalStatuses({});
-  }, [user, payload, latestSavedForMonth]);
+    setError((prev) => (prev === null ? prev : null));
+    setLocalStatuses((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncKey]);
 
   const activeLog = useMemo<AiAnalysisLog | null>(() => {
     if (result?.analysisId) {
@@ -233,6 +241,7 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
           businessId: item.businessId,
           debtId: item.debtId,
           savingsGoalId: item.savingsGoalId,
+          status: item.status === 'carried' ? 'carried' : undefined,
           carriedFromMonth: item.carriedFromMonth,
           sortOrder: item.sortOrder,
         });
@@ -263,6 +272,11 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
           actionNote: actionDetail,
         });
       }
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not apply suggestion',
+        tone: 'error',
+      });
     } finally {
       setBusyKey(null);
     }
@@ -285,6 +299,11 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
         });
       }
       pushToast({ message: `Dismissed: ${adj.title}`, tone: 'neutral' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not dismiss suggestion',
+        tone: 'error',
+      });
     } finally {
       setBusyKey(null);
     }
@@ -299,6 +318,11 @@ export const CompactAiInsights: React.FC<CompactAiInsightsProps> = ({
         summary: 'Marked analysis as reviewed',
       });
       pushToast({ message: 'Analysis marked reviewed', tone: 'success' });
+    } catch (err) {
+      pushToast({
+        message: err instanceof Error ? err.message : 'Could not mark reviewed',
+        tone: 'error',
+      });
     } finally {
       setBusyKey(null);
     }
